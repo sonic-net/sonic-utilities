@@ -318,15 +318,11 @@ def supported_mode(ctx, interface):
     """
 
     platform_file = device_info.get_path_to_port_config_file()
-    hwsku_path = device_info.get_path_to_hwsku_dir()
-    hwsku_file = os.path.join(hwsku_path, HWSKU_JSON)
     platform_data = readJsonFile(platform_file)
-    hwsku_data = readJsonFile(hwsku_file)
     platform_dict = platform_data.get('interfaces', {})
-    hwsku_dict = hwsku_data.get('interfaces', {})
 
-    if not platform_dict or not hwsku_dict:
-        click.echo("Can not load port config from {} or {} file".format(platform_file, hwsku_file))
+    if not platform_dict:
+        click.echo("Can not load port config from {} file".format(platform_file))
         raise click.Abort()
 
     header = ['Interface', 'Supported Breakout Modes']
@@ -339,8 +335,6 @@ def supported_mode(ctx, interface):
             body.append([name, "Not Available"])
             continue
 
-        interface_data = interface_data.copy()
-        interface_data.update(hwsku_dict.get(name, {}))
         modes = interface_data.get('breakout_modes')
         if isinstance(modes, dict):
             modes = ",".join(modes.keys())
