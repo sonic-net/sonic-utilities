@@ -118,30 +118,6 @@ def cache_file(tag=None):
     return Path(UserCache(app_name='portstat', tag=tag).get_directory()) / 'portstat'
 
 
-@pytest.mark.parametrize('use_socket', [False, True])
-def test_show_gearbox_detects_each_asic_over_cli_transport(monkeypatch, use_socket):
-    from show import main as show
-
-    first = mock.Mock(APPL_DB='APPL_DB')
-    second = mock.Mock(APPL_DB='APPL_DB')
-    first.keys.return_value = []
-    second.keys.return_value = ['_GEARBOX_TABLE:phy:0']
-    connect = mock.Mock(side_effect=[first, second])
-    monkeypatch.setattr(show, 'load_db_config', mock.Mock())
-    monkeypatch.setattr(show.multi_asic, 'get_namespace_list', lambda: ['asic0', 'asic1'])
-    monkeypatch.setattr(show, 'cli_uses_unix_socket', lambda: use_socket)
-    monkeypatch.setattr(show, 'SonicV2Connector', connect)
-
-    assert show.is_gearbox_configured()
-    assert connect.call_args_list == [
-        mock.call(namespace=namespace, use_unix_socket_path=use_socket)
-        for namespace in ('asic0', 'asic1')
-    ]
-    for app_db in (first, second):
-        app_db.connect.assert_called_once_with('APPL_DB')
-        app_db.keys.assert_called_once_with('APPL_DB', show.GEARBOX_TABLE_PHY_PATTERN)
-
-
 def test_snapshot_keeps_both_sides_and_only_fec_fields(clear_env):
     before = deepcopy(clear_env.data)
     saved = stats.snapshot_gearbox_counters(clear_env.databases['asic0'])

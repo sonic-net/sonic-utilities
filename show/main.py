@@ -85,12 +85,11 @@ from . import bridge_port_protection
 # Global Variables
 PLATFORM_JSON = 'platform.json'
 HWSKU_JSON = 'hwsku.json'
+GEARBOX_CONFIG_FILE = 'gearbox_config.json'
 PORT_STR = "Ethernet"
 BMP_STATE_DB = 'BMP_STATE_DB'
 
 VLAN_SUB_INTERFACE_SEPARATOR = '.'
-
-GEARBOX_TABLE_PHY_PATTERN = r"_GEARBOX_TABLE:phy:*"
 
 COMMAND_TIMEOUT = 300
 
@@ -261,24 +260,36 @@ def connect_config_db():
     config_db.connect()
     return config_db
 
-def is_gearbox_configured():
-    """Check whether gearbox is configured in any ASIC namespace."""
+
+def platform_has_gearbox():
+    """
+    Checks whether the platform ships a gearbox configuration on any ASIC.
+
+    Gearbox presence is a platform property: gearsyncd enables gearbox iff a
+    gearbox_config.json exists in the hwsku directory it is given. On
+    single-ASIC platforms that is the hwsku directory itself; on multi-ASIC
+    platforms each swss instance is handed the per-ASIC subdirectory
+    (/usr/share/sonic/device/<platform>/<hwsku>/<asic_id>), so both locations
+    are checked here.
+    """
     try:
-        # This check runs during module import, before cli() initializes DB config.
-        load_db_config()
-    except RuntimeError:
+        hwsku_dir = device_info.get_path_to_hwsku_dir()
+    except Exception:
         return False
 
-    for namespace in multi_asic.get_namespace_list():
-        try:
-            app_db = SonicV2Connector(namespace=namespace, use_unix_socket_path=cli_uses_unix_socket())
-            app_db.connect(app_db.APPL_DB)
-            if app_db.keys(app_db.APPL_DB, GEARBOX_TABLE_PHY_PATTERN):
-                return True
-        except RuntimeError:
-            continue
+    if not hwsku_dir:
+        return False
 
-    return False
+    if os.path.isfile(os.path.join(hwsku_dir, GEARBOX_CONFIG_FILE)):
+        return True
+
+    num_asics = multi_asic.get_num_asics()
+    if num_asics == 1:
+        return False
+
+    return any(os.path.isfile(os.path.join(hwsku_dir, str(asic_id), GEARBOX_CONFIG_FILE))
+               for asic_id in range(num_asics))
+
 
 CONTEXT_SETTINGS = dict(help_option_names=['-h', '--help', '-?'])
 
@@ -349,8 +360,8 @@ cli.add_command(bridge_port_protection.bridge_port_protection)
 # syslog module
 cli.add_command(syslog.syslog)
 
-# Add greabox commands only if GEARBOX is configured
-if is_gearbox_configured():
+# Add gearbox commands only on platforms that have a gearbox
+if platform_has_gearbox():
     cli.add_command(gearbox.gearbox)
 
 # bgp module
