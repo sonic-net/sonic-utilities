@@ -61,7 +61,9 @@ class TestShowRunAllCommands(object):
             result = CliRunner().invoke(show.cli.commands['runningconfiguration'].commands['all'], [])
         assert result.exit_code != 0
 
-    def test_show_runningconfiguration_all(self):
+    @pytest.mark.parametrize('use_unix_socket', [False, True])
+    def test_show_runningconfiguration_all(self, monkeypatch, use_unix_socket):
+        monkeypatch.setattr(show, 'cli_uses_unix_socket', lambda: use_unix_socket)
         def get_cmd_output_side_effect(*args, **kwargs):
             return "{}", 0
         with mock.patch('show.main.get_cmd_output',
@@ -70,7 +72,8 @@ class TestShowRunAllCommands(object):
         assert result.exit_code == 0
         assert mock_get_cmd_output.call_count == 1
         assert mock_get_cmd_output.call_args_list == [
-            call(['sonic-cfggen', '-d', '--print-data'])]
+            call(['sonic-cfggen-lite-rs', '-d',
+                  *(['--redis-unix-socket'] if use_unix_socket else []), '--print-data'])]
 
     @classmethod
     def teardown_class(cls):
@@ -97,7 +100,9 @@ class TestShowRunAllCommandsMasic(object):
     def mock_run_bgp_command():
         return ""
 
-    def test_show_runningconfiguration_all_masic(self):
+    @pytest.mark.parametrize('use_unix_socket', [False, True])
+    def test_show_runningconfiguration_all_masic(self, monkeypatch, use_unix_socket):
+        monkeypatch.setattr(show, 'cli_uses_unix_socket', lambda: use_unix_socket)
         def get_cmd_output_side_effect(*args, **kwargs):
             return "{}", 0
         with mock.patch('show.main.get_cmd_output',
@@ -105,10 +110,12 @@ class TestShowRunAllCommandsMasic(object):
             result = CliRunner().invoke(show.cli.commands['runningconfiguration'].commands['all'], [])
         assert result.exit_code == 0
         assert mock_get_cmd_output.call_count == 3
+        command = ['sonic-cfggen-lite-rs', '-d',
+                   *(['--redis-unix-socket'] if use_unix_socket else []), '--print-data']
         assert mock_get_cmd_output.call_args_list == [
-            call(['sonic-cfggen', '-d', '--print-data']),
-            call(['sonic-cfggen', '-d', '--print-data', '-n', 'asic0']),
-            call(['sonic-cfggen', '-d', '--print-data', '-n', 'asic1'])]
+            call(command),
+            call(command + ['-n', 'asic0']),
+            call(command + ['-n', 'asic1'])]
 
     @classmethod
     def teardown_class(cls):
@@ -1658,6 +1665,7 @@ class TestShow(object):
         result = runner.invoke(show.cli.commands['banner'])
         assert result.exit_code == 0
 
+    @patch('show.main.is_mgmt_vrf_enabled', MagicMock(return_value=False))
     @patch('show.main.run_command')
     def test_show_ntp(self, mock_run_command):
         runner = CliRunner()
@@ -1676,6 +1684,40 @@ class TestShow(object):
         expected_calls = [call(['sudo', 'ip', 'vrf', 'exec', 'mgmt', 'chronyc', '-n', 'tracking'], display_cmd=False),
                           call(['sudo', 'ip', 'vrf', 'exec', 'mgmt', 'chronyc', '-n', 'sources'], display_cmd=False)]
         mock_run_command.assert_has_calls(expected_calls)
+
+    @pytest.mark.parametrize('use_unix_socket', [False, True])
+    @patch('show.main.subprocess.Popen')
+    def test_is_mgmt_vrf_enabled(self, mock_popen, monkeypatch, use_unix_socket):
+        monkeypatch.setattr(show, 'cli_uses_unix_socket', lambda: use_unix_socket)
+        process = MagicMock()
+        process.stdout.read.return_value = '{"vrf_global": {"mgmtVrfEnabled": "true"}}'
+        mock_popen.return_value = process
+        ctx = MagicMock(invoked_subcommand=None)
+
+        assert show.is_mgmt_vrf_enabled(ctx) is True
+        mock_popen.assert_called_once_with(
+            ['sonic-cfggen-lite-rs', '-d',
+             *(['--redis-unix-socket'] if use_unix_socket else []), '--var-json', 'MGMT_VRF_CONFIG'],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE)
+
+    @pytest.mark.parametrize('use_unix_socket', [False, True])
+    @patch('show.main.subprocess.Popen')
+    def test_is_mgmt_vrf_disabled(self, mock_popen, monkeypatch, use_unix_socket):
+        monkeypatch.setattr(show, 'cli_uses_unix_socket', lambda: use_unix_socket)
+        process = MagicMock()
+        process.stdout.read.return_value = '{"vrf_global": {"mgmtVrfEnabled": "false"}}'
+        mock_popen.return_value = process
+        ctx = MagicMock(invoked_subcommand=None)
+
+        assert show.is_mgmt_vrf_enabled(ctx) is False
+        mock_popen.assert_called_once_with(
+            ['sonic-cfggen-lite-rs', '-d',
+             *(['--redis-unix-socket'] if use_unix_socket else []), '--var-json', 'MGMT_VRF_CONFIG'],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE)
 
     def teardown_method(self):
         print('TEAR DOWN')
