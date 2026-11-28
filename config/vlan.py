@@ -141,17 +141,6 @@ def add_vlan(ctx, vid, multiple):
             set_dhcp_relay_table('VLAN', config_db, vlan, {'vlanid': str(vid)})
 
 
-def is_dhcpv6_relay_config_exist(config_db, vlan_name):
-    keys = config_db.get_keys(DHCP_RELAY_TABLE)
-    if len(keys) == 0 or vlan_name not in keys:
-        return False
-
-    table = config_db.get_entry("DHCP_RELAY", vlan_name)
-    dhcpv6_servers = table.get(DHCPV6_SERVERS, [])
-    if len(dhcpv6_servers) > 0:
-        return True
-
-
 def delete_db_entry(entry_name, db_connector, db_name):
     exists = db_connector.exists(db_name, entry_name)
     if exists:
@@ -185,8 +174,8 @@ def disable_stp_on_vlan(db, vlan_interface):
 @click.argument('vid', metavar='<vid>', required=True)
 @click.option('-m', '--multiple', is_flag=True, help="Add Multiple Vlan(s) in Range or in Comma separated list")
 @click.option('--no_restart_dhcp_relay', is_flag=True, type=click.BOOL, required=False, default=False,
-              help="If no_restart_dhcp_relay is True, do not restart dhcp_relay while del vlan and \
-                  require dhcpv6 relay of this is empty")
+              help="No effect, kept for compatibility. VLAN deletion fails while the VLAN has DHCP relay "
+                   "configuration")
 @click.pass_context
 def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
     """Delete VLAN"""
@@ -212,11 +201,6 @@ def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
             # Multiple VLANs needs to be referenced
             vlan = 'Vlan{}'.format(vid)
 
-            # Multiple VLANs needs to be checked
-            if no_restart_dhcp_relay:
-                if is_dhcpv6_relay_config_exist(db.cfgdb, vlan):
-                    ctx.fail("Can't delete {} because related DHCPv6 Relay config is exist".format(vlan))
-
             if clicommon.check_if_vlanid_exist(db.cfgdb, vlan) is False:
                 ctx.fail("{} does not exist".format(vlan))
 
@@ -240,16 +224,16 @@ def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
                               vid, '|'.join(vxmap_key)))
 
             if vlan in db.cfgdb.get_table('DHCPV4_RELAY'):
-                ctx.fail(f"{vlan} cannot be removed as it is being used in DHCPV4_RELAY table.")
-            # set dhcpv4_relay table
+                ctx.fail(f"{vlan} cannot be removed as it is being used in DHCPV4_RELAY table, "
+                         f"remove it first: config dhcpv4_relay del {vlan}")
+            if vlan in db.cfgdb.get_keys(DHCP_RELAY_TABLE):
+                dhcpv6_servers = db.cfgdb.get_entry(DHCP_RELAY_TABLE, vlan).get(DHCPV6_SERVERS, [])
+                if not dhcpv6_servers:
+                    ctx.fail(f"{vlan} cannot be removed as it is being used in DHCP_RELAY table.")
+                ctx.fail(f"{vlan} cannot be removed as it is being used in DHCP_RELAY table, remove it first: "
+                         f"config dhcp_relay ipv6 destination del {vid} {' '.join(dhcpv6_servers)}")
+            # Legacy DHCP servers in the VLAN entry are removed with it
             set_dhcp_relay_table('VLAN', db.cfgdb, vlan, None)
-
-            if not no_restart_dhcp_relay and is_dhcpv6_relay_config_exist(db.cfgdb, vlan):
-                # set dhcpv6_relay table
-                set_dhcp_relay_table('DHCP_RELAY', db.cfgdb, vlan, None)
-                # We need to restart dhcp_relay service after dhcpv6_relay config change
-                if is_dhcp_relay_running():
-                    dhcp_relay_util.handle_restart_dhcp_relay_service()
 
             delete_db_entry("DHCPv6_COUNTER_TABLE|{}".format(vlan), db.db, db.db.STATE_DB)
             delete_db_entry("DHCP_COUNTER_TABLE|{}".format(vlan), db.db, db.db.STATE_DB)

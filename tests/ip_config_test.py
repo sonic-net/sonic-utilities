@@ -478,6 +478,100 @@ class TestConfigIP(object):
             assert mock_run_command.call_count == 1
             assert ('Ethernet68', '3000::1/64') not in db.cfgdb.get_table('INTERFACE')
 
+    def test_remove_last_vlan_ip_with_dhcp_servers(self):
+        db = Db()
+        runner = CliRunner()
+        obj = {'config_db': db.cfgdb}
+        remove = config.config.commands["interface"].commands["ip"].commands["remove"]
+
+        # Legacy DHCP servers in the VLAN entry need an IP of their address family
+        vlan = db.cfgdb.get_entry('VLAN', 'Vlan1000')
+        vlan['dhcpv6_servers'] = ['fc02:2000::1']
+        db.cfgdb.set_entry('VLAN', 'Vlan1000', vlan)
+        for ip, version, servers in (("192.168.0.1/21", 4, "192.0.0.1 192.0.0.2 192.0.0.3 192.0.0.4"),
+                                     ("fc02:1000::1/64", 6, "fc02:2000::1")):
+            with mock.patch('utilities_common.cli.run_command') as mock_run_command:
+                result = runner.invoke(remove, ["Vlan1000", ip], obj=obj)
+            print(result.exit_code, result.output)
+            assert result.exit_code != 0
+            assert "Cannot remove the last IPv{} address of interface Vlan1000, legacy DHCP servers are still " \
+                   "configured, remove them first: config vlan dhcp_relay del 1000 {} --relay-type legacy".format(
+                       version, servers) in result.output
+            assert mock_run_command.call_count == 0
+            assert ('Vlan1000', ip) in db.cfgdb.get_table('VLAN_INTERFACE')
+
+        # DHCP_RELAY servers do not need the IP
+        vlan.pop('dhcpv6_servers')
+        db.cfgdb.set_entry('VLAN', 'Vlan1000', vlan)
+        assert db.cfgdb.get_entry('DHCP_RELAY', 'Vlan1000')
+        with mock.patch('utilities_common.cli.run_command'):
+            result = runner.invoke(remove, ["Vlan1000", "fc02:1000::1/64"], obj=obj)
+        print(result.exit_code, result.output)
+        assert result.exit_code == 0
+        assert ('Vlan1000', 'fc02:1000::1/64') not in db.cfgdb.get_table('VLAN_INTERFACE')
+
+        # Another IPv4 address keeps the DHCPv4 servers valid
+        db.cfgdb.set_entry('VLAN_INTERFACE', ('Vlan1000', '10.0.0.1/24'), {"NULL": "NULL"})
+        with mock.patch('utilities_common.cli.run_command'):
+            result = runner.invoke(remove, ["Vlan1000", "192.168.0.1/21"], obj=obj)
+        print(result.exit_code, result.output)
+        assert result.exit_code == 0
+        assert ('Vlan1000', '192.168.0.1/21') not in db.cfgdb.get_table('VLAN_INTERFACE')
+
+    def test_vrf_bind_unbind_del_vlan_with_dhcp_servers(self):
+        runner = CliRunner()
+        db = Db()
+        obj = {'config_db': db.cfgdb, 'namespace': db.db.namespace}
+        error = "Cannot remove the last IPv4 address of interface Vlan1000"
+
+        result = runner.invoke(config.config.commands["interface"].commands["vrf"].commands["bind"],
+                               ["Vlan1000", "Vrf1"], obj=obj)
+        print(result.exit_code, result.output)
+        assert result.exit_code != 0
+        assert error in result.output
+        assert 'vrf_name' not in db.cfgdb.get_entry('VLAN_INTERFACE', 'Vlan1000')
+
+        db.cfgdb.mod_entry('VLAN_INTERFACE', 'Vlan1000', {'vrf_name': 'Vrf1'})
+        for command, args in ((config.config.commands["interface"].commands["vrf"].commands["unbind"], ["Vlan1000"]),
+                              (config.config.commands["vrf"].commands["del"], ["Vrf1"])):
+            result = runner.invoke(command, args, obj=obj)
+            print(result.exit_code, result.output)
+            assert result.exit_code != 0
+            assert error in result.output
+            assert ('Vlan1000', '192.168.0.1/21') in db.cfgdb.get_table('VLAN_INTERFACE')
+
+    def test_vnet_del_vlan_with_dhcp_servers(self):
+        runner = CliRunner()
+        db = Db()
+        db.cfgdb.set_entry("VXLAN_TUNNEL", "tunnel1", {"src_ip": "10.1.0.1", "dst_port": "4789"})
+        result = runner.invoke(config.config.commands["vnet"].commands["add"], ["Vnet_1000", "222", "tunnel1"], obj=db)
+        assert result.exit_code == 0
+        result = runner.invoke(config.config.commands["vnet"].commands["add-route"],
+                               ["Vnet_1000", "9.9.9.9/32", "10.10.10.1"], obj=db)
+        assert result.exit_code == 0
+        db.cfgdb.mod_entry('VLAN_INTERFACE', 'Vlan1000', {'vnet_name': 'Vnet_1000'})
+
+        route_key = ("Vnet_1000", "9.9.9.9/32")
+        result = runner.invoke(config.config.commands["vnet"].commands["del"], ["Vnet_1000"], obj=db)
+        print(result.exit_code, result.output)
+        assert result.exit_code != 0
+        assert "Cannot remove the last IPv4 address of interface Vlan1000" in result.output
+        assert "Vnet_1000" in db.cfgdb.get_table('VNET')
+        assert db.cfgdb.get_entry('VLAN_INTERFACE', 'Vlan1000').get('vnet_name') == 'Vnet_1000'
+        assert ('Vlan1000', '192.168.0.1/21') in db.cfgdb.get_table('VLAN_INTERFACE')
+        assert route_key in db.cfgdb.get_table('VNET_ROUTE_TUNNEL')
+
+        # Succeeds once the legacy DHCPv4 servers are removed
+        vlan = db.cfgdb.get_entry('VLAN', 'Vlan1000')
+        vlan.pop('dhcp_servers')
+        db.cfgdb.set_entry('VLAN', 'Vlan1000', vlan)
+        result = runner.invoke(config.config.commands["vnet"].commands["del"], ["Vnet_1000"], obj=db)
+        print(result.exit_code, result.output)
+        assert result.exit_code == 0
+        assert "Vnet_1000" not in db.cfgdb.get_table('VNET')
+        assert ('Vlan1000', '192.168.0.1/21') not in db.cfgdb.get_table('VLAN_INTERFACE')
+        assert route_key not in db.cfgdb.get_table('VNET_ROUTE_TUNNEL')
+
     def test_intf_vrf_bind_unbind(self):
         runner = CliRunner()
         db = Db()

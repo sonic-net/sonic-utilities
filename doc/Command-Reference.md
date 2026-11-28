@@ -4151,11 +4151,11 @@ This sub-section of commands is used to show the DHCP Relay IP address(es) in a 
 
 **show dhcp_relay ipv4 helper**
 
-This command is used to show ipv4 dhcp_relay helper.
+This command is used to show ipv4 dhcp_relay helper. By default it shows the configuration used by the running DHCPv4 relay; `--relay-type legacy` shows the `VLAN` table and `--relay-type sonic` shows the `DHCPV4_RELAY` table.
 
 - Usage:
   ```
-  show dhcp_relay ipv4 helper
+  show dhcp_relay ipv4 helper [--relay-type legacy|sonic]
   ```
 
 - Example:
@@ -4172,11 +4172,11 @@ This command is used to show ipv4 dhcp_relay helper.
   ```  
 **show dhcp_relay ipv6 destination**
 
-This command is used to show ipv6 dhcp_relay destination.
+This command is used to show ipv6 dhcp_relay destination. By default it shows the `DHCP_RELAY` table used by the DHCPv6 relay; `--relay-type legacy` shows the legacy `VLAN` table field.
 
 - Usage:
   ```
-  show dhcp_relay ipv6 destination
+  show dhcp_relay ipv6 destination [--relay-type legacy|sonic]
   ```
 
 - Example:
@@ -4312,13 +4312,24 @@ This command is used to clear ipv4 dhcp_relay counters.
 
 This sub-section of commands is used to add or remove the DHCP Relay Destination IP address(es) for a VLAN interface.
 
+DHCP relay servers can be configured in two places: the legacy configuration in the `VLAN` table (`dhcp_servers`, `dhcpv6_servers`), and the SONiC relay configuration in the `DHCPV4_RELAY` and `DHCP_RELAY` tables. The DHCPv4 relay that runs is selected by `has_sonic_dhcpv4_relay` in `DEVICE_METADATA`; the DHCPv6 relay always uses `DHCP_RELAY`. By default the commands below change the configuration used by the running relay. `--relay-type legacy` or `--relay-type sonic` selects the configuration explicitly, for example to remove legacy servers left behind after enabling the SONiC DHCPv4 relay. A change to the configuration that the running relay does not use is saved without restarting the DHCP relay service, and the command says that it has no effect.
+
+Adding legacy servers requires an IP address of the same family on the VLAN, and adding SONiC relay servers requires the VLAN. Parameters of the SONiC DHCPv4 relay, such as `--source-interface` or `--server-vrf`, cannot be used with `--relay-type legacy`. IPv4 relay configuration cannot be changed while the `dhcp_server` feature is enabled.
+
+- Example (remove legacy DHCPv4 servers while the SONiC DHCPv4 relay runs):
+  ```
+  admin@sonic:~$ sudo config vlan dhcp_relay del 1000 192.0.0.1 --relay-type legacy
+  Removed DHCP relay destination addresses ('192.0.0.1',) from Vlan1000
+  Legacy DHCPv4 Relay feature is not enabled, config is updated but has no effect until it is enabled
+  ```
+
 **config vlan dhcp_relay add**
 
 This command is used to add a DHCP Relay Destination IP address or multiple IP addresses to a VLAN.  Note that more than one DHCP Relay Destination IP address can be added on a VLAN interface.
 
 - Usage:
   ```
-  config vlan dhcp_relay add <vlan_id> <dhcp_relay_destination_ips>
+  config vlan dhcp_relay add <vlan_id> <dhcp_relay_destination_ips> [--relay-type legacy|sonic]
   ```
 
 - Example:
@@ -4339,7 +4350,7 @@ This command is used to delete a configured DHCP Relay Destination IP address or
 
 - Usage:
   ```
-  config vlan dhcp_relay del <vlan-id> <dhcp_relay_destination_ips>
+  config vlan dhcp_relay del <vlan-id> <dhcp_relay_destination_ips> [--relay-type legacy|sonic]
   ```
 
 - Example:
@@ -4360,7 +4371,7 @@ This command is used to add or delete IPv4 DHCP Relay helper addresses to a VLAN
 
 - Usage:
   ```
-  config dhcp_relay ipv4 helper (add | del) <vlan_id> <dhcp_helper_ips>
+  config dhcp_relay ipv4 helper (add | update | del) <vlan_id> <dhcp_helper_ips> [--relay-type legacy|sonic]
   ```
 
 - Example:
@@ -4394,7 +4405,7 @@ This command is used to add or del IPv6 DHCP Relay destination addresses to a VL
 
 - Usage:
   ```
-  config dhcp_relay ipv6 destination (add | del) <vlan_id> <dhcp_destination_ips>
+  config dhcp_relay ipv6 destination (add | del) <vlan_id> <dhcp_destination_ips> [--relay-type legacy|sonic]
   ```
 
 - Example:
@@ -7775,6 +7786,8 @@ VLAN interface names take the form of `vlan<vlan_id>`. E.g., VLAN 100 will be na
   ```
   admin@sonic:~$ sudo config interface vlan100 ip remove 10.11.12.13/24
   ```
+
+The last IPv4 address of a VLAN cannot be removed while the VLAN has legacy DHCPv4 servers (`VLAN` `dhcp_servers`), and the last IPv6 address cannot be removed while it has legacy DHCPv6 servers (`VLAN` `dhcpv6_servers`). Remove them first with `config vlan dhcp_relay del <vlan_id> <servers> --relay-type legacy`. The same check applies to `config interface vrf bind/unbind`, `config vrf del` and `config vnet del`, which remove the IP addresses of the affected VLANs. Servers in `DHCPV4_RELAY` and `DHCP_RELAY` do not block the removal.
 
 **config interface pfc priority <interface_name> <priority> (on | off)**
 
@@ -14755,6 +14768,8 @@ This command is used to add or delete the vlan.
   ```
   admin@sonic:~$ sudo config vlan add 100
   ```
+
+A VLAN cannot be deleted while it has IP addresses, members, VXLAN mappings, or DHCP relay configuration in the `DHCPV4_RELAY` or `DHCP_RELAY` table; the error names the command to run first. Legacy DHCP servers in the `VLAN` entry are deleted with the VLAN. The `--no_restart_dhcp_relay` option of `config vlan del` has no effect.
 
 
 **config vlan add/del -m**
