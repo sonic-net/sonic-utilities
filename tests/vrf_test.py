@@ -242,7 +242,8 @@ Vrf103  Ethernet4
         # Attempt to delete the VRF in use by DHCPv4_RELAY ὀ~T should failfa
         result = runner.invoke(config.config.commands["vrf"].commands["del"], ["Vrf100"], obj=vrf_obj)
         assert result.exit_code != 0
-        assert "VRF 'Vrf100' is in use for dhcp_relay configurations for Vlan100" in result.output
+        assert "VRF 'Vrf100' is in use for dhcp_relay configurations for Vlan100, remove it first: " \
+               "config dhcpv4_relay del Vlan100 --server-vrf" in result.output
 
         # Clean up the DHCP config to allow VRF deletion
         db.cfgdb.set_entry("DHCPV4_RELAY", vlan, None)
@@ -265,6 +266,33 @@ Vrf103  Ethernet4
         assert result.exit_code != 0
         assert ('Vrf200') not in db.cfgdb.get_table('VRF')
         assert "VRF Vrf200 does not exist!" in result.output
+
+    def test_vrf_del_in_use_by_dhcpv4_relay_with_sonic_relay_disabled(self):
+        runner = CliRunner()
+        db = Db()
+        vrf_obj = {'config_db': db.cfgdb, 'namespace': db.db.namespace}
+
+        result = runner.invoke(config.config.commands["vrf"].commands["add"], ["Vrf100"], obj=vrf_obj)
+        assert result.exit_code == 0
+
+        db.cfgdb.mod_entry("DEVICE_METADATA", "localhost", {"has_sonic_dhcpv4_relay": "False"})
+        db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan1000", {
+            "dhcpv4_servers": ["192.0.2.1"],
+            "server_vrf": "Vrf100",
+            "link_selection": "enable",
+            "vrf_selection": "enable",
+            "server_id_override": "enable"
+        })
+
+        result = runner.invoke(config.config.commands["vrf"].commands["del"], ["Vrf100"], obj=vrf_obj)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code != 0
+        assert "VRF 'Vrf100' is in use for dhcp_relay configurations for Vlan1000, remove it first: " \
+               "config dhcpv4_relay del Vlan1000 --server-vrf" in result.output
+        assert "Vrf100" in db.cfgdb.get_table("VRF")
+
+        db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan1000", None)
 
     def test_invalid_vrf_name(self):
         db = Db()

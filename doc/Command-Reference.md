@@ -9547,6 +9547,8 @@ This sub-section explains how to create and delete loopback interfaces.
 This command is used to add or delete loopback interfaces.
 It is recommended to use loopback names in the format "Loopbackxxx", where "xxx" is number of 1 to 3 digits. Ex: "Loopback11".
 
+A loopback interface cannot be deleted while a `DHCPV4_RELAY` entry uses it as `source_interface`; the error names the command to run first.
+
 - Usage:
   ```
   config loopback (add | del) <loopback_name>
@@ -9618,6 +9620,8 @@ Note: vrf-name should always start with keyword "Vrf"
 **config vrf del <vrf-name>**
 
 This command deletes vrf with name vrf-name.
+
+A VRF cannot be deleted while a `DHCPV4_RELAY` entry uses it as `server_vrf`; the error names the command to run first.
 
 - Usage:
   ```
@@ -11606,7 +11610,7 @@ Command takes two optional arguements given below.
 2) fallback - true/false. LACP fallback feature can be enabled / disabled.  When it is set to true, only one member port will be selected as active per portchannel during fallback mode. Refer https://github.com/sonic-net/SONiC/blob/master/doc/lag/LACP%20Fallback%20Feature%20for%20SONiC_v0.5.md for more details about fallback feature.
 3) fast-rate - true/false, default is false (slow). Option specifying the rate in which we'll ask our link partner to transmit LACPDU packets in 802.3ad mode. slow - request partner to transmit LACPDUs every 30 seconds, fast - request partner to transmit LACPDUs every 1 second. In slow mode 60-90 seconds needed to detect linkdown, in fast mode only 2-3 seconds.
 
-A port channel can be deleted only if it does not have any members or the members are already deleted. When a user tries to delete a port channel and the port channel still has one or more members that exist, the deletion of port channel is blocked.
+A port channel can be deleted only if it does not have any members or the members are already deleted. When a user tries to delete a port channel and the port channel still has one or more members that exist, the deletion of port channel is blocked. A port channel also cannot be deleted while a `DHCPV4_RELAY` entry uses it as `source_interface`; the error names the command to run first.
 
 - Usage:
   ```
@@ -14769,7 +14773,7 @@ This command is used to add or delete the vlan.
   admin@sonic:~$ sudo config vlan add 100
   ```
 
-A VLAN cannot be deleted while it has IP addresses, members, VXLAN mappings, or DHCP relay configuration in the `DHCPV4_RELAY` or `DHCP_RELAY` table; the error names the command to run first. Legacy DHCP servers in the `VLAN` entry are deleted with the VLAN. The `--no_restart_dhcp_relay` option of `config vlan del` has no effect.
+A VLAN cannot be deleted while it has IP addresses, members, VXLAN mappings, or DHCP relay configuration in the `DHCPV4_RELAY` or `DHCP_RELAY` table, or while a `DHCPV4_RELAY` entry uses it as `source_interface`; the error names the command to run first. Legacy DHCP servers in the `VLAN` entry are deleted with the VLAN. The `--no_restart_dhcp_relay` option of `config vlan del` has no effect.
 
 
 **config vlan add/del -m**

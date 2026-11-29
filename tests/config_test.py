@@ -3792,7 +3792,8 @@ class TestConfigLoopback(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code != 0
-        assert "Error: Interface 'Loopback1' is in use by Vlan100" in result.output
+        assert "Error: Interface 'Loopback1' is in use by Vlan100, remove it first: " \
+               "config dhcpv4_relay del Vlan100 --source-interface" in result.output
 
         db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan200", None)
 

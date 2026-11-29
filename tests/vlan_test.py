@@ -1676,6 +1676,40 @@ class TestVlan(object):
             assert result.exit_code == 0
             assert "Vlan999" not in db.cfgdb.get_keys("VLAN")
 
+    def test_config_del_vlan_used_as_dhcpv4_relay_source_interface(self, mock_restart_dhcp_relay_service):
+        runner = CliRunner()
+        db = Db()
+
+        result = runner.invoke(config.config.commands["vlan"].commands["add"], ["999"], obj=db)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code == 0
+
+        db.cfgdb.mod_entry("DEVICE_METADATA", "localhost", {"has_sonic_dhcpv4_relay": "False"})
+        db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan1000", {
+            "dhcpv4_servers": ["192.0.2.1"],
+            "source_interface": "Vlan999",
+            "link_selection": "enable",
+            "vrf_selection": "enable",
+            "server_id_override": "enable",
+            "server_vrf": "Vrf1"
+        })
+
+        result = runner.invoke(config.config.commands["vlan"].commands["del"], ["999"], obj=db)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code != 0
+        assert "Interface 'Vlan999' is in use by Vlan1000, remove it first: config dhcpv4_relay del Vlan1000 " \
+               "--source-interface --link-selection --server-vrf" in result.output
+        assert "Vlan999" in db.cfgdb.get_keys("VLAN")
+
+        db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan1000", None)
+        result = runner.invoke(config.config.commands["vlan"].commands["del"], ["999"], obj=db)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code == 0
+        assert "Vlan999" not in db.cfgdb.get_keys("VLAN")
+
     @pytest.mark.parametrize("ip_version", ["ipv4", "ipv6"])
     def test_config_add_del_vlan_with_dhcp_relay_not_running(self, ip_version):
         runner = CliRunner()

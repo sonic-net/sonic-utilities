@@ -95,35 +95,41 @@ def _check_legacy_dhcpv6_relay_dependencies(db, vlan_ip_removals):
 
 
 def _check_dhcpv4_relay_dependencies(db, object_name, object_type):
+    relay_table = db.get_table(DHCPV4_RELAY_TABLE)
+
     if object_type == "vlan":
         # YANG enforces that each DHCPV4_RELAY key is an existing VLAN, so we check VLAN deletion
         # and reject it while DHCPV4_RELAY has an entry for that VLAN.
-        if object_name in db.get_table(DHCPV4_RELAY_TABLE):
+        if object_name in relay_table:
             raise ValueError(
                 f"{object_name} cannot be removed as it is being used in {DHCPV4_RELAY_TABLE} table, "
                 f"remove it first: config dhcpv4_relay del {object_name}"
             )
-        return
 
-    if object_type not in ("interface", "vrf"):
-        return
+    if object_type in ("interface", "vlan"):
+        # YANG enforces that DHCPV4_RELAY.source_interface is an existing port, PortChannel, VLAN or
+        # Loopback, so we check PortChannel, Loopback and VLAN deletion and reject it while a
+        # DHCPV4_RELAY entry uses that interface as source_interface.
+        for relay_vlan, entry in relay_table.items():
+            if entry.get("source_interface") != object_name:
+                continue
+            # YANG also enforces that an enabled link_selection needs source_interface, and that
+            # server_vrf needs an enabled link_selection, so the named command removes them as well.
+            del_options = "--source-interface"
+            if entry.get("link_selection") == "enable":
+                del_options += " --link-selection"
+                if entry.get("server_vrf"):
+                    del_options += " --server-vrf"
+            raise ValueError(f"Interface '{object_name}' is in use by {relay_vlan}, remove it first: "
+                             f"config dhcpv4_relay del {relay_vlan} {del_options}")
 
-    # YANG enforces that DHCPV4_RELAY.source_interface is an existing port, PortChannel, VLAN or
-    # Loopback, and that DHCPV4_RELAY.server_vrf is an existing VRF, so we check PortChannel,
-    # Loopback and VRF deletion and reject it while a DHCPV4_RELAY entry uses that object.
-    # Kept from the original check: this part only runs when has_sonic_dhcpv4_relay is "True".
-    feature_table = db.get_table("DEVICE_METADATA")
-    dhcp_relay_feature = feature_table.get("localhost", {})
-    if dhcp_relay_feature.get("has_sonic_dhcpv4_relay") != "True":
-        return
-
-    for relay_vlan, data in db.get_table(DHCPV4_RELAY_TABLE).items():
-        if object_type == "interface":
-            if data.get("source_interface") == object_name:
-                raise ValueError(f"Interface '{object_name}' is in use by {relay_vlan}")
-        elif object_type == "vrf":
-            if data.get("server_vrf") == object_name:
-                raise ValueError(f"VRF '{object_name}' is in use for dhcp_relay configurations for {relay_vlan}")
+    if object_type == "vrf":
+        # YANG enforces that DHCPV4_RELAY.server_vrf is an existing VRF, so we check VRF deletion and
+        # reject it while a DHCPV4_RELAY entry uses that VRF as server_vrf.
+        for relay_vlan, entry in relay_table.items():
+            if entry.get("server_vrf") == object_name:
+                raise ValueError(f"VRF '{object_name}' is in use for dhcp_relay configurations for {relay_vlan}, "
+                                 f"remove it first: config dhcpv4_relay del {relay_vlan} --server-vrf")
 
 
 def _check_dhcpv6_relay_dependencies(db, object_name, object_type):
