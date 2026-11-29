@@ -29,29 +29,24 @@ def handle_restart_dhcp_relay_service():
         ctx.fail("Restart service dhcp_relay failed with error {}".format(e))
 
 
-def _get_vlan_prefixes(db, object_name, object_type):
-    """Return the IP addresses of each VLAN that the command may remove addresses from.
+def _get_ip_removals(db, object_name, object_type, ip_to_remove):
+    """Return [(interface_name, ip)] for the interfaces the command removes IPs from; ip None means all.
 
-    For example: {'Vlan1000': {ip_interface('192.168.0.1/21'), ip_interface('fc02:1000::1/64')}}
+    For example, config vrf del Vrf1 with Vlan1000 and Loopback1 bound to Vrf1 gives
+    [('Vlan1000', None), ('Loopback1', None)]. For VRF or VNET deletion only VLANs and Loopbacks
+    are listed, the interfaces that DHCP relay configuration depends on.
     """
-    # VLAN_INTERFACE has two kinds of entries: 'Vlan1000' is the VLAN itself and holds the VRF or
-    # VNET it is bound to, and ('Vlan1000', '192.168.0.1/21') is one IP address of Vlan1000
-    vlan_interface = db.get_table("VLAN_INTERFACE")
-    if object_type in INTERFACE_IP_OBJECT_TYPES:
-        vlans = [object_name] if object_name.startswith("Vlan") else []
-    elif object_type in ("vrf", "vnet"):
-        # Deleting a VRF or VNET removes the IP addresses of every VLAN bound to it
+    if object_type == "interface_ip":
+        return [(object_name, ip_to_remove)]
+    if object_type in ("interface_vrf_bind", "interface_vrf_unbind"):
+        return [(object_name, None)]
+    if object_type in ("vrf", "vnet"):
+        # Deleting a VRF or VNET removes all IPs of every interface bound to it
         bind_field = "vrf_name" if object_type == "vrf" else "vnet_name"
-        vlans = [key for key, entry in vlan_interface.items()
-                 if not isinstance(key, tuple) and entry.get(bind_field) == object_name]
-    else:
-        return {}
-
-    prefixes = {vlan_name: set() for vlan_name in vlans}
-    for key in vlan_interface:
-        if isinstance(key, tuple) and len(key) == 2 and key[0] in prefixes:
-            prefixes[key[0]].add(ipaddress.ip_interface(key[1]))
-    return prefixes
+        return [(key, None) for table in ("VLAN_INTERFACE", "LOOPBACK_INTERFACE")
+                for key, entry in db.get_table(table).items()
+                if not isinstance(key, tuple) and entry.get(bind_field) == object_name]
+    return []
 
 
 def _get_interface_removals(db, object_name, object_type, ip_to_remove=None):
@@ -63,66 +58,70 @@ def _get_interface_removals(db, object_name, object_type, ip_to_remove=None):
     """
     if object_type in ("interface", "vlan"):
         return [object_name]
+    if object_type == "interface_vrf_bind":
+        # Binding a VRF deletes the interface entry and adds it back
+        return []
 
     loopback_interface = db.get_table("LOOPBACK_INTERFACE")
-    if object_type in ("vrf", "vnet"):
-        # Deleting a VRF or VNET deletes the entry of each Loopback bound to it
-        bind_field = "vrf_name" if object_type == "vrf" else "vnet_name"
-        return [key for key, entry in loopback_interface.items()
-                if not isinstance(key, tuple) and entry.get(bind_field) == object_name]
-
-    if object_type not in INTERFACE_IP_OBJECT_TYPES or object_name not in loopback_interface:
-        return []
-    if object_type == "interface_vrf_unbind":
-        # Unbinding a VRF deletes the interface entry
-        return [object_name]
-    if object_type == "interface_ip":
-        # Removing the last IP of a Loopback deletes its entry, unless it is bound to a VRF or VNET
-        # or uses IPv6 link-local only mode
-        entry = loopback_interface[object_name]
-        current = {ipaddress.ip_interface(key[1]) for key in loopback_interface
-                   if isinstance(key, tuple) and len(key) == 2 and key[0] == object_name}
-        remaining = current - {ip_to_remove}
-        if (not remaining and not entry.get("vrf_name") and not entry.get("vnet_name") and
-                entry.get("ipv6_use_link_local_only") != "enable"):
-            return [object_name]
-    # Binding a VRF deletes the interface entry and adds it back
-    return []
+    removals = []
+    for interface_name, ip in _get_ip_removals(db, object_name, object_type, ip_to_remove):
+        entry = loopback_interface.get(interface_name)
+        if entry is None:
+            continue
+        if ip is not None:
+            # Removing one IP deletes the entry only if no IP is left and the Loopback is not bound
+            # to a VRF or VNET and does not use IPv6 link-local only mode
+            ips_left = {ipaddress.ip_interface(key[1]) for key in loopback_interface
+                        if isinstance(key, tuple) and key[0] == interface_name} - {ip}
+            if (ips_left or entry.get("vrf_name") or entry.get("vnet_name") or
+                    entry.get("ipv6_use_link_local_only") == "enable"):
+                continue
+        # Removing all IPs (vrf unbind, VRF or VNET deletion) deletes the entry
+        removals.append(interface_name)
+    return removals
 
 
 def _check_legacy_dhcpv4_relay_dependencies(db, object_name, object_type, ip_to_remove):
-    # YANG enforces that VLAN.dhcp_servers needs an IPv4 prefix on the same VLAN in VLAN_INTERFACE,
-    # so we check each VLAN the command leaves without IPv4 and reject the command while
-    # VLAN.dhcp_servers is set.
+    # YANG enforces that VLAN.dhcp_servers needs an IPv4 address on the same VLAN, so we check each
+    # VLAN the command leaves without IPv4 and reject the command while VLAN.dhcp_servers is set.
+    vlan_interface = db.get_table("VLAN_INTERFACE")
     problems = []
-    for vlan_name, prefixes in _get_vlan_prefixes(db, object_name, object_type).items():
-        dhcp_servers = db.get_entry("VLAN", vlan_name).get(DHCPV4_SERVERS)
-        ipv4_prefixes = {prefix for prefix in prefixes if prefix.version == 4}
-        # ip remove removes its one prefix; the other commands remove every prefix
-        removes_last_ipv4 = ipv4_prefixes and (object_type != "interface_ip" or ipv4_prefixes == {ip_to_remove})
-        if dhcp_servers and removes_last_ipv4:
+    for interface_name, ip in _get_ip_removals(db, object_name, object_type, ip_to_remove):
+        # Removing all IPs leaves no IPv4; removing one leaves none only if it is the only IPv4 address
+        if ip is not None:
+            # Like YANG, an address without ':' is IPv4
+            ipv4s = {ipaddress.ip_interface(key[1]) for key in vlan_interface
+                     if isinstance(key, tuple) and key[0] == interface_name and ":" not in key[1]}
+            if ipv4s != {ip}:
+                continue
+        dhcp_servers = db.get_entry("VLAN", interface_name).get(DHCPV4_SERVERS)
+        if dhcp_servers:
             problems.append(
                 "Cannot remove the last IPv4 address of interface {}, legacy DHCP servers are still configured,"
                 " remove them first: config vlan dhcp_relay del {} {} --relay-type legacy".format(
-                    vlan_name, vlan_name[len("Vlan"):], " ".join(dhcp_servers)))
+                    interface_name, interface_name[len("Vlan"):], " ".join(dhcp_servers)))
     return problems
 
 
 def _check_legacy_dhcpv6_relay_dependencies(db, object_name, object_type, ip_to_remove):
-    # YANG enforces that VLAN.dhcpv6_servers needs an IPv6 prefix on the same VLAN in VLAN_INTERFACE,
-    # so we check each VLAN the command leaves without IPv6 and reject the command while
-    # VLAN.dhcpv6_servers is set.
+    # YANG enforces that VLAN.dhcpv6_servers needs an IPv6 address on the same VLAN, so we check each
+    # VLAN the command leaves without IPv6 and reject the command while VLAN.dhcpv6_servers is set.
+    vlan_interface = db.get_table("VLAN_INTERFACE")
     problems = []
-    for vlan_name, prefixes in _get_vlan_prefixes(db, object_name, object_type).items():
-        dhcpv6_servers = db.get_entry("VLAN", vlan_name).get(DHCPV6_SERVERS)
-        ipv6_prefixes = {prefix for prefix in prefixes if prefix.version == 6}
-        # ip remove removes its one prefix; the other commands remove every prefix
-        removes_last_ipv6 = ipv6_prefixes and (object_type != "interface_ip" or ipv6_prefixes == {ip_to_remove})
-        if dhcpv6_servers and removes_last_ipv6:
+    for interface_name, ip in _get_ip_removals(db, object_name, object_type, ip_to_remove):
+        # Removing all IPs leaves no IPv6; removing one leaves none only if it is the only IPv6 address
+        if ip is not None:
+            # Like YANG, an address with ':' is IPv6
+            ipv6s = {ipaddress.ip_interface(key[1]) for key in vlan_interface
+                     if isinstance(key, tuple) and key[0] == interface_name and ":" in key[1]}
+            if ipv6s != {ip}:
+                continue
+        dhcpv6_servers = db.get_entry("VLAN", interface_name).get(DHCPV6_SERVERS)
+        if dhcpv6_servers:
             problems.append(
                 "Cannot remove the last IPv6 address of interface {}, legacy DHCP servers are still configured,"
                 " remove them first: config vlan dhcp_relay del {} {} --relay-type legacy".format(
-                    vlan_name, vlan_name[len("Vlan"):], " ".join(dhcpv6_servers)))
+                    interface_name, interface_name[len("Vlan"):], " ".join(dhcpv6_servers)))
     return problems
 
 
