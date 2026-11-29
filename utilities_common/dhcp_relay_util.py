@@ -30,7 +30,7 @@ def handle_restart_dhcp_relay_service():
 
 
 def _get_vlan_prefixes(db, object_name, object_type):
-    """Return {vlan_name: set of ipaddress.ip_interface} for each VLAN whose prefixes the command removes."""
+    """Return {vlan_name: set of ipaddress.ip_interface}, the current prefixes of each VLAN the command acts on."""
     # VLAN_INTERFACE keys: 'Vlan1000' holds vrf_name/vnet_name,
     # ('Vlan1000', '192.168.0.1/21') is one IP prefix of Vlan1000
     vlan_interface = db.get_table("VLAN_INTERFACE")
@@ -49,28 +49,6 @@ def _get_vlan_prefixes(db, object_name, object_type):
         if isinstance(key, tuple) and len(key) == 2 and key[0] in prefixes:
             prefixes[key[0]].add(ipaddress.ip_interface(key[1]))
     return prefixes
-
-
-def _get_vlan_ipv4_removals(db, object_name, object_type, ip_to_remove=None):
-    """Return the VLANs that the command leaves without IPv4, among those that have IPv4 before it."""
-    removals = []
-    for vlan_name, prefixes in _get_vlan_prefixes(db, object_name, object_type).items():
-        ipv4_prefixes = {prefix for prefix in prefixes if prefix.version == 4}
-        # ip remove removes its one prefix; the other commands remove every prefix
-        if ipv4_prefixes and (object_type != "interface_ip" or ipv4_prefixes == {ip_to_remove}):
-            removals.append(vlan_name)
-    return removals
-
-
-def _get_vlan_ipv6_removals(db, object_name, object_type, ip_to_remove=None):
-    """Return the VLANs that the command leaves without IPv6, among those that have IPv6 before it."""
-    removals = []
-    for vlan_name, prefixes in _get_vlan_prefixes(db, object_name, object_type).items():
-        ipv6_prefixes = {prefix for prefix in prefixes if prefix.version == 6}
-        # ip remove removes its one prefix; the other commands remove every prefix
-        if ipv6_prefixes and (object_type != "interface_ip" or ipv6_prefixes == {ip_to_remove}):
-            removals.append(vlan_name)
-    return removals
 
 
 def _get_interface_removals(db, object_name, object_type, ip_to_remove=None):
@@ -109,14 +87,17 @@ def _get_interface_removals(db, object_name, object_type, ip_to_remove=None):
     return []
 
 
-def _check_legacy_dhcpv4_relay_dependencies(db, vlan_ipv4_removals):
+def _check_legacy_dhcpv4_relay_dependencies(db, object_name, object_type, ip_to_remove):
     # YANG enforces that VLAN.dhcp_servers needs an IPv4 prefix on the same VLAN in VLAN_INTERFACE,
     # so we check each VLAN the command leaves without IPv4 and reject the command while
     # VLAN.dhcp_servers is set.
     problems = []
-    for vlan_name in vlan_ipv4_removals:
+    for vlan_name, prefixes in _get_vlan_prefixes(db, object_name, object_type).items():
         dhcp_servers = db.get_entry("VLAN", vlan_name).get(DHCPV4_SERVERS)
-        if dhcp_servers:
+        ipv4_prefixes = {prefix for prefix in prefixes if prefix.version == 4}
+        # ip remove removes its one prefix; the other commands remove every prefix
+        removes_last_ipv4 = ipv4_prefixes and (object_type != "interface_ip" or ipv4_prefixes == {ip_to_remove})
+        if dhcp_servers and removes_last_ipv4:
             problems.append(
                 "Cannot remove the last IPv4 address of interface {}, legacy DHCP servers are still configured,"
                 " remove them first: config vlan dhcp_relay del {} {} --relay-type legacy".format(
@@ -124,14 +105,17 @@ def _check_legacy_dhcpv4_relay_dependencies(db, vlan_ipv4_removals):
     return problems
 
 
-def _check_legacy_dhcpv6_relay_dependencies(db, vlan_ipv6_removals):
+def _check_legacy_dhcpv6_relay_dependencies(db, object_name, object_type, ip_to_remove):
     # YANG enforces that VLAN.dhcpv6_servers needs an IPv6 prefix on the same VLAN in VLAN_INTERFACE,
     # so we check each VLAN the command leaves without IPv6 and reject the command while
     # VLAN.dhcpv6_servers is set.
     problems = []
-    for vlan_name in vlan_ipv6_removals:
+    for vlan_name, prefixes in _get_vlan_prefixes(db, object_name, object_type).items():
         dhcpv6_servers = db.get_entry("VLAN", vlan_name).get(DHCPV6_SERVERS)
-        if dhcpv6_servers:
+        ipv6_prefixes = {prefix for prefix in prefixes if prefix.version == 6}
+        # ip remove removes its one prefix; the other commands remove every prefix
+        removes_last_ipv6 = ipv6_prefixes and (object_type != "interface_ip" or ipv6_prefixes == {ip_to_remove})
+        if dhcpv6_servers and removes_last_ipv6:
             problems.append(
                 "Cannot remove the last IPv6 address of interface {}, legacy DHCP servers are still configured,"
                 " remove them first: config vlan dhcp_relay del {} {} --relay-type legacy".format(
@@ -139,8 +123,9 @@ def _check_legacy_dhcpv6_relay_dependencies(db, vlan_ipv6_removals):
     return problems
 
 
-def _check_dhcpv4_relay_dependencies(db, object_name, object_type, interface_removals):
+def _check_dhcpv4_relay_dependencies(db, object_name, object_type, ip_to_remove):
     relay_table = db.get_table(DHCPV4_RELAY_TABLE)
+    interface_removals = _get_interface_removals(db, object_name, object_type, ip_to_remove)
     problems = []
 
     if object_type == "vlan" and object_name in relay_table:
@@ -200,13 +185,12 @@ def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ip_to_remov
     """Abort the CLI command if deleting or changing the target object would leave DHCP relay
     configuration that YANG rejects.
 
-    First works out what the command removes: the VLANs left without IPv4 (used by the legacy DHCPv4
-    check), the VLANs left without IPv6 (used by the legacy DHCPv6 check) and the interfaces (used by
-    the SONiC DHCPv4 check). Then runs every check, one per DHCP relay configuration:
-        - legacy DHCPv4: VLAN.dhcp_servers
-        - legacy DHCPv6: VLAN.dhcpv6_servers
-        - SONiC DHCPv4: DHCPV4_RELAY table
-        - SONiC DHCPv6: DHCP_RELAY table
+    Runs every check, one per DHCP relay configuration; each check works out what the command
+    removes that its configuration depends on:
+        - legacy DHCPv4: VLAN.dhcp_servers needs an IPv4 prefix on its VLAN
+        - legacy DHCPv6: VLAN.dhcpv6_servers needs an IPv6 prefix on its VLAN
+        - SONiC DHCPv4: DHCPV4_RELAY needs its VLAN, source_interface and server_vrf
+        - SONiC DHCPv6: DHCP_RELAY needs its VLAN
     Each check returns all the problems it finds; the command fails with all of them, one per line,
     so the user can fix everything in one go.
 
@@ -230,12 +214,9 @@ def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ip_to_remov
     if object_type not in VALID_DEPENDENCY_OBJECT_TYPES:
         raise ValueError("Unsupported object_type: {}".format(object_type))
 
-    vlan_ipv4_removals = _get_vlan_ipv4_removals(db, object_name, object_type, ip_to_remove)
-    vlan_ipv6_removals = _get_vlan_ipv6_removals(db, object_name, object_type, ip_to_remove)
-    interface_removals = _get_interface_removals(db, object_name, object_type, ip_to_remove)
-    problems = (_check_legacy_dhcpv4_relay_dependencies(db, vlan_ipv4_removals) +
-                _check_legacy_dhcpv6_relay_dependencies(db, vlan_ipv6_removals) +
-                _check_dhcpv4_relay_dependencies(db, object_name, object_type, interface_removals) +
+    problems = (_check_legacy_dhcpv4_relay_dependencies(db, object_name, object_type, ip_to_remove) +
+                _check_legacy_dhcpv6_relay_dependencies(db, object_name, object_type, ip_to_remove) +
+                _check_dhcpv4_relay_dependencies(db, object_name, object_type, ip_to_remove) +
                 _check_dhcpv6_relay_dependencies(db, object_name, object_type))
     if problems:
         ctx.fail("\n".join(problems))
