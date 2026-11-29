@@ -37,6 +37,10 @@ def _get_vlan_ipaddresses(db, vlan_name):
 
 
 def _check_legacy_dhcp_relay_dependencies(db, object_name, object_type, ips_to_remove=None):
+    # YANG enforces that legacy VLAN.dhcp_servers / VLAN.dhcpv6_servers have a
+    # same-family VLAN_INTERFACE IP prefix on the same VLAN, so check VLAN IP
+    # removals (direct, VRF/VNET bind/unbind, or VRF/VNET delete) and reject
+    # removing the last IP of that family while legacy servers remain.
     if object_type == "vlan_ip":
         if not object_name.startswith("Vlan"):
             return
