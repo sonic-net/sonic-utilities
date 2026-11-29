@@ -166,7 +166,7 @@ def _check_dhcpv4_relay_dependencies(db, object_name, object_type, ip_to_remove)
     return problems
 
 
-def _check_dhcpv6_relay_dependencies(db, object_name, object_type):
+def _check_dhcpv6_relay_dependencies(db, object_name, object_type, ip_to_remove):
     # YANG enforces that each DHCP_RELAY key is an existing VLAN, so we check VLAN deletion and
     # reject it while DHCP_RELAY has an entry for that VLAN.
     if object_type != "vlan" or object_name not in db.get_keys(DHCP_RELAY_TABLE):
@@ -217,6 +217,6 @@ def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ip_to_remov
     problems = (_check_legacy_dhcpv4_relay_dependencies(db, object_name, object_type, ip_to_remove) +
                 _check_legacy_dhcpv6_relay_dependencies(db, object_name, object_type, ip_to_remove) +
                 _check_dhcpv4_relay_dependencies(db, object_name, object_type, ip_to_remove) +
-                _check_dhcpv6_relay_dependencies(db, object_name, object_type))
+                _check_dhcpv6_relay_dependencies(db, object_name, object_type, ip_to_remove))
     if problems:
         ctx.fail("\n".join(problems))
