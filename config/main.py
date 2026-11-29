@@ -434,8 +434,6 @@ def get_interface_ipaddresses(config_db, interface_name):
 
     return ipaddresses
 
-
-
 def is_vrf_exists(config_db, vrf_name):
     """Check if VRF exists
     """
