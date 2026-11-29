@@ -29,7 +29,7 @@ def handle_restart_dhcp_relay_service():
         ctx.fail("Restart service dhcp_relay failed with error {}".format(e))
 
 
-def _get_vlan_ip_removals(db, object_name, object_type, ips_to_remove=None):
+def _get_vlan_ip_removals(db, object_name, object_type, ip_to_remove=None):
     """Return the VLAN IP prefixes that the command removes.
 
     Returns a list of (vlan_name, removing, remaining), one item per VLAN that loses at least
@@ -44,28 +44,28 @@ def _get_vlan_ip_removals(db, object_name, object_type, ips_to_remove=None):
     vlan_interface = db.get_table("VLAN_INTERFACE")
     if object_type in INTERFACE_IP_OBJECT_TYPES:
         vlans = [object_name] if object_name.startswith("Vlan") else []
-        if object_type != "interface_ip":
-            # Binding or unbinding a VRF removes every prefix of the interface, so ips_to_remove is not used
-            ips_to_remove = None
     else:
-        # Deleting a VRF or VNET removes every prefix of each VLAN bound to it, so ips_to_remove is not used
+        # Deleting a VRF or VNET removes the prefixes of each VLAN bound to it
         bind_field = "vrf_name" if object_type == "vrf" else "vnet_name"
         vlans = [key for key, entry in vlan_interface.items()
                  if not isinstance(key, tuple) and entry.get(bind_field) == object_name]
-        ips_to_remove = None
 
     removals = []
     for vlan_name in vlans:
         current = {ipaddress.ip_interface(key[1]) for key in vlan_interface
                    if isinstance(key, tuple) and len(key) == 2 and key[0] == vlan_name}
-        # Ignore prefixes the VLAN does not have
-        removing = current if ips_to_remove is None else current & set(ips_to_remove)
+        if object_type == "interface_ip":
+            # ip remove removes one prefix; ignore it if the VLAN does not have it
+            removing = current & {ip_to_remove}
+        else:
+            # vrf bind, vrf unbind and VRF or VNET deletion remove every prefix
+            removing = current
         if removing:
             removals.append((vlan_name, removing, current - removing))
     return removals
 
 
-def _get_interface_removals(db, object_name, object_type, ips_to_remove=None):
+def _get_interface_removals(db, object_name, object_type, ip_to_remove=None):
     """Return the interfaces that the command removes, as YANG sees them.
 
     YANG finds an interface in PORT, PORTCHANNEL, VLAN or, for a Loopback, LOOPBACK_INTERFACE.
@@ -93,7 +93,7 @@ def _get_interface_removals(db, object_name, object_type, ips_to_remove=None):
         entry = loopback_interface[object_name]
         current = {ipaddress.ip_interface(key[1]) for key in loopback_interface
                    if isinstance(key, tuple) and len(key) == 2 and key[0] == object_name}
-        remaining = set() if ips_to_remove is None else current - set(ips_to_remove)
+        remaining = current - {ip_to_remove}
         if (not remaining and not entry.get("vrf_name") and not entry.get("vnet_name") and
                 entry.get("ipv6_use_link_local_only") != "enable"):
             return [object_name]
@@ -196,7 +196,7 @@ def _check_dhcpv6_relay_dependencies(db, object_name, object_type):
     ]
 
 
-def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ips_to_remove=None):
+def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ip_to_remove=None):
     """Abort the CLI command if deleting or changing the target object would leave DHCP relay
     configuration that YANG rejects.
 
@@ -224,14 +224,14 @@ def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ips_to_remo
             - 'interface_vrf_bind': config interface vrf bind; removes all IPs of the interface.
             - 'interface_vrf_unbind': config interface vrf unbind; removes all IPs and the entry
               of the interface.
-        ips_to_remove: For 'interface_ip', iterable of ip_interface objects being removed;
-            None means all IPs of object_name. Not used by other object types.
+        ip_to_remove: For 'interface_ip', the ip_interface object being removed.
+            Not used by other object types.
     """
     if object_type not in VALID_DEPENDENCY_OBJECT_TYPES:
         raise ValueError("Unsupported object_type: {}".format(object_type))
 
-    vlan_ip_removals = _get_vlan_ip_removals(db, object_name, object_type, ips_to_remove)
-    interface_removals = _get_interface_removals(db, object_name, object_type, ips_to_remove)
+    vlan_ip_removals = _get_vlan_ip_removals(db, object_name, object_type, ip_to_remove)
+    interface_removals = _get_interface_removals(db, object_name, object_type, ip_to_remove)
     problems = (_check_legacy_dhcpv4_relay_dependencies(db, vlan_ip_removals) +
                 _check_legacy_dhcpv6_relay_dependencies(db, vlan_ip_removals) +
                 _check_dhcpv4_relay_dependencies(db, object_name, object_type, interface_removals) +

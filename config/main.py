@@ -6741,7 +6741,7 @@ def remove(ctx, interface_name, ip_addr):
     table_name = get_interface_table_name(interface_name)
     if table_name == "":
         ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan/Loopback]")
-    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_ip', [ip_address])
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_ip', ip_address)
     interface_addresses = get_interface_ipaddresses(config_db, interface_name)
     # If we deleting the last IP entry of the interface, check whether a static route present for the RIF
     # before deleting the entry and also the RIF.

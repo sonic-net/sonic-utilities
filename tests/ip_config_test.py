@@ -607,7 +607,7 @@ class TestConfigIP(object):
         ctx = mock.Mock()
         dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db.cfgdb, 'Loopback1', 'interface_vrf_bind')
         dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db.cfgdb, 'Loopback1', 'interface_ip',
-                                                      [ipaddress.ip_interface('10.10.10.10/32')])
+                                                      ipaddress.ip_interface('10.10.10.10/32'))
         ctx.fail.assert_not_called()
 
         db.cfgdb.set_entry('DHCPV4_RELAY', 'Vlan1000', None)
