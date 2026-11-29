@@ -65,7 +65,7 @@ def _get_vlan_ip_removals(db, object_name, object_type, ips_to_remove=None):
     return removals
 
 
-def _get_removed_interfaces(db, object_name, object_type, ips_to_remove=None):
+def _get_interface_removals(db, object_name, object_type, ips_to_remove=None):
     """Return the interfaces that the command removes, as YANG sees them.
 
     YANG finds an interface in PORT, PORTCHANNEL, VLAN or, for a Loopback, LOOPBACK_INTERFACE.
@@ -139,7 +139,7 @@ def _check_legacy_dhcpv6_relay_dependencies(db, vlan_ip_removals):
     return problems
 
 
-def _check_dhcpv4_relay_dependencies(db, object_name, object_type, removed_interfaces):
+def _check_dhcpv4_relay_dependencies(db, object_name, object_type, interface_removals):
     relay_table = db.get_table(DHCPV4_RELAY_TABLE)
     problems = []
 
@@ -156,7 +156,7 @@ def _check_dhcpv4_relay_dependencies(db, object_name, object_type, removed_inter
     # DHCPV4_RELAY entry uses that interface as source_interface.
     for relay_vlan, entry in relay_table.items():
         source_interface = entry.get("source_interface")
-        if source_interface not in removed_interfaces:
+        if source_interface not in interface_removals:
             continue
         if object_type == "vlan" and relay_vlan == object_name:
             # The VLAN's own entry is already reported above, and removing it removes this too
@@ -231,10 +231,10 @@ def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ips_to_remo
         raise ValueError("Unsupported object_type: {}".format(object_type))
 
     vlan_ip_removals = _get_vlan_ip_removals(db, object_name, object_type, ips_to_remove)
-    removed_interfaces = _get_removed_interfaces(db, object_name, object_type, ips_to_remove)
+    interface_removals = _get_interface_removals(db, object_name, object_type, ips_to_remove)
     problems = (_check_legacy_dhcpv4_relay_dependencies(db, vlan_ip_removals) +
                 _check_legacy_dhcpv6_relay_dependencies(db, vlan_ip_removals) +
-                _check_dhcpv4_relay_dependencies(db, object_name, object_type, removed_interfaces) +
+                _check_dhcpv4_relay_dependencies(db, object_name, object_type, interface_removals) +
                 _check_dhcpv6_relay_dependencies(db, object_name, object_type))
     if problems:
         ctx.fail("\n".join(problems))
