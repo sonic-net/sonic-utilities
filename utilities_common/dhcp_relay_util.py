@@ -48,12 +48,15 @@ def _get_after_removal(db, object_name, object_type, ip_to_remove):
         # Deleting a VRF or VNET removes all IPs and the entry of every interface bound to it. YANG
         # finds a VLAN in VLAN, which stays, but a Loopback in LOOPBACK_INTERFACE, so the Loopback is gone.
         bind_field = "vrf_name" if object_type == "vrf" else "vnet_name"
-        bound = [key for table in ("VLAN_INTERFACE", "LOOPBACK_INTERFACE")
-                 for key, entry in db.get_table(table).items()
-                 if not isinstance(key, tuple) and entry.get(bind_field) == object_name]
-        after_removal.no_ipv4 += bound
-        after_removal.no_ipv6 += bound
-        after_removal.no_intf += [intf for intf in bound if intf.startswith("Loopback")]
+        intfs_bound_to_vrf_or_vnet = []
+        for table in ("VLAN_INTERFACE", "LOOPBACK_INTERFACE"):
+            for key, entry in db.get_table(table).items():
+                # 'Vlan1000' is the interface itself and holds vrf_name/vnet_name; ('Vlan1000', ip) is one of its IPs
+                if not isinstance(key, tuple) and entry.get(bind_field) == object_name:
+                    intfs_bound_to_vrf_or_vnet.append(key)
+        after_removal.no_ipv4 += intfs_bound_to_vrf_or_vnet
+        after_removal.no_ipv6 += intfs_bound_to_vrf_or_vnet
+        after_removal.no_intf += [intf for intf in intfs_bound_to_vrf_or_vnet if intf.startswith("Loopback")]
         if object_type == "vrf":
             after_removal.no_vrf.append(object_name)
         return after_removal
