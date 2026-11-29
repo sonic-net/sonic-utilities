@@ -68,6 +68,10 @@ def _get_after_removal(db, object_name, object_type, ip_to_remove):
     elif object_name.startswith("Loopback"):
         table = db.get_table("LOOPBACK_INTERFACE")
     else:
+        # Ethernet ports, PortChannels and sub-interfaces end up here. No DHCP relay configuration
+        # depends on their IPs or interface entries, so nothing is missing. The callers pass every
+        # interface type so that they do not need to know which ones DHCP relay cares about; a rule
+        # for another interface type in the future only needs a new elif above.
         return after_removal
 
     if object_type == "interface_ip":
