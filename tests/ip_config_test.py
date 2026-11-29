@@ -496,7 +496,7 @@ class TestConfigIP(object):
                 result = runner.invoke(remove, ["Vlan1000", ip], obj=obj)
             print(result.exit_code, result.output)
             assert result.exit_code != 0
-            assert "Cannot remove the last IPv{} address of interface Vlan1000, legacy DHCP servers are still " \
+            assert "Cannot leave interface Vlan1000 without an IPv{} address, legacy DHCP servers are still " \
                    "configured, remove them first: config vlan dhcp_relay del 1000 {} --relay-type legacy".format(
                        version, servers) in result.output
             assert mock_run_command.call_count == 0
@@ -524,7 +524,7 @@ class TestConfigIP(object):
         runner = CliRunner()
         db = Db()
         obj = {'config_db': db.cfgdb, 'namespace': db.db.namespace}
-        error = "Cannot remove the last IPv4 address of interface Vlan1000"
+        error = "Cannot leave interface Vlan1000 without an IPv4 address"
 
         result = runner.invoke(config.config.commands["interface"].commands["vrf"].commands["bind"],
                                ["Vlan1000", "Vrf1"], obj=obj)
@@ -560,10 +560,10 @@ class TestConfigIP(object):
         result = runner.invoke(config.config.commands["vrf"].commands["del"], ["Vrf1"], obj=obj)
         print(result.exit_code, result.output)
         assert result.exit_code != 0
-        assert ("Error: Cannot remove the last IPv4 address of interface Vlan1000, legacy DHCP servers are still "
+        assert ("Error: Cannot leave interface Vlan1000 without an IPv4 address, legacy DHCP servers are still "
                 "configured, remove them first: config vlan dhcp_relay del 1000 192.0.0.1 192.0.0.2 192.0.0.3 "
                 "192.0.0.4 --relay-type legacy\n"
-                "Cannot remove the last IPv6 address of interface Vlan1000, legacy DHCP servers are still "
+                "Cannot leave interface Vlan1000 without an IPv6 address, legacy DHCP servers are still "
                 "configured, remove them first: config vlan dhcp_relay del 1000 fc02:2000::1 --relay-type legacy\n"
                 "VRF 'Vrf1' is in use for dhcp_relay configurations for Vlan2000, remove it first: "
                 "config dhcpv4_relay del Vlan2000 --server-vrf\n") in result.output
@@ -627,7 +627,7 @@ class TestConfigIP(object):
         result = runner.invoke(config.config.commands["vnet"].commands["del"], ["Vnet_1000"], obj=db)
         print(result.exit_code, result.output)
         assert result.exit_code != 0
-        assert "Cannot remove the last IPv4 address of interface Vlan1000" in result.output
+        assert "Cannot leave interface Vlan1000 without an IPv4 address" in result.output
         assert "Vnet_1000" in db.cfgdb.get_table('VNET')
         assert db.cfgdb.get_entry('VLAN_INTERFACE', 'Vlan1000').get('vnet_name') == 'Vnet_1000'
         assert ('Vlan1000', '192.168.0.1/21') in db.cfgdb.get_table('VLAN_INTERFACE')

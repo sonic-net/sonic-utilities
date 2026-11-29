@@ -7787,7 +7787,7 @@ VLAN interface names take the form of `vlan<vlan_id>`. E.g., VLAN 100 will be na
   admin@sonic:~$ sudo config interface vlan100 ip remove 10.11.12.13/24
   ```
 
-The last IPv4 address of a VLAN cannot be removed while the VLAN has legacy DHCPv4 servers (`VLAN` `dhcp_servers`), and the last IPv6 address cannot be removed while it has legacy DHCPv6 servers (`VLAN` `dhcpv6_servers`). Remove them first with `config vlan dhcp_relay del <vlan_id> <servers> --relay-type legacy`. The same check applies to `config interface vrf bind/unbind`, `config vrf del` and `config vnet del`, which remove the IP addresses of the affected VLANs. Servers in `DHCPV4_RELAY` and `DHCP_RELAY` do not block the removal. Removing the last IP address of a loopback interface that is not bound to a VRF also deletes the loopback interface, so it fails while a `DHCPV4_RELAY` entry uses it as `source_interface`.
+A VLAN cannot be left without an IPv4 address while it has legacy DHCPv4 servers (`VLAN` `dhcp_servers`), or without an IPv6 address while it has legacy DHCPv6 servers (`VLAN` `dhcpv6_servers`). Remove them first with `config vlan dhcp_relay del <vlan_id> <servers> --relay-type legacy`. The same check applies to `config interface vrf bind/unbind`, `config vrf del` and `config vnet del`, which remove all IP addresses of the affected VLANs. Servers in `DHCPV4_RELAY` and `DHCP_RELAY` do not block the removal. Removing the last IP address of a loopback interface that is not bound to a VRF also deletes the loopback interface, so it fails while a `DHCPV4_RELAY` entry uses it as `source_interface`.
 
 **config interface pfc priority <interface_name> <priority> (on | off)**
 

@@ -107,7 +107,7 @@ def _check_legacy_dhcpv4_relay_dependencies(db, after_removal):
         dhcp_servers = db.get_entry("VLAN", interface_name).get(DHCPV4_SERVERS)
         if dhcp_servers:
             problems.append(
-                "Cannot remove the last IPv4 address of interface {}, legacy DHCP servers are still configured,"
+                "Cannot leave interface {} without an IPv4 address, legacy DHCP servers are still configured,"
                 " remove them first: config vlan dhcp_relay del {} {} --relay-type legacy".format(
                     interface_name, interface_name[len("Vlan"):], " ".join(dhcp_servers)))
     return problems
@@ -121,7 +121,7 @@ def _check_legacy_dhcpv6_relay_dependencies(db, after_removal):
         dhcpv6_servers = db.get_entry("VLAN", interface_name).get(DHCPV6_SERVERS)
         if dhcpv6_servers:
             problems.append(
-                "Cannot remove the last IPv6 address of interface {}, legacy DHCP servers are still configured,"
+                "Cannot leave interface {} without an IPv6 address, legacy DHCP servers are still configured,"
                 " remove them first: config vlan dhcp_relay del {} {} --relay-type legacy".format(
                     interface_name, interface_name[len("Vlan"):], " ".join(dhcpv6_servers)))
     return problems
