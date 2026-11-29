@@ -27,73 +27,65 @@ def handle_restart_dhcp_relay_service():
         ctx.fail("Restart service dhcp_relay failed with error {}".format(e))
 
 
-def _get_vlans_losing_last_ip(db, object_name, object_type, ip_version, ips_to_remove=None):
-    """Return VLAN names that would lose their last IP prefix of ip_version.
+def _get_target_vlans(db, object_name, object_type):
+    """Return VLAN names whose IP addresses are affected by the operation.
 
     In VLAN_INTERFACE, base entries are strings ('Vlan1000', holding vrf_name/vnet_name)
     and IP entries are 2-tuples (('Vlan1000', '192.168.0.1/21')).
     """
     if object_type == "vlan_ip":
-        if not object_name.startswith("Vlan"):
-            return []
-        target_vlans = [object_name]
-        vlan_intf_keys = db.get_keys("VLAN_INTERFACE")
-    elif object_type in ("vrf", "vnet"):
-        # Deleting a VRF or VNET strips all IP prefixes from every VLAN bound to it.
+        return [object_name] if object_name.startswith("Vlan") else []
+    if object_type in ("vrf", "vnet"):
+        # Deleting a VRF or VNET strips all IPs from every VLAN bound to it.
         bind_field = "vrf_name" if object_type == "vrf" else "vnet_name"
-        vlan_intf_table = db.get_table("VLAN_INTERFACE")
-        target_vlans = [
-            key for key, entry in vlan_intf_table.items()
+        return [
+            key for key, entry in db.get_table("VLAN_INTERFACE").items()
             if not isinstance(key, tuple) and entry.get(bind_field) == object_name
         ]
-        if not target_vlans:
-            return []
-        vlan_intf_keys = vlan_intf_table.keys()
-        ips_to_remove = None
-    else:
-        return []
+    return []
 
-    target_set = set(target_vlans)
-    ips_by_vlan = {vlan: set() for vlan in target_vlans}
-    for key in vlan_intf_keys:
-        if isinstance(key, tuple) and len(key) == 2 and key[0] in target_set:
-            ip = ipaddress.ip_interface(key[1])
-            if ip.version == ip_version:
-                ips_by_vlan[key[0]].add(ip)
 
-    losing = []
-    for vlan in target_vlans:
-        current = ips_by_vlan[vlan]
-        removing = current if ips_to_remove is None else current & set(ips_to_remove)
-        if removing and not (current - removing):
-            losing.append(vlan)
-    return losing
+def _get_vlan_ipaddresses(db, vlan_name):
+    """Return the set of ip_interface prefixes configured on vlan_name in VLAN_INTERFACE."""
+    ipaddresses = set()
+    for key in db.get_keys("VLAN_INTERFACE"):
+        if isinstance(key, tuple) and len(key) == 2 and key[0] == vlan_name:
+            ipaddresses.add(ipaddress.ip_interface(key[1]))
+    return ipaddresses
 
 
 def _check_legacy_dhcpv4_relay_dependencies(db, object_name, object_type, ips_to_remove=None):
     # YANG enforces that legacy VLAN.dhcp_servers requires an IPv4 prefix in VLAN_INTERFACE
     # on the same VLAN, so check VLAN IP removals and reject removing the last IPv4 prefix
     # while VLAN.dhcp_servers is configured.
-    for vlan_name in _get_vlans_losing_last_ip(db, object_name, object_type, 4, ips_to_remove):
-        dhcp_servers = db.get_entry("VLAN", vlan_name).get(DHCPV4_SERVERS)
-        if dhcp_servers:
-            raise ValueError(
-                "Cannot remove the last IPv4 address of interface {}, legacy DHCP servers are still configured,"
-                " remove them first: config vlan dhcp_relay del {} {} --relay-type legacy".format(
-                    vlan_name, vlan_name[len("Vlan"):], " ".join(dhcp_servers)))
+    remove_all = object_type in ("vrf", "vnet") or ips_to_remove is None
+    for vlan_name in _get_target_vlans(db, object_name, object_type):
+        current_v4 = {ip for ip in _get_vlan_ipaddresses(db, vlan_name) if ip.version == 4}
+        removing_v4 = current_v4 if remove_all else current_v4 & set(ips_to_remove)
+        if removing_v4 and not (current_v4 - removing_v4):
+            dhcp_servers = db.get_entry("VLAN", vlan_name).get(DHCPV4_SERVERS)
+            if dhcp_servers:
+                raise ValueError(
+                    "Cannot remove the last IPv4 address of interface {}, legacy DHCP servers are still configured,"
+                    " remove them first: config vlan dhcp_relay del {} {} --relay-type legacy".format(
+                        vlan_name, vlan_name[len("Vlan"):], " ".join(dhcp_servers)))
 
 
 def _check_legacy_dhcpv6_relay_dependencies(db, object_name, object_type, ips_to_remove=None):
     # YANG enforces that legacy VLAN.dhcpv6_servers requires an IPv6 prefix in VLAN_INTERFACE
     # on the same VLAN, so check VLAN IP removals and reject removing the last IPv6 prefix
     # while VLAN.dhcpv6_servers is configured.
-    for vlan_name in _get_vlans_losing_last_ip(db, object_name, object_type, 6, ips_to_remove):
-        dhcpv6_servers = db.get_entry("VLAN", vlan_name).get(DHCPV6_SERVERS)
-        if dhcpv6_servers:
-            raise ValueError(
-                "Cannot remove the last IPv6 address of interface {}, legacy DHCP servers are still configured,"
-                " remove them first: config vlan dhcp_relay del {} {} --relay-type legacy".format(
-                    vlan_name, vlan_name[len("Vlan"):], " ".join(dhcpv6_servers)))
+    remove_all = object_type in ("vrf", "vnet") or ips_to_remove is None
+    for vlan_name in _get_target_vlans(db, object_name, object_type):
+        current_v6 = {ip for ip in _get_vlan_ipaddresses(db, vlan_name) if ip.version == 6}
+        removing_v6 = current_v6 if remove_all else current_v6 & set(ips_to_remove)
+        if removing_v6 and not (current_v6 - removing_v6):
+            dhcpv6_servers = db.get_entry("VLAN", vlan_name).get(DHCPV6_SERVERS)
+            if dhcpv6_servers:
+                raise ValueError(
+                    "Cannot remove the last IPv6 address of interface {}, legacy DHCP servers are still configured,"
+                    " remove them first: config vlan dhcp_relay del {} {} --relay-type legacy".format(
+                        vlan_name, vlan_name[len("Vlan"):], " ".join(dhcpv6_servers)))
 
 
 def _check_dhcpv4_relay_dependencies(db, object_name, object_type):
