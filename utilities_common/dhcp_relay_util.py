@@ -6,7 +6,7 @@ DHCPV4_RELAY_TABLE = "DHCPV4_RELAY"
 DHCP_RELAY_TABLE = "DHCP_RELAY"
 DHCPV4_SERVERS = "dhcp_servers"
 DHCPV6_SERVERS = "dhcpv6_servers"
-VALID_DEPENDENCY_OBJECT_TYPES = ("interface", "vrf", "vnet", "vlan", "vlan_ip")
+VALID_DEPENDENCY_OBJECT_TYPES = ("interface", "vrf", "vnet", "vlan", "interface_ip")
 
 
 def restart_dhcp_relay_service():
@@ -34,13 +34,13 @@ def _get_vlan_ip_removals(db, object_name, object_type, ips_to_remove=None):
     one prefix. removing and remaining are sets of ipaddress.ip_interface holding both IPv4 and
     IPv6 prefixes; each check picks the address family it cares about.
     """
-    if object_type not in ("vlan_ip", "vrf", "vnet"):
+    if object_type not in ("interface_ip", "vrf", "vnet"):
         return []
 
     # VLAN_INTERFACE keys: 'Vlan1000' holds vrf_name/vnet_name,
     # ('Vlan1000', '192.168.0.1/21') is one IP prefix of Vlan1000
     vlan_interface = db.get_table("VLAN_INTERFACE")
-    if object_type == "vlan_ip":
+    if object_type == "interface_ip":
         vlans = [object_name] if object_name.startswith("Vlan") else []
     else:
         # Deleting a VRF or VNET removes every prefix of each VLAN bound to it
@@ -169,9 +169,9 @@ def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ips_to_remo
             - 'vrf': VRF deletion; also removes all IPs of the VLANs bound to it.
             - 'vnet': VNET deletion; also removes all IPs of the VLANs bound to it.
             - 'vlan': VLAN deletion.
-            - 'vlan_ip': interface IP removal, including VRF/VNET bind and unbind;
+            - 'interface_ip': interface IP removal, including VRF/VNET bind and unbind;
               only VLAN interfaces are checked.
-        ips_to_remove: For 'vlan_ip', iterable of ip_interface objects being removed;
+        ips_to_remove: For 'interface_ip', iterable of ip_interface objects being removed;
             None means all IPs of object_name. Not used by other object types.
     """
     if object_type not in VALID_DEPENDENCY_OBJECT_TYPES:
