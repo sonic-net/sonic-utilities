@@ -11,8 +11,6 @@ from .validated_config_db_connector import ValidatedConfigDBConnector
 from . import stp
 
 ADHOC_VALIDATION = True
-DHCP_RELAY_TABLE = "DHCP_RELAY"
-DHCPV6_SERVERS = "dhcpv6_servers"
 
 #
 # 'vlan' group ('config vlan ...')
@@ -223,15 +221,7 @@ def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
                              "First remove vxlan mapping '{}' assigned to VLAN".format(
                               vid, '|'.join(vxmap_key)))
 
-            if vlan in db.cfgdb.get_table('DHCPV4_RELAY'):
-                ctx.fail(f"{vlan} cannot be removed as it is being used in DHCPV4_RELAY table, "
-                         f"remove it first: config dhcpv4_relay del {vlan}")
-            if vlan in db.cfgdb.get_keys(DHCP_RELAY_TABLE):
-                dhcpv6_servers = db.cfgdb.get_entry(DHCP_RELAY_TABLE, vlan).get(DHCPV6_SERVERS, [])
-                if not dhcpv6_servers:
-                    ctx.fail(f"{vlan} cannot be removed as it is being used in DHCP_RELAY table.")
-                ctx.fail(f"{vlan} cannot be removed as it is being used in DHCP_RELAY table, remove it first: "
-                         f"config dhcp_relay ipv6 destination del {vid} {' '.join(dhcpv6_servers)}")
+            dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db.cfgdb, vlan, 'vlan')
             # Legacy DHCP servers in the VLAN entry are removed with it
             set_dhcp_relay_table('VLAN', db.cfgdb, vlan, None)
 
