@@ -1390,7 +1390,7 @@ class TestDomEepromSnapshot:
         assert first_eeprom.reader is original_first
         assert second_eeprom.reader is original_second
 
-    @pytest.mark.parametrize("path_error", [None, AttributeError, NotImplementedError, OSError])
+    @pytest.mark.parametrize("path_error", [None, AttributeError, NotImplementedError, OSError, KeyError, ValueError])
     def test_snapshot_skips_unavailable_eeprom_path(self, tmp_path, monkeypatch, path_error):
         endpoint = self.endpoint(tmp_path / "unused")
         eeprom = endpoint.api.xcvr_eeprom

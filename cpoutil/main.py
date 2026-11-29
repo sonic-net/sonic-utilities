@@ -664,6 +664,9 @@ def _eeprom_read_snapshot():
     A bound reader must use linear offsets in the address space identified by
     its endpoint's EEPROM path. Reads served by the snapshot reuse the first
     successful bytes without accessing hardware again.
+
+    Use this only for API calls that read EEPROM directly. CDB commands need
+    fresh status reads and the original reader binding for the device lock.
     """
     images = {}
     readers = {}
@@ -674,7 +677,8 @@ def _eeprom_read_snapshot():
             if not callable(get_path):
                 return
             path = get_path()
-        except (AttributeError, NotImplementedError, OSError):
+        except Exception:
+            # The EEPROM path is optional for caching.
             return
         if not isinstance(path, str) or not path:
             return
