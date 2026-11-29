@@ -1,3 +1,4 @@
+import ipaddress
 import os
 import traceback
 from unittest import mock
@@ -10,6 +11,7 @@ import config.main as config
 import show.main as show
 import config.validated_config_db_connector as validated_config_db_connector
 from utilities_common.db import Db
+import utilities_common.dhcp_relay_util as dhcp_relay_util
 import utilities_common.bgp_util as bgp_util
 
 ERROR_MSG = "Error: IP address is not valid"
@@ -569,6 +571,46 @@ class TestConfigIP(object):
         assert ('Vlan1000', '192.168.0.1/21') in db.cfgdb.get_table('VLAN_INTERFACE')
 
         db.cfgdb.set_entry('DHCPV4_RELAY', 'Vlan2000', None)
+
+    def test_remove_loopback_used_as_dhcpv4_relay_source_interface(self):
+        db = Db()
+        runner = CliRunner()
+        obj = {'config_db': db.cfgdb, 'namespace': db.db.namespace}
+        error = ("Interface 'Loopback1' is in use by Vlan1000, remove it first: "
+                 "config dhcpv4_relay del Vlan1000 --source-interface")
+        db.cfgdb.set_entry('LOOPBACK_INTERFACE', 'Loopback1', {})
+        db.cfgdb.set_entry('LOOPBACK_INTERFACE', ('Loopback1', '10.10.10.10/32'), {})
+        db.cfgdb.set_entry('DHCPV4_RELAY', 'Vlan1000', {'dhcpv4_servers': ['192.0.2.1'],
+                                                        'source_interface': 'Loopback1'})
+
+        # Removing the last IP of a Loopback that is not bound to a VRF deletes the Loopback
+        with mock.patch('utilities_common.cli.run_command') as mock_run_command:
+            result = runner.invoke(config.config.commands["interface"].commands["ip"].commands["remove"],
+                                   ["Loopback1", "10.10.10.10/32"], obj=obj)
+        print(result.exit_code, result.output)
+        assert result.exit_code != 0
+        assert error in result.output
+        assert mock_run_command.call_count == 0
+        assert ('Loopback1', '10.10.10.10/32') in db.cfgdb.get_table('LOOPBACK_INTERFACE')
+
+        # Unbinding the VRF and deleting the VRF delete a bound Loopback
+        db.cfgdb.mod_entry('LOOPBACK_INTERFACE', 'Loopback1', {'vrf_name': 'Vrf1'})
+        for command, args in ((config.config.commands["interface"].commands["vrf"].commands["unbind"], ["Loopback1"]),
+                              (config.config.commands["vrf"].commands["del"], ["Vrf1"])):
+            result = runner.invoke(command, args, obj=obj)
+            print(result.exit_code, result.output)
+            assert result.exit_code != 0
+            assert error in result.output
+            assert db.cfgdb.get_entry('LOOPBACK_INTERFACE', 'Loopback1').get('vrf_name') == 'Vrf1'
+
+        # Binding a VRF adds the Loopback back, and removing the last IP of a bound Loopback keeps it
+        ctx = mock.Mock()
+        dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db.cfgdb, 'Loopback1', 'interface_vrf_bind')
+        dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db.cfgdb, 'Loopback1', 'interface_ip',
+                                                      [ipaddress.ip_interface('10.10.10.10/32')])
+        ctx.fail.assert_not_called()
+
+        db.cfgdb.set_entry('DHCPV4_RELAY', 'Vlan1000', None)
 
     def test_vnet_del_vlan_with_dhcp_servers(self):
         runner = CliRunner()

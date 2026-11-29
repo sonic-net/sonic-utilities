@@ -7787,7 +7787,7 @@ VLAN interface names take the form of `vlan<vlan_id>`. E.g., VLAN 100 will be na
   admin@sonic:~$ sudo config interface vlan100 ip remove 10.11.12.13/24
   ```
 
-The last IPv4 address of a VLAN cannot be removed while the VLAN has legacy DHCPv4 servers (`VLAN` `dhcp_servers`), and the last IPv6 address cannot be removed while it has legacy DHCPv6 servers (`VLAN` `dhcpv6_servers`). Remove them first with `config vlan dhcp_relay del <vlan_id> <servers> --relay-type legacy`. The same check applies to `config interface vrf bind/unbind`, `config vrf del` and `config vnet del`, which remove the IP addresses of the affected VLANs. Servers in `DHCPV4_RELAY` and `DHCP_RELAY` do not block the removal.
+The last IPv4 address of a VLAN cannot be removed while the VLAN has legacy DHCPv4 servers (`VLAN` `dhcp_servers`), and the last IPv6 address cannot be removed while it has legacy DHCPv6 servers (`VLAN` `dhcpv6_servers`). Remove them first with `config vlan dhcp_relay del <vlan_id> <servers> --relay-type legacy`. The same check applies to `config interface vrf bind/unbind`, `config vrf del` and `config vnet del`, which remove the IP addresses of the affected VLANs. Servers in `DHCPV4_RELAY` and `DHCP_RELAY` do not block the removal. Removing the last IP address of a loopback interface that is not bound to a VRF also deletes the loopback interface, so it fails while a `DHCPV4_RELAY` entry uses it as `source_interface`.
 
 **config interface pfc priority <interface_name> <priority> (on | off)**
 
@@ -9547,7 +9547,7 @@ This sub-section explains how to create and delete loopback interfaces.
 This command is used to add or delete loopback interfaces.
 It is recommended to use loopback names in the format "Loopbackxxx", where "xxx" is number of 1 to 3 digits. Ex: "Loopback11".
 
-A loopback interface cannot be deleted while a `DHCPV4_RELAY` entry uses it as `source_interface`; the error names the command to run first.
+A loopback interface cannot be deleted while a `DHCPV4_RELAY` entry uses it as `source_interface`; the error names the command to run first. The same applies to the commands that delete it as a side effect: removing its last IP address while it is not bound to a VRF, `config interface vrf unbind`, and `config vrf del` or `config vnet del` for the VRF or VNET it is bound to.
 
 - Usage:
   ```
@@ -9621,7 +9621,7 @@ Note: vrf-name should always start with keyword "Vrf"
 
 This command deletes vrf with name vrf-name.
 
-A VRF cannot be deleted while a `DHCPV4_RELAY` entry uses it as `server_vrf`; the error names the command to run first.
+A VRF cannot be deleted while a `DHCPV4_RELAY` entry uses it as `server_vrf`, or uses a loopback interface bound to it as `source_interface`; the error names the command to run first.
 
 - Usage:
   ```

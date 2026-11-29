@@ -6,7 +6,9 @@ DHCPV4_RELAY_TABLE = "DHCPV4_RELAY"
 DHCP_RELAY_TABLE = "DHCP_RELAY"
 DHCPV4_SERVERS = "dhcp_servers"
 DHCPV6_SERVERS = "dhcpv6_servers"
-VALID_DEPENDENCY_OBJECT_TYPES = ("interface", "vrf", "vnet", "vlan", "interface_ip")
+# Commands that remove IPs of one interface: ip remove, vrf bind, vrf unbind
+INTERFACE_IP_OBJECT_TYPES = ("interface_ip", "interface_vrf_bind", "interface_vrf_unbind")
+VALID_DEPENDENCY_OBJECT_TYPES = ("interface", "vrf", "vnet", "vlan") + INTERFACE_IP_OBJECT_TYPES
 
 
 def restart_dhcp_relay_service():
@@ -34,16 +36,19 @@ def _get_vlan_ip_removals(db, object_name, object_type, ips_to_remove=None):
     one prefix. removing and remaining are sets of ipaddress.ip_interface holding both IPv4 and
     IPv6 prefixes; each check picks the address family it cares about.
     """
-    if object_type not in ("interface_ip", "vrf", "vnet"):
+    if object_type not in INTERFACE_IP_OBJECT_TYPES + ("vrf", "vnet"):
         return []
 
     # VLAN_INTERFACE keys: 'Vlan1000' holds vrf_name/vnet_name,
     # ('Vlan1000', '192.168.0.1/21') is one IP prefix of Vlan1000
     vlan_interface = db.get_table("VLAN_INTERFACE")
-    if object_type == "interface_ip":
+    if object_type in INTERFACE_IP_OBJECT_TYPES:
         vlans = [object_name] if object_name.startswith("Vlan") else []
+        if object_type != "interface_ip":
+            # Binding or unbinding a VRF removes every prefix of the interface, so ips_to_remove is not used
+            ips_to_remove = None
     else:
-        # Deleting a VRF or VNET removes every prefix of each VLAN bound to it
+        # Deleting a VRF or VNET removes every prefix of each VLAN bound to it, so ips_to_remove is not used
         bind_field = "vrf_name" if object_type == "vrf" else "vnet_name"
         vlans = [key for key, entry in vlan_interface.items()
                  if not isinstance(key, tuple) and entry.get(bind_field) == object_name]
@@ -58,6 +63,42 @@ def _get_vlan_ip_removals(db, object_name, object_type, ips_to_remove=None):
         if removing:
             removals.append((vlan_name, removing, current - removing))
     return removals
+
+
+def _get_removed_interfaces(db, object_name, object_type, ips_to_remove=None):
+    """Return the interfaces that the command removes, as YANG sees them.
+
+    YANG finds an interface in PORT, PORTCHANNEL, VLAN or, for a Loopback, LOOPBACK_INTERFACE.
+    Deleting a PortChannel, Loopback or VLAN removes that interface. IP and VRF commands do not
+    change PORT, PORTCHANNEL or VLAN, but they can delete the LOOPBACK_INTERFACE entry of a Loopback.
+    """
+    if object_type in ("interface", "vlan"):
+        return [object_name]
+
+    loopback_interface = db.get_table("LOOPBACK_INTERFACE")
+    if object_type in ("vrf", "vnet"):
+        # Deleting a VRF or VNET deletes the entry of each Loopback bound to it
+        bind_field = "vrf_name" if object_type == "vrf" else "vnet_name"
+        return [key for key, entry in loopback_interface.items()
+                if not isinstance(key, tuple) and entry.get(bind_field) == object_name]
+
+    if object_type not in INTERFACE_IP_OBJECT_TYPES or object_name not in loopback_interface:
+        return []
+    if object_type == "interface_vrf_unbind":
+        # Unbinding a VRF deletes the interface entry
+        return [object_name]
+    if object_type == "interface_ip":
+        # Removing the last IP of a Loopback deletes its entry, unless it is bound to a VRF or VNET
+        # or uses IPv6 link-local only mode
+        entry = loopback_interface[object_name]
+        current = {ipaddress.ip_interface(key[1]) for key in loopback_interface
+                   if isinstance(key, tuple) and len(key) == 2 and key[0] == object_name}
+        remaining = set() if ips_to_remove is None else current - set(ips_to_remove)
+        if (not remaining and not entry.get("vrf_name") and not entry.get("vnet_name") and
+                entry.get("ipv6_use_link_local_only") != "enable"):
+            return [object_name]
+    # Binding a VRF deletes the interface entry and adds it back
+    return []
 
 
 def _check_legacy_dhcpv4_relay_dependencies(db, vlan_ip_removals):
@@ -98,7 +139,7 @@ def _check_legacy_dhcpv6_relay_dependencies(db, vlan_ip_removals):
     return problems
 
 
-def _check_dhcpv4_relay_dependencies(db, object_name, object_type):
+def _check_dhcpv4_relay_dependencies(db, object_name, object_type, removed_interfaces):
     relay_table = db.get_table(DHCPV4_RELAY_TABLE)
     problems = []
 
@@ -110,25 +151,25 @@ def _check_dhcpv4_relay_dependencies(db, object_name, object_type):
             f"remove it first: config dhcpv4_relay del {object_name}"
         )
 
-    if object_type in ("interface", "vlan"):
-        # YANG enforces that DHCPV4_RELAY.source_interface is an existing port, PortChannel, VLAN or
-        # Loopback, so we check PortChannel, Loopback and VLAN deletion and reject it while a
-        # DHCPV4_RELAY entry uses that interface as source_interface.
-        for relay_vlan, entry in relay_table.items():
-            if entry.get("source_interface") != object_name:
-                continue
-            if relay_vlan == object_name:
-                # The VLAN's own entry is already reported above, and removing it removes this too
-                continue
-            # YANG also enforces that an enabled link_selection needs source_interface, and that
-            # server_vrf needs an enabled link_selection, so the named command removes them as well.
-            del_options = "--source-interface"
-            if entry.get("link_selection") == "enable":
-                del_options += " --link-selection"
-                if entry.get("server_vrf"):
-                    del_options += " --server-vrf"
-            problems.append(f"Interface '{object_name}' is in use by {relay_vlan}, remove it first: "
-                            f"config dhcpv4_relay del {relay_vlan} {del_options}")
+    # YANG enforces that DHCPV4_RELAY.source_interface is an existing port, PortChannel, VLAN or
+    # Loopback, so we check every interface the command removes and reject it while a
+    # DHCPV4_RELAY entry uses that interface as source_interface.
+    for relay_vlan, entry in relay_table.items():
+        source_interface = entry.get("source_interface")
+        if source_interface not in removed_interfaces:
+            continue
+        if object_type == "vlan" and relay_vlan == object_name:
+            # The VLAN's own entry is already reported above, and removing it removes this too
+            continue
+        # YANG also enforces that an enabled link_selection needs source_interface, and that
+        # server_vrf needs an enabled link_selection, so the named command removes them as well.
+        del_options = "--source-interface"
+        if entry.get("link_selection") == "enable":
+            del_options += " --link-selection"
+            if entry.get("server_vrf"):
+                del_options += " --server-vrf"
+        problems.append(f"Interface '{source_interface}' is in use by {relay_vlan}, remove it first: "
+                        f"config dhcpv4_relay del {relay_vlan} {del_options}")
 
     if object_type == "vrf":
         # YANG enforces that DHCPV4_RELAY.server_vrf is an existing VRF, so we check VRF deletion and
@@ -159,8 +200,9 @@ def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ips_to_remo
     """Abort the CLI command if deleting or changing the target object would leave DHCP relay
     configuration that YANG rejects.
 
-    First works out which VLAN IP prefixes the command removes (shared by both legacy checks),
-    then runs every check, one per DHCP relay configuration:
+    First works out what the command removes: the VLAN IP prefixes (used by both legacy checks)
+    and the interfaces (used by the SONiC DHCPv4 check). Then runs every check, one per DHCP relay
+    configuration:
         - legacy DHCPv4: VLAN.dhcp_servers
         - legacy DHCPv6: VLAN.dhcpv6_servers
         - SONiC DHCPv4: DHCPV4_RELAY table
@@ -175,11 +217,13 @@ def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ips_to_remo
             (e.g. 'PortChannel0001', 'Loopback0', 'Vrf1', 'Vnet_1000', 'Vlan1000').
         object_type: Kind of object and command:
             - 'interface': PortChannel or Loopback deletion.
-            - 'vrf': VRF deletion; also removes all IPs of the VLANs bound to it.
-            - 'vnet': VNET deletion; also removes all IPs of the VLANs bound to it.
+            - 'vrf': VRF deletion; also removes the IPs and entries of the interfaces bound to it.
+            - 'vnet': VNET deletion; also removes the IPs and entries of the interfaces bound to it.
             - 'vlan': VLAN deletion.
-            - 'interface_ip': interface IP removal, including VRF/VNET bind and unbind;
-              only VLAN interfaces are checked.
+            - 'interface_ip': config interface ip remove.
+            - 'interface_vrf_bind': config interface vrf bind; removes all IPs of the interface.
+            - 'interface_vrf_unbind': config interface vrf unbind; removes all IPs and the entry
+              of the interface.
         ips_to_remove: For 'interface_ip', iterable of ip_interface objects being removed;
             None means all IPs of object_name. Not used by other object types.
     """
@@ -187,9 +231,10 @@ def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ips_to_remo
         raise ValueError("Unsupported object_type: {}".format(object_type))
 
     vlan_ip_removals = _get_vlan_ip_removals(db, object_name, object_type, ips_to_remove)
+    removed_interfaces = _get_removed_interfaces(db, object_name, object_type, ips_to_remove)
     problems = (_check_legacy_dhcpv4_relay_dependencies(db, vlan_ip_removals) +
                 _check_legacy_dhcpv6_relay_dependencies(db, vlan_ip_removals) +
-                _check_dhcpv4_relay_dependencies(db, object_name, object_type) +
+                _check_dhcpv4_relay_dependencies(db, object_name, object_type, removed_interfaces) +
                 _check_dhcpv6_relay_dependencies(db, object_name, object_type))
     if problems:
         ctx.fail("\n".join(problems))
