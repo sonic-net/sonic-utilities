@@ -102,7 +102,23 @@ def _check_dhcpv6_relay_dependencies(db, object_name, object_type):
 
 
 def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ips_to_remove=None):
-    """Fail if removing or modifying the object breaks legacy, DHCPv4, or DHCPv6 relay dependencies"""
+    """Abort the CLI command if deleting or modifying the target object breaks
+    legacy VLAN DHCP, SONiC DHCPv4 relay, or DHCPv6 relay dependencies.
+
+    Args:
+        ctx: Active Click context used to call ctx.fail() on violation.
+        db: ConfigDBConnector-compatible handle.
+        object_name: Name of the specific object being deleted or modified
+            (e.g. 'PortChannel0001', 'Loopback0', 'Vrf1', 'Vnet_1000', 'Vlan1000').
+        object_type: Kind of target object:
+            - 'interface': PortChannel/Loopback deletion (DHCPV4_RELAY source_interface).
+            - 'vrf': VRF deletion (DHCPV4_RELAY server_vrf and bound VLANs' legacy DHCP IPs).
+            - 'vnet': VNET deletion (bound VLANs' legacy DHCP IPs).
+            - 'vlan': VLAN deletion (DHCPV4_RELAY and DHCP_RELAY entries).
+            - 'vlan_ip': VLAN IP removal, including VRF/VNET bind/unbind (legacy DHCP IPs).
+        ips_to_remove: For 'vlan_ip', iterable of ip_interface objects being removed;
+            None means all IPs of object_name are being removed.
+    """
     if object_type not in VALID_DEPENDENCY_OBJECT_TYPES:
         raise ValueError("Unsupported object_type: {}".format(object_type))
 
