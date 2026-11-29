@@ -1091,9 +1091,7 @@ def show_interface_presence(port, json_output):
     try:
         for port_name, _, cpo, logical_port in get_port_cpo_entries(port):
             try:
-                present = get_cpo_presence(
-                    cpo, port_name, allow_unsupported=port is None, report_error=port is None
-                )
+                present = get_cpo_presence(cpo, port_name, report_error=port is None)
             except CpoReadError as exc:
                 if port is not None:
                     raise

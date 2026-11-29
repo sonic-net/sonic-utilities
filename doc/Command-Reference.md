@@ -17230,7 +17230,8 @@ interfaces are skipped. An explicitly selected SFP interface directs users to
 sfputil. The ELS column identifies the associated ELS from the CPO topology;
 presence still describes the CPO virtual module. JSON uses interface names as
 keys, each containing an `els` name and a boolean `present` value. In a query
-for all interfaces, unavailable presence is `N/A` in text and `null` in JSON.
+for all interfaces, a presence read failure is `N/A` in text and `null` in
+JSON. An unimplemented presence API returns an error for both query modes.
 
 - Usage:
   ```

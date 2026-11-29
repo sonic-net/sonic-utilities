@@ -516,12 +516,12 @@ class TestDirectPlatformApiCommands(object):
         assert "CPO presence API returned invalid data" in result.output
 
     @pytest.mark.parametrize("command", ["presence", "dom"])
-    def test_inherited_presence_placeholder_is_reported_without_endpoint_reads(self, command):
+    @pytest.mark.parametrize("selection", [[], ["-p", "Ethernet0"]])
+    def test_inherited_presence_placeholder_is_reported_without_endpoint_reads(self, command, selection):
         cpo = cpoutil.CpoBase(None, mock.Mock(), mock.Mock())
         cpoutil.cpo_object_map[PORT][1] = cpo
-        path = ["show", "interface", "presence"] if command == "presence" else ["show", "interface", command]
-        result = invoke(path + ["-p", "Ethernet0"])
-        assert result.exit_code != 0
+        result = invoke(["show", "interface", command] + selection)
+        assert result.exit_code == 1
         assert "CPO presence is not implemented for 'Ethernet0'" in result.output
         assert not cpo.oe.mock_calls
         assert not cpo.elsfp.mock_calls
