@@ -30,14 +30,17 @@ def handle_restart_dhcp_relay_service():
 
 
 def _get_vlan_prefixes(db, object_name, object_type):
-    """Return {vlan_name: set of ipaddress.ip_interface}, the current prefixes of each VLAN the command acts on."""
-    # VLAN_INTERFACE keys: 'Vlan1000' holds vrf_name/vnet_name,
-    # ('Vlan1000', '192.168.0.1/21') is one IP prefix of Vlan1000
+    """Return the IP addresses of each VLAN that the command may remove addresses from.
+
+    For example: {'Vlan1000': {ip_interface('192.168.0.1/21'), ip_interface('fc02:1000::1/64')}}
+    """
+    # VLAN_INTERFACE has two kinds of entries: 'Vlan1000' is the VLAN itself and holds the VRF or
+    # VNET it is bound to, and ('Vlan1000', '192.168.0.1/21') is one IP address of Vlan1000
     vlan_interface = db.get_table("VLAN_INTERFACE")
     if object_type in INTERFACE_IP_OBJECT_TYPES:
         vlans = [object_name] if object_name.startswith("Vlan") else []
     elif object_type in ("vrf", "vnet"):
-        # Deleting a VRF or VNET removes the prefixes of each VLAN bound to it
+        # Deleting a VRF or VNET removes the IP addresses of every VLAN bound to it
         bind_field = "vrf_name" if object_type == "vrf" else "vnet_name"
         vlans = [key for key, entry in vlan_interface.items()
                  if not isinstance(key, tuple) and entry.get(bind_field) == object_name]
