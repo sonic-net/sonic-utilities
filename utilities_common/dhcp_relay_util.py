@@ -30,36 +30,30 @@ def handle_restart_dhcp_relay_service():
 
 
 def _get_vlan_ip_removals(db, object_name, object_type, ip_to_remove=None):
-    """Return the VLAN IP prefixes that the command removes.
+    """Return (vlan_name, removing, remaining) for each VLAN that loses IP prefixes.
 
-    Returns a list of (vlan_name, removing, remaining), one item per VLAN that loses at least
-    one prefix. removing and remaining are sets of ipaddress.ip_interface holding both IPv4 and
-    IPv6 prefixes; each check picks the address family it cares about.
+    removing and remaining are sets of ipaddress.ip_interface with IPv4 and IPv6 together;
+    each check picks its own address family.
     """
-    if object_type not in INTERFACE_IP_OBJECT_TYPES + ("vrf", "vnet"):
-        return []
-
     # VLAN_INTERFACE keys: 'Vlan1000' holds vrf_name/vnet_name,
     # ('Vlan1000', '192.168.0.1/21') is one IP prefix of Vlan1000
     vlan_interface = db.get_table("VLAN_INTERFACE")
     if object_type in INTERFACE_IP_OBJECT_TYPES:
         vlans = [object_name] if object_name.startswith("Vlan") else []
-    else:
+    elif object_type in ("vrf", "vnet"):
         # Deleting a VRF or VNET removes the prefixes of each VLAN bound to it
         bind_field = "vrf_name" if object_type == "vrf" else "vnet_name"
         vlans = [key for key, entry in vlan_interface.items()
                  if not isinstance(key, tuple) and entry.get(bind_field) == object_name]
+    else:
+        return []
 
     removals = []
     for vlan_name in vlans:
         current = {ipaddress.ip_interface(key[1]) for key in vlan_interface
                    if isinstance(key, tuple) and len(key) == 2 and key[0] == vlan_name}
-        if object_type == "interface_ip":
-            # ip remove removes one prefix; ignore it if the VLAN does not have it
-            removing = current & {ip_to_remove}
-        else:
-            # vrf bind, vrf unbind and VRF or VNET deletion remove every prefix
-            removing = current
+        # ip remove removes its one prefix if the VLAN has it; the other commands remove every prefix
+        removing = current & {ip_to_remove} if object_type == "interface_ip" else current
         if removing:
             removals.append((vlan_name, removing, current - removing))
     return removals
