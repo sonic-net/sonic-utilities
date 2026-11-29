@@ -7,9 +7,8 @@ DHCPV4_RELAY_TABLE = "DHCPV4_RELAY"
 DHCP_RELAY_TABLE = "DHCP_RELAY"
 DHCPV4_SERVERS = "dhcp_servers"
 DHCPV6_SERVERS = "dhcpv6_servers"
-# Commands that remove IPs of one interface: ip remove, vrf bind, vrf unbind
-INTERFACE_IP_OBJECT_TYPES = ("interface_ip", "interface_vrf_bind", "interface_vrf_unbind")
-VALID_DEPENDENCY_OBJECT_TYPES = ("interface", "vrf", "vnet", "vlan") + INTERFACE_IP_OBJECT_TYPES
+VALID_DEPENDENCY_OBJECT_TYPES = ("interface", "vrf", "vnet", "vlan",
+                                 "interface_ip", "interface_vrf_bind", "interface_vrf_unbind")
 
 
 def restart_dhcp_relay_service():
