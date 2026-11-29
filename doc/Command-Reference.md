@@ -17256,7 +17256,15 @@ or endpoint. Other interfaces and endpoints continue to be listed.
 
 `show interface speed application` displays four columns: Interface, Lane, Configured Application, and Active Application. Each application is displayed as `AppSel: Host interface / Media interface`, using the complete descriptions returned by the public API. It does not infer a numeric link speed. JSON preserves the complete `Application Advertisement` and the per-lane AppSel IDs under `Application Select Controls` and `Active Application Control Set`. Breakout subports display only their own lanes.
 
-`show interface lane-status` displays two tables: OE datapath state per interface lane, and ELS lane state per interface laser. It does not query or display ELS module status. JSON retains `Data Path State Indicator`, `ELS Lane State`, and topology metadata, without an `ELS Status` section. A laser shared by multiple OE lanes appears once per interface in the ELS table; the two tables do not imply a one-to-one lane-to-laser association. OE and ELS are queried independently. An unsupported reader is marked `Not supported` in its table, while the other reader's results are retained. JSON leaves the unsupported result map empty and adds `OE Datapath State Error` or `ELS Lane State Error`. Unsupported readers do not make the command fail; invalid returned data and topology errors still fail.
+`show interface lane-status` displays two tables: OE datapath state per interface lane, and ELS lane state per interface laser. It does not query or display ELS module status. JSON retains `Data Path State Indicator`, `ELS Lane State`, and topology metadata, without an `ELS Status` section. A laser shared by multiple OE lanes appears once per interface in the ELS table; the two tables do not imply a one-to-one lane-to-laser association. OE and ELS are queried independently. An unsupported reader is marked `Not supported` in its table, while the other reader's results are retained.
+
+An all-interface query marks an unavailable or invalid readback, such as an
+empty OE datapath result, as `N/A` for the affected endpoint and exits with
+status 0 if only these reads fail. A read error for an explicitly selected
+interface returns an error. Topology errors fail either query. JSON leaves
+the affected result map empty and records the reason in
+`OE Datapath State Error` or `ELS Lane State Error`. An absent ELS
+is reported as `Not Present` in both the table and the JSON error field.
 
 For a breakout subport, `map` and `lane-status` identify its ELS lasers only when `cpo.json` provides `laser_to_asic_lane_mapping`; otherwise the lasers are shown as `N/A (needs laser_to_asic_lane_mapping)`. OE datapath rows are still shown when the interface's laser selection is unresolved; ELS lane states are not guessed.
 
@@ -17298,6 +17306,11 @@ For a breakout subport, `map` and `lane-status` identify its ELS lasers only whe
 
 These commands display Optical Engine state.
 
+When querying all OEs, a read failure displays `N/A` in text or `null` in JSON
+for the affected OE. The command keeps the other results and exits with
+status 0 if only these reads fail. A read error for a selected OE or an
+unimplemented required API returns an error.
+
 - Usage:
   ```
   cpoutil show oe {lpmode|status|temperature} [OE_INDEX] [--json]
@@ -17314,6 +17327,12 @@ These commands display Optical Engine state.
 **cpoutil show els lpmode|status|temperature**
 
 These commands display External Laser Source state.
+
+When querying all ELS devices, a read failure displays `N/A` in text or
+`null` in JSON for the affected ELS. The command keeps the other results
+and exits with status 0 if only these reads fail. An absent ELS displays
+`Not Present` in text and `null` in JSON. A read error for a selected ELS
+or an unimplemented required API returns an error.
 
 - Usage:
   ```
