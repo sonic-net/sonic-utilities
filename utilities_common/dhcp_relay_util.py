@@ -53,7 +53,7 @@ def _get_vlan_ip_removals(db, object_name, object_type, ips_to_remove=None):
     for vlan_name in vlans:
         current = {ipaddress.ip_interface(key[1]) for key in vlan_interface
                    if isinstance(key, tuple) and len(key) == 2 and key[0] == vlan_name}
-        # Prefixes the VLAN does not have are not removed by the command
+        # Ignore prefixes the VLAN does not have
         removing = current if ips_to_remove is None else current & set(ips_to_remove)
         if removing:
             removals.append((vlan_name, removing, current - removing))
