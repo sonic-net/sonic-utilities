@@ -540,6 +540,36 @@ class TestConfigIP(object):
             assert error in result.output
             assert ('Vlan1000', '192.168.0.1/21') in db.cfgdb.get_table('VLAN_INTERFACE')
 
+    def test_vrf_del_reports_all_dhcp_relay_problems(self):
+        runner = CliRunner()
+        db = Db()
+        obj = {'config_db': db.cfgdb, 'namespace': db.db.namespace}
+
+        db.cfgdb.mod_entry('VLAN_INTERFACE', 'Vlan1000', {'vrf_name': 'Vrf1'})
+        db.cfgdb.mod_entry('VLAN', 'Vlan1000', {'dhcpv6_servers': ['fc02:2000::1']})
+        db.cfgdb.set_entry('DHCPV4_RELAY', 'Vlan2000', {
+            'dhcpv4_servers': ['192.0.2.1'],
+            'server_vrf': 'Vrf1',
+            'link_selection': 'enable',
+            'vrf_selection': 'enable',
+            'server_id_override': 'enable'
+        })
+
+        result = runner.invoke(config.config.commands["vrf"].commands["del"], ["Vrf1"], obj=obj)
+        print(result.exit_code, result.output)
+        assert result.exit_code != 0
+        assert ("Error: Cannot remove the last IPv4 address of interface Vlan1000, legacy DHCP servers are still "
+                "configured, remove them first: config vlan dhcp_relay del 1000 192.0.0.1 192.0.0.2 192.0.0.3 "
+                "192.0.0.4 --relay-type legacy\n"
+                "Cannot remove the last IPv6 address of interface Vlan1000, legacy DHCP servers are still "
+                "configured, remove them first: config vlan dhcp_relay del 1000 fc02:2000::1 --relay-type legacy\n"
+                "VRF 'Vrf1' is in use for dhcp_relay configurations for Vlan2000, remove it first: "
+                "config dhcpv4_relay del Vlan2000 --server-vrf\n") in result.output
+        assert 'Vrf1' in db.cfgdb.get_table('VRF')
+        assert ('Vlan1000', '192.168.0.1/21') in db.cfgdb.get_table('VLAN_INTERFACE')
+
+        db.cfgdb.set_entry('DHCPV4_RELAY', 'Vlan2000', None)
+
     def test_vnet_del_vlan_with_dhcp_servers(self):
         runner = CliRunner()
         db = Db()

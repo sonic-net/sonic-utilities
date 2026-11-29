@@ -64,6 +64,7 @@ def _check_legacy_dhcpv4_relay_dependencies(db, vlan_ip_removals):
     # YANG enforces that VLAN.dhcp_servers needs an IPv4 prefix on the same VLAN in VLAN_INTERFACE,
     # so we check each VLAN that loses IP prefixes and reject removing its last IPv4 prefix while
     # VLAN.dhcp_servers is set.
+    problems = []
     for vlan_name, removing, remaining in vlan_ip_removals:
         removes_last_ipv4 = (any(ip.version == 4 for ip in removing) and
                              not any(ip.version == 4 for ip in remaining))
@@ -71,16 +72,18 @@ def _check_legacy_dhcpv4_relay_dependencies(db, vlan_ip_removals):
             continue
         dhcp_servers = db.get_entry("VLAN", vlan_name).get(DHCPV4_SERVERS)
         if dhcp_servers:
-            raise ValueError(
+            problems.append(
                 "Cannot remove the last IPv4 address of interface {}, legacy DHCP servers are still configured,"
                 " remove them first: config vlan dhcp_relay del {} {} --relay-type legacy".format(
                     vlan_name, vlan_name[len("Vlan"):], " ".join(dhcp_servers)))
+    return problems
 
 
 def _check_legacy_dhcpv6_relay_dependencies(db, vlan_ip_removals):
     # YANG enforces that VLAN.dhcpv6_servers needs an IPv6 prefix on the same VLAN in VLAN_INTERFACE,
     # so we check each VLAN that loses IP prefixes and reject removing its last IPv6 prefix while
     # VLAN.dhcpv6_servers is set.
+    problems = []
     for vlan_name, removing, remaining in vlan_ip_removals:
         removes_last_ipv6 = (any(ip.version == 6 for ip in removing) and
                              not any(ip.version == 6 for ip in remaining))
@@ -88,23 +91,24 @@ def _check_legacy_dhcpv6_relay_dependencies(db, vlan_ip_removals):
             continue
         dhcpv6_servers = db.get_entry("VLAN", vlan_name).get(DHCPV6_SERVERS)
         if dhcpv6_servers:
-            raise ValueError(
+            problems.append(
                 "Cannot remove the last IPv6 address of interface {}, legacy DHCP servers are still configured,"
                 " remove them first: config vlan dhcp_relay del {} {} --relay-type legacy".format(
                     vlan_name, vlan_name[len("Vlan"):], " ".join(dhcpv6_servers)))
+    return problems
 
 
 def _check_dhcpv4_relay_dependencies(db, object_name, object_type):
     relay_table = db.get_table(DHCPV4_RELAY_TABLE)
+    problems = []
 
-    if object_type == "vlan":
+    if object_type == "vlan" and object_name in relay_table:
         # YANG enforces that each DHCPV4_RELAY key is an existing VLAN, so we check VLAN deletion
         # and reject it while DHCPV4_RELAY has an entry for that VLAN.
-        if object_name in relay_table:
-            raise ValueError(
-                f"{object_name} cannot be removed as it is being used in {DHCPV4_RELAY_TABLE} table, "
-                f"remove it first: config dhcpv4_relay del {object_name}"
-            )
+        problems.append(
+            f"{object_name} cannot be removed as it is being used in {DHCPV4_RELAY_TABLE} table, "
+            f"remove it first: config dhcpv4_relay del {object_name}"
+        )
 
     if object_type in ("interface", "vlan"):
         # YANG enforces that DHCPV4_RELAY.source_interface is an existing port, PortChannel, VLAN or
@@ -113,6 +117,9 @@ def _check_dhcpv4_relay_dependencies(db, object_name, object_type):
         for relay_vlan, entry in relay_table.items():
             if entry.get("source_interface") != object_name:
                 continue
+            if relay_vlan == object_name:
+                # The VLAN's own entry is already reported above, and removing it removes this too
+                continue
             # YANG also enforces that an enabled link_selection needs source_interface, and that
             # server_vrf needs an enabled link_selection, so the named command removes them as well.
             del_options = "--source-interface"
@@ -120,32 +127,32 @@ def _check_dhcpv4_relay_dependencies(db, object_name, object_type):
                 del_options += " --link-selection"
                 if entry.get("server_vrf"):
                     del_options += " --server-vrf"
-            raise ValueError(f"Interface '{object_name}' is in use by {relay_vlan}, remove it first: "
-                             f"config dhcpv4_relay del {relay_vlan} {del_options}")
+            problems.append(f"Interface '{object_name}' is in use by {relay_vlan}, remove it first: "
+                            f"config dhcpv4_relay del {relay_vlan} {del_options}")
 
     if object_type == "vrf":
         # YANG enforces that DHCPV4_RELAY.server_vrf is an existing VRF, so we check VRF deletion and
         # reject it while a DHCPV4_RELAY entry uses that VRF as server_vrf.
         for relay_vlan, entry in relay_table.items():
             if entry.get("server_vrf") == object_name:
-                raise ValueError(f"VRF '{object_name}' is in use for dhcp_relay configurations for {relay_vlan}, "
-                                 f"remove it first: config dhcpv4_relay del {relay_vlan} --server-vrf")
+                problems.append(f"VRF '{object_name}' is in use for dhcp_relay configurations for {relay_vlan}, "
+                                f"remove it first: config dhcpv4_relay del {relay_vlan} --server-vrf")
+    return problems
 
 
 def _check_dhcpv6_relay_dependencies(db, object_name, object_type):
     # YANG enforces that each DHCP_RELAY key is an existing VLAN, so we check VLAN deletion and
     # reject it while DHCP_RELAY has an entry for that VLAN.
-    if object_type != "vlan":
-        return
-    if object_name in db.get_keys(DHCP_RELAY_TABLE):
-        dhcpv6_servers = db.get_entry(DHCP_RELAY_TABLE, object_name).get(DHCPV6_SERVERS, [])
-        if not dhcpv6_servers:
-            raise ValueError(f"{object_name} cannot be removed as it is being used in {DHCP_RELAY_TABLE} table.")
-        vid = object_name[len("Vlan"):]
-        raise ValueError(
-            f"{object_name} cannot be removed as it is being used in {DHCP_RELAY_TABLE} table, remove it first: "
-            f"config dhcp_relay ipv6 destination del {vid} {' '.join(dhcpv6_servers)}"
-        )
+    if object_type != "vlan" or object_name not in db.get_keys(DHCP_RELAY_TABLE):
+        return []
+    dhcpv6_servers = db.get_entry(DHCP_RELAY_TABLE, object_name).get(DHCPV6_SERVERS, [])
+    if not dhcpv6_servers:
+        return [f"{object_name} cannot be removed as it is being used in {DHCP_RELAY_TABLE} table."]
+    vid = object_name[len("Vlan"):]
+    return [
+        f"{object_name} cannot be removed as it is being used in {DHCP_RELAY_TABLE} table, remove it first: "
+        f"config dhcp_relay ipv6 destination del {vid} {' '.join(dhcpv6_servers)}"
+    ]
 
 
 def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ips_to_remove=None):
@@ -153,11 +160,13 @@ def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ips_to_remo
     configuration that YANG rejects.
 
     First works out which VLAN IP prefixes the command removes (shared by both legacy checks),
-    then runs one check per DHCP relay configuration:
+    then runs every check, one per DHCP relay configuration:
         - legacy DHCPv4: VLAN.dhcp_servers
         - legacy DHCPv6: VLAN.dhcpv6_servers
         - SONiC DHCPv4: DHCPV4_RELAY table
         - SONiC DHCPv6: DHCP_RELAY table
+    Each check returns all the problems it finds; the command fails with all of them, one per line,
+    so the user can fix everything in one go.
 
     Args:
         ctx: Active Click context used to call ctx.fail() on violation.
@@ -178,10 +187,9 @@ def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ips_to_remo
         raise ValueError("Unsupported object_type: {}".format(object_type))
 
     vlan_ip_removals = _get_vlan_ip_removals(db, object_name, object_type, ips_to_remove)
-    try:
-        _check_legacy_dhcpv4_relay_dependencies(db, vlan_ip_removals)
-        _check_legacy_dhcpv6_relay_dependencies(db, vlan_ip_removals)
-        _check_dhcpv4_relay_dependencies(db, object_name, object_type)
-        _check_dhcpv6_relay_dependencies(db, object_name, object_type)
-    except ValueError as e:
-        ctx.fail(str(e))
+    problems = (_check_legacy_dhcpv4_relay_dependencies(db, vlan_ip_removals) +
+                _check_legacy_dhcpv6_relay_dependencies(db, vlan_ip_removals) +
+                _check_dhcpv4_relay_dependencies(db, object_name, object_type) +
+                _check_dhcpv6_relay_dependencies(db, object_name, object_type))
+    if problems:
+        ctx.fail("\n".join(problems))
