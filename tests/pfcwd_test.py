@@ -892,16 +892,16 @@ class TestPfcwd(object):
     LOW_MIN_LIMITS = {'detection_min': 10, 'detection_max': 1500,
                       'restoration_min': 10, 'restoration_max': 1000}
 
-    def test_pfcwd_hw_recovery_limits(self):
+    def test_pfcwd_parse_hw_recovery_limits(self):
         import pfcwd.main as pfcwd
-        assert pfcwd.hw_recovery_limits({}) is None
-        assert pfcwd.hw_recovery_limits(None) is None
-        assert pfcwd.hw_recovery_limits({'RECOVERY_MECHANISM': 'SOFTWARE'}) is None
-        assert pfcwd.hw_recovery_limits({
+        assert pfcwd.parse_hw_recovery_limits({}) is None
+        assert pfcwd.parse_hw_recovery_limits(None) is None
+        assert pfcwd.parse_hw_recovery_limits({'RECOVERY_MECHANISM': 'SOFTWARE'}) is None
+        assert pfcwd.parse_hw_recovery_limits({
             'RECOVERY_MECHANISM': 'HARDWARE', 'DETECTION_TIME_MIN': '1', 'DETECTION_TIME_MAX': '1500',
             'RESTORATION_TIME_MIN': '100', 'RESTORATION_TIME_MAX': '1000'}) == self.HW_LIMITS
         # a limit that is missing or does not parse is None
-        assert pfcwd.hw_recovery_limits({
+        assert pfcwd.parse_hw_recovery_limits({
             'RECOVERY_MECHANISM': 'hardware', 'DETECTION_TIME_MIN': 'x', 'DETECTION_TIME_MAX': '1500'}) == {
             'detection_min': None, 'detection_max': 1500, 'restoration_min': None, 'restoration_max': None}
 

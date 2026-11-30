@@ -26,7 +26,7 @@ import time
 from sonic_py_common import logger, multi_asic
 from utilities_common.general import load_db_config
 
-from pfcwd.main import (DEFAULT_DETECTION_TIME, apply_hw_range, configurable_limits, hw_recovery_limits,
+from pfcwd.main import (DEFAULT_DETECTION_TIME, apply_hw_range, configurable_limits, parse_hw_recovery_limits,
                         remove_poll_interval, start_default_pfc_ports, sw_default_multiplier,
                         sw_default_multipliers)
 
@@ -89,7 +89,7 @@ def hw_namespace(namespace, mode_deadline):
         return None
 
     entry = wait_for_state(state_db, 'DETECTION_TIME_MAX', time.monotonic() + RANGE_WAIT_SECONDS)
-    limits = hw_recovery_limits(entry)
+    limits = parse_hw_recovery_limits(entry)
     if limits is not None and all(value is None for value in limits.values()):
         limits = None
     return config_db, limits
