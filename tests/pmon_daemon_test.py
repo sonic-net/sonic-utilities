@@ -6,6 +6,7 @@ from jsonpatch import JsonPatchConflict
 
 import config.main as config
 import show.main as show
+from generic_config_updater.gu_common import GenericConfigUpdaterError
 from generic_config_updater.services_validator import pmon_daemon_validator
 from utilities_common.db import Db
 
@@ -14,8 +15,12 @@ STATE_TABLE = 'PMON_DAEMON_TABLE'
 APPLY = 'Restart pmon to apply: sudo systemctl restart pmon'
 
 
-def state(implementation, source, platform_api='', reason=''):
-    return {'implementation': implementation, 'platform_api': platform_api, 'source': source, 'reason': reason}
+def state(implementation, source, platform_api='', reason='', read=None):
+    """A STATE_DB row; read is the PMON_DAEMON entry pmon read when it started."""
+    read = read or {}
+    return {'implementation': implementation, 'platform_api': platform_api, 'source': source, 'reason': reason,
+            'config_db_implementation': read.get('implementation', ''),
+            'config_db_platform_api': read.get('platform_api', '')}
 
 
 # What pmon reports on a DualToR switch whose platform runs psud in Rust.
@@ -142,23 +147,51 @@ class TestConfigPmonDaemon(object):
         result = self.invoke(make_db(), 'implementation', 'psud', 'go')
         assert result.exit_code == 2
 
-    @mock.patch('config.validated_config_db_connector.device_info.is_yang_config_validation_enabled',
-                mock.Mock(return_value=True))
-    @mock.patch('config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry',
-                mock.Mock(side_effect=ValueError('invalid')))
-    def test_yang_validation_failure(self):
-        result = self.invoke(make_db(), 'implementation', 'ycabled', 'rust')
-        assert result.exit_code != 0
-        assert 'Invalid ConfigDB. Error: invalid' in result.output
+    @mock.patch('config.pmon_daemon.device_info.is_yang_config_validation_enabled', mock.Mock(return_value=True))
+    @mock.patch('config.pmon_daemon.GenericUpdater')
+    def test_yang_validation(self, updater):
+        """One GCU dry run validates the whole change, which is then written
+        without GCU: GCU would run the PMON_DAEMON hook, restarting pmon."""
+        db = make_db(configured={'psud': {'platform_api': 'pyo3'}})
+        result = self.invoke(db, 'implementation', 'all', 'rust')
+        assert result.exit_code == 0, result.output
+        updater.return_value.apply_patch.assert_called_once()
+        args, kwargs = updater.return_value.apply_patch.call_args
+        assert args[0].patch == [{'op': 'add', 'path': '/PMON_DAEMON', 'value': {
+            'psud': {'implementation': 'rust', 'platform_api': 'pyo3'},
+            'thermalctld': {'implementation': 'rust'},
+            'ycabled': {'implementation': 'rust'},
+        }}]
+        assert kwargs['dry_run'] is True
+        assert db.cfgdb.get_table(TABLE) == args[0].patch[0]['value']
+        # Removing the last entries removes the table.
+        updater.reset_mock()
+        result = self.invoke(db, 'implementation', 'all', 'default')
+        assert result.exit_code == 0, result.output
+        result = self.invoke(db, 'platform-api', 'psud', 'default')
+        assert result.exit_code == 0, result.output
+        assert updater.return_value.apply_patch.call_args[0][0].patch == [{'op': 'remove', 'path': '/PMON_DAEMON'}]
+        assert db.cfgdb.get_table(TABLE) == {}
 
-    @mock.patch('config.validated_config_db_connector.device_info.is_yang_config_validation_enabled',
-                mock.Mock(return_value=True))
-    @mock.patch('config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry',
-                mock.Mock(side_effect=JsonPatchConflict))
-    def test_yang_patch_conflict(self):
-        result = self.invoke(make_db(), 'implementation', 'ycabled', 'rust')
-        assert result.exit_code != 0
-        assert 'Invalid ConfigDB' in result.output
+    @mock.patch('config.pmon_daemon.device_info.is_yang_config_validation_enabled', mock.Mock(return_value=True))
+    def test_yang_validation_failure(self):
+        for error in (ValueError('invalid'), JsonPatchConflict('conflict'), GenericConfigUpdaterError('failed')):
+            db = make_db()
+            with mock.patch('config.pmon_daemon.GenericUpdater') as updater:
+                updater.return_value.apply_patch.side_effect = error
+                result = self.invoke(db, 'implementation', 'ycabled', 'rust')
+            assert result.exit_code != 0
+            assert 'Invalid ConfigDB. Error: {}'.format(error) in result.output
+            assert db.cfgdb.get_table(TABLE) == {}
+
+    @mock.patch('config.pmon_daemon.device_info.is_yang_config_validation_enabled', mock.Mock(return_value=False))
+    @mock.patch('config.pmon_daemon.GenericUpdater')
+    def test_without_yang_validation(self, updater):
+        db = make_db()
+        result = self.invoke(db, 'implementation', 'ycabled', 'rust')
+        assert result.exit_code == 0, result.output
+        updater.assert_not_called()
+        assert db.cfgdb.get_entry(TABLE, 'ycabled') == {'implementation': 'rust'}
 
 
 class TestShowPmonDaemon(object):
@@ -169,14 +202,16 @@ class TestShowPmonDaemon(object):
         return result.output
 
     def test_show(self):
+        configured = {'psud': {'implementation': 'rust', 'platform_api': 'pyo3'},
+                      'stormond': {'implementation': 'rust'},
+                      'xcvrd': {'implementation': 'rust'}}
         db = make_db(
             running=dict(RUNNING,
-                         psud=state('rust', 'config_db', 'pyo3'),
-                         stormond=state('python', 'config_db', reason='rust_not_installed'),
-                         xcvrd=state('', 'config_db', reason='not_switchable')),
-            configured={'psud': {'implementation': 'rust', 'platform_api': 'pyo3'},
-                        'stormond': {'implementation': 'rust'},
-                        'xcvrd': {'implementation': 'rust'}})
+                         psud=state('rust', 'config_db', 'pyo3', read=configured['psud']),
+                         stormond=state('python', 'config_db', reason='rust_not_installed',
+                                        read=configured['stormond']),
+                         xcvrd=state('', 'config_db', reason='not_switchable', read=configured['xcvrd'])),
+            configured=configured)
         assert self.show(db) == '''\
 Daemon       Configured    Configured API    Running    Running API    Source     Reason
 -----------  ------------  ----------------  ---------  -------------  ---------  ------------------
@@ -188,24 +223,30 @@ ycabled      -             -                 python     -              default
 '''
 
     def test_show_pending(self):
-        # Each entry changed after pmon started.
+        pending = ('\nPMON_DAEMON has changed since pmon started.'
+                   ' Restart pmon to apply: sudo systemctl restart pmon\n')
+        native = {'implementation': 'rust', 'platform_api': 'native'}
+        applied = dict(RUNNING, psud=state('rust', 'config_db', 'native', read=native))
+        # running, configured now -> pending
         cases = [
-            {'ycabled': {'implementation': 'rust'}},
-            {'psud': {'implementation': 'python'}},
-            {'psud': {'platform_api': 'pyo3'}},
+            # Entries added since pmon started.
+            (RUNNING, {'ycabled': {'implementation': 'rust'}}, True),
+            (RUNNING, {'psud': {'platform_api': 'pyo3'}}, True),
+            (RUNNING, {'chassisd': {'implementation': 'rust'}}, True),
+            # An entry changed, or a field reset to the platform's choice, since.
+            (applied, {'psud': {'implementation': 'python', 'platform_api': 'native'}}, True),
+            (applied, {'psud': {'implementation': 'rust'}}, True),
+            (applied, {}, True),
+            # The entries pmon read, whatever it made of them.
+            (applied, {'psud': native}, False),
+            (dict(RUNNING, ycabled=state('rust', 'config_db', read=native)), {'ycabled': native}, False),
+            (dict(RUNNING, xcvrd=state('', 'config_db', reason='not_switchable', read=native)),
+             {'xcvrd': native}, False),
+            (RUNNING, {}, False),
         ]
-        for configured in cases:
-            output = self.show(make_db(configured=configured))
-            assert output.endswith('\nPMON_DAEMON has changed since pmon started.'
-                                   ' Restart pmon to apply: sudo systemctl restart pmon\n'), configured
-        # An entry pmon applied is not pending, nor one it applied to psud.
-        db = make_db(running=dict(RUNNING, psud=state('rust', 'config_db', 'native')),
-                     configured={'psud': {'implementation': 'rust'}})
-        assert 'Restart pmon' not in self.show(db)
-        # Nor a platform API pmon ignores, for a daemon that has none to choose.
-        db = make_db(running=dict(RUNNING, ycabled=state('rust', 'config_db')),
-                     configured={'ycabled': {'implementation': 'rust', 'platform_api': 'native'}})
-        assert 'Restart pmon' not in self.show(db)
+        for running, configured, expected in cases:
+            output = self.show(make_db(running=running, configured=configured))
+            assert output.endswith(pending) == expected, (running, configured)
 
     def test_show_nothing(self):
         assert self.show(make_db(running={})) == '''\
