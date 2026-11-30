@@ -3,6 +3,12 @@
   "extends": ["local>sonic-net/sonic-pipelines//renovate/default"],
   "packageRules": [
     {
+      "description": "setup.py holds click below 8.2: 8.2 exits with 2, not 0, when a command gets no arguments, and 8.3 breaks mutually exclusive options. No update is proposed until those are handled and this rule and that bound are changed together",
+      "matchManagers": ["pip_setup"],
+      "matchPackageNames": ["click"],
+      "allowedVersions": "<8.2"
+    },
+    {
       "description": "Renovate merges the updates the preset labels automerge: security updates below a major version, except patched modules. It merges on a later run, once every check on the head commit has passed, not only the required ones, and the renovate-approve app has approved the pull request. Reviewers are still assigned, so one that fails reaches them.",
       "matchJsonata": ["isVulnerabilityAlert = true and $not('patched-module' in addLabels)"],
       "matchUpdateTypes": ["patch", "minor"],
