@@ -586,7 +586,7 @@ class TestWarmUpgrade_to_2_0_2(object):
         dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'cross_branch_upgrade_to_version_2_0_2_expected')
         expected_db = Db()
 
-        new_tables = ["RESTAPI", "TELEMETRY", "CONSOLE_SWITCH"]
+        new_tables = ["RESTAPI", "CONSOLE_SWITCH"]
         for table in new_tables:
             resulting_table = dbmgtr.configDB.get_table(table)
             expected_table = expected_db.cfgdb.get_table(table)
@@ -616,7 +616,7 @@ class TestWarmUpgrade_to_2_0_2(object):
         dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'cross_branch_upgrade_without_mg_2_0_2_expected.json')
         expected_db = Db()
 
-        new_tables = ["RESTAPI", "TELEMETRY", "CONSOLE_SWITCH"]
+        new_tables = ["RESTAPI", "CONSOLE_SWITCH"]
         for table in new_tables:
             resulting_table = dbmgtr.configDB.get_table(table)
             expected_table = expected_db.cfgdb.get_table(table)
@@ -1120,21 +1120,74 @@ class TestGNMIMigrator(object):
         diff = DeepDiff(resulting_table, expected_table, ignore_order=True)
         assert not diff
 
-    def test_dns_nameserver_migrator_configdb(self):
-        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'gnmi-input')
+    @pytest.mark.parametrize('input_db, expected_db_name', [
+        ('gnmi-input', 'gnmi-configdb-expected'),
+        ('gnmi-existing-input', 'gnmi-existing-expected'),
+        ('gnmi-empty-input', 'gnmi-empty-expected'),
+        ('gnmi-partial-input', 'gnmi-partial-expected'),
+        ('gnmi-conflict-input', 'gnmi-conflict-expected'),
+        ('gnmi-certs-present-input', 'gnmi-certs-present-expected'),
+    ])
+    def test_telemetry_to_gnmi_migrator(self, input_db, expected_db_name):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', input_db)
         import db_migrator
         dbmgtr = db_migrator.DBMigrator(None)
-        # Set config_src_data
         dbmgtr.config_src_data = {}
         dbmgtr.migrate()
-        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'gnmi-configdb-expected')
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', expected_db_name)
         expected_db = Db()
-        advance_version_for_expected_database(dbmgtr.configDB, expected_db.cfgdb, 'version_202411_02')
         resulting_table = dbmgtr.configDB.get_table("GNMI")
         expected_table = expected_db.cfgdb.get_table("GNMI")
 
         diff = DeepDiff(resulting_table, expected_table, ignore_order=True)
         assert not diff
+        assert not dbmgtr.configDB.get_table("TELEMETRY")
+        assert not dbmgtr.configDB.get_entry("FEATURE", "telemetry")
+
+    def test_telemetry_kept_when_image_has_telemetry(self):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'gnmi-input')
+        import db_migrator
+        init_cfg = os.path.join(mock_db_path, 'init_cfg_telemetry.json')
+        with mock.patch.object(db_migrator, 'INIT_CFG_FILE', init_cfg):
+            dbmgtr = db_migrator.DBMigrator(None)
+            dbmgtr.config_src_data = {}
+            telemetry_before = dbmgtr.configDB.get_table("TELEMETRY")
+            dbmgtr.migrate()
+
+        assert telemetry_before
+        assert dbmgtr.configDB.get_table("TELEMETRY") == telemetry_before
+        assert dbmgtr.configDB.get_entry("FEATURE", "telemetry").get("state") == "enabled"
+        assert not dbmgtr.configDB.get_table("GNMI")
+
+    @pytest.mark.parametrize('keep_telemetry', [True, False])
+    def test_explicit_init_config_controls_telemetry_migration(self, keep_telemetry):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'gnmi-input')
+        import db_migrator
+        init_name, default_name = 'init_cfg_telemetry.json', 'init_cfg.json'
+        if not keep_telemetry:
+            init_name, default_name = default_name, init_name
+        with mock.patch.object(db_migrator, 'INIT_CFG_FILE', os.path.join(mock_db_path, default_name)):
+            dbmgtr = db_migrator.DBMigrator(
+                None, init_config_file=os.path.join(mock_db_path, init_name)
+            )
+            dbmgtr.config_src_data = {}
+            telemetry_before = dbmgtr.configDB.get_table("TELEMETRY")
+            dbmgtr.migrate()
+
+        assert telemetry_before
+        if keep_telemetry:
+            assert dbmgtr.configDB.get_table("TELEMETRY") == telemetry_before
+            assert dbmgtr.configDB.get_entry("FEATURE", "telemetry").get("state") == "enabled"
+            assert not dbmgtr.configDB.get_table("GNMI")
+        else:
+            dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+                mock_db_path, 'config_db', 'gnmi-configdb-expected'
+            )
+            expected_db = Db()
+            assert dbmgtr.configDB.get_table("GNMI") == expected_db.cfgdb.get_table("GNMI")
+            assert not dbmgtr.configDB.get_table("TELEMETRY")
+            assert not dbmgtr.configDB.get_entry("FEATURE", "telemetry")
+
 
 class TestAAAMigrator(object):
 
