@@ -16,7 +16,7 @@
     ],
     "helper_data": {
         "rdma_config_update_validator": {
-            "platform_asics": {
+            "base_sku_asics": {
                 "spc1": [ "ACS-MSN2010", "ACS-MSN2100", "ACS-MSN2410", "ACS-MSN2700", "ACS-MSN2700-A1", "ACS-MSN2740",
                           "Mellanox-SN2010", "Mellanox-SN2100", "Mellanox-SN2410", "Mellanox-SN2700", "Mellanox-SN2700-A1", "Mellanox-SN2740" ],
                 "spc2": [ "ACS-MSN3420", "ACS-MSN3700", "ACS-MSN3700C", "ACS-MSN3800",

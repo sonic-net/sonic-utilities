@@ -846,19 +846,19 @@ class TestValidateFieldOperation:
 
 class TestGetAsicName(unittest.TestCase):
 
-    def _get_platform_asic_name(self, asic_type, hwsku):
+    def _get_base_sku_asic_name(self, asic_type, hwsku):
         with patch('sonic_py_common.device_info.get_sonic_version_info',
                    return_value={'asic_type': asic_type}), \
                 patch('subprocess.Popen') as mock_popen:
             mock_popen.return_value.communicate.return_value = [hwsku, 0]
             return fov.get_asic_name()
 
-    def test_get_asic_platform_base_and_breakouts(self):
-        self.assertEqual(self._get_platform_asic_name('mellanox', 'Mellanox-SN5640'), "spc5")
-        self.assertEqual(self._get_platform_asic_name('mellanox', 'Mellanox-SN5640-FutureBreakout'), "spc5")
+    def test_get_asic_base_sku_and_breakouts(self):
+        self.assertEqual(self._get_base_sku_asic_name('mellanox', 'Mellanox-SN5640'), "spc5")
+        self.assertEqual(self._get_base_sku_asic_name('mellanox', 'Mellanox-SN5640-FutureBreakout'), "spc5")
 
-    def test_get_asic_platform_base_requires_dash_boundary(self):
-        self.assertEqual(self._get_platform_asic_name('mellanox', 'Mellanox-SN56400-C512S2'), "unknown")
+    def test_get_asic_base_sku_requires_dash_boundary(self):
+        self.assertEqual(self._get_base_sku_asic_name('mellanox', 'Mellanox-SN56400-C512S2'), "unknown")
 
     @patch('sonic_py_common.device_info.get_sonic_version_info')
     @patch('subprocess.Popen')

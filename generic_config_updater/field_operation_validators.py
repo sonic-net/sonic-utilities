@@ -20,10 +20,10 @@ GCU_TABLE_MOD_CONF_FILE = f"{SCRIPT_DIR}/gcu_field_operation_validators.conf.jso
 GET_HWSKU_CMD = "sonic-cfggen -d -v DEVICE_METADATA.localhost.hwsku"
 
 
-def get_platform_asic(asic_mapping, hwsku):
-    """Return the ASIC of the platform whose base HWSKU is hwsku or a dash-delimited prefix of it, or "unknown"."""
+def get_base_sku_asic(asic_mapping, hwsku):
+    """Return the ASIC for a base SKU equal to hwsku or its dash-delimited prefix, or "unknown"."""
     hwsku_prefix = f"{hwsku.lower()}-"
-    for asic, base_skus in asic_mapping.get("platform_asics", {}).items():
+    for asic, base_skus in asic_mapping.get("base_sku_asics", {}).items():
         if any(hwsku_prefix.startswith(f"{base_sku.lower()}-") for base_sku in base_skus):
             return asic
     return "unknown"
@@ -58,10 +58,10 @@ def get_asic_name():
                     if hwsku_cur.lower() in hwsku.lower():
                         asic = asic_shorthand
                         break
-        # Platform bases are only considered after the explicit lookup above fails,
+        # Base SKUs are only considered after the explicit lookup above fails,
         # so HWSKUs listed in broadcom_asics keep their existing mapping.
         if asic == "unknown":
-            asic = get_platform_asic(asic_mapping, hwsku)
+            asic = get_base_sku_asic(asic_mapping, hwsku)
 
     return asic
 
