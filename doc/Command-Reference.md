@@ -1953,7 +1953,7 @@ This command displays the global configuration fields and the list of all tacacs
                          tcp_port 50
                          auth_type mschap
                          timeout 10
-                         passkey testing789
+                         passkey ******
 
   TACPLUS_SERVER address 10.0.0.9
                          priority 1

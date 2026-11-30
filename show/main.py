@@ -2377,6 +2377,17 @@ def aaa(db):
     click.echo(output)
 
 
+def _tacacs_display_value(field, value):
+    if field != 'passkey':
+        return str(value)
+    if value in (None, ''):
+        return '<EMPTY_STRING>'
+    text = str(value)
+    if text in ('<EMPTY_STRING>', '<EMPTY_STRING> (default)'):
+        return text
+    return '******'
+
+
 @cli.command()
 @clicommon.pass_db
 def tacacs(db):
@@ -2396,7 +2407,7 @@ def tacacs(db):
     if 'global' in data:
         tacplus['global'].update(data['global'])
     for key in tacplus['global']:
-        output += ('TACPLUS global %s %s\n' % (str(key), str(tacplus['global'][key])))
+        output += ('TACPLUS global %s %s\n' % (str(key), _tacacs_display_value(key, tacplus['global'][key])))
 
     data = config_db.get_table('TACPLUS_SERVER')
     if data != {}:
@@ -2404,7 +2415,7 @@ def tacacs(db):
             entry = data[row]
             output += ('\nTACPLUS_SERVER address %s\n' % row)
             for key in entry:
-                output += ('               %s %s\n' % (key, str(entry[key])))
+                output += ('               %s %s\n' % (key, _tacacs_display_value(key, entry[key])))
     click.echo(output)
 
 @cli.command()
