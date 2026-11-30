@@ -643,8 +643,10 @@ class TestGenericUpdateFactory(unittest.TestCase):
                 expected_config_splitters.append(ps.TablesWithoutYangConfigSplitter.__name__)
             if params["ignore_paths"]:
                 expected_config_splitters.append(ps.IgnorePathsFromYangConfigSplitter.__name__)
-            actual_config_splitters = [type(splitter).__name__ for splitter in
-                    config_replacer.patch_applier.patchsorter.config_splitter.inner_config_splitters]
+            actual_config_splitters = [
+                type(splitter).__name__
+                for splitter in config_replacer.patch_applier.patchsorter.config_splitter.inner_config_splitters
+            ]
             self.assertCountEqual(expected_config_splitters, actual_config_splitters)
         else:
             self.assertIsInstance(config_replacer.patch_applier.patchsorter, ps.StrictPatchSorter)
