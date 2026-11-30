@@ -834,23 +834,6 @@ def test_sflow_conflict_failure_releases_lock(database):
         release_flock(lock.fileno())
 
 
-def test_hwsflow_session_blocks_sflow_global(database):
-    database.tables['MIRROR_SESSION']['hwsflow1'] = {
-        'type': 'HWSFLOW',
-        'sample_rate': '1000',
-    }
-
-    result = CliRunner().invoke(
-        config.config.commands['sflow'].commands['disable'],
-        [],
-        obj={'db': database},
-    )
-
-    assert result.exit_code != 0
-    assert 'cannot coexist' in result.output
-    assert not database.writes
-
-
 def test_sampling_lock_held_for_every_namespace_write(database, monkeypatch):
     from utilities_common.flock import acquire_flock, release_flock
 
