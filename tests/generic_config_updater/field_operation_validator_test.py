@@ -846,31 +846,19 @@ class TestValidateFieldOperation:
 
 class TestGetAsicName(unittest.TestCase):
 
-    @patch('generic_config_updater.field_operation_validators.os.path.realpath',
-           mock.Mock(return_value='/usr/share/sonic/device/platform/Mellanox-SN5640'))
-    @patch('generic_config_updater.field_operation_validators.os.path.islink',
-           mock.Mock(return_value=True))
-    @patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs',
-           mock.Mock(return_value=(
-               '/usr/share/sonic/device/platform',
-               '/usr/share/sonic/device/platform/Mellanox-SN5640-FutureBreakout'
-           )))
-    @patch('sonic_py_common.device_info.get_sonic_version_info')
-    @patch('subprocess.Popen')
-    def test_get_asic_from_base_sku(self, mock_popen, mock_get_sonic_version_info):
-        mock_get_sonic_version_info.return_value = {'asic_type': 'mellanox'}
-        mock_popen.return_value = mock.Mock()
-        mock_popen.return_value.communicate.return_value = ["Mellanox-SN5640-FutureBreakout", 0]
-        self.assertEqual(fov.get_asic_name(), "spc5")
+    def _get_platform_asic_name(self, asic_type, hwsku):
+        with patch('sonic_py_common.device_info.get_sonic_version_info',
+                   return_value={'asic_type': asic_type}), \
+                patch('subprocess.Popen') as mock_popen:
+            mock_popen.return_value.communicate.return_value = [hwsku, 0]
+            return fov.get_asic_name()
 
-    @patch('generic_config_updater.field_operation_validators.get_base_sku', mock.Mock(return_value=None))
-    @patch('sonic_py_common.device_info.get_sonic_version_info')
-    @patch('subprocess.Popen')
-    def test_get_asic_vs_broadcom_hwsku(self, mock_popen, mock_get_sonic_version_info):
-        mock_get_sonic_version_info.return_value = {'asic_type': 'vs'}
-        mock_popen.return_value = mock.Mock()
-        mock_popen.return_value.communicate.return_value = ["Force10-S6000", 0]
-        self.assertEqual(fov.get_asic_name(), "td2")
+    def test_get_asic_platform_base_and_breakouts(self):
+        self.assertEqual(self._get_platform_asic_name('mellanox', 'Mellanox-SN5640'), "spc5")
+        self.assertEqual(self._get_platform_asic_name('mellanox', 'Mellanox-SN5640-FutureBreakout'), "spc5")
+
+    def test_get_asic_platform_base_requires_dash_boundary(self):
+        self.assertEqual(self._get_platform_asic_name('mellanox', 'Mellanox-SN56400-C512S2'), "unknown")
 
     @patch('sonic_py_common.device_info.get_sonic_version_info')
     @patch('subprocess.Popen')

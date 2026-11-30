@@ -20,15 +20,13 @@ GCU_TABLE_MOD_CONF_FILE = f"{SCRIPT_DIR}/gcu_field_operation_validators.conf.jso
 GET_HWSKU_CMD = "sonic-cfggen -d -v DEVICE_METADATA.localhost.hwsku"
 
 
-def get_base_sku():
-    """Return the basename of the HWSKU directory's symlink target, or None if it is not a symlink."""
-    try:
-        _, hwsku_path = device_info.get_paths_to_platform_and_hwsku_dirs()
-    except (OSError, TypeError):
-        return None
-    if not os.path.islink(hwsku_path):
-        return None
-    return os.path.basename(os.path.realpath(hwsku_path))
+def get_platform_asic(asic_mapping, hwsku):
+    """Return the ASIC of the platform whose base HWSKU is hwsku or a dash-delimited prefix of it, or "unknown"."""
+    hwsku_prefix = f"{hwsku.lower()}-"
+    for asic, base_skus in asic_mapping.get("platform_asics", {}).items():
+        if any(hwsku_prefix.startswith(f"{base_sku.lower()}-") for base_sku in base_skus):
+            return asic
+    return "unknown"
 
 
 def get_asic_name():
@@ -41,55 +39,29 @@ def get_asic_name():
         raise GenericConfigUpdaterError("GCU table modification validators config file not found")
 
     asic_mapping = gcu_field_operation_conf["helper_data"]["rdma_config_update_validator"]
-    asic_type = device_info.get_sonic_version_info()['asic_type']
-
-    def _resolve_mellanox_asic(sku):
-        if sku is None:
-            return "unknown"
-        spc1_hwskus = asic_mapping["mellanox_asics"]["spc1"]
-        spc2_hwskus = asic_mapping["mellanox_asics"]["spc2"]
-        spc3_hwskus = asic_mapping["mellanox_asics"]["spc3"]
-        spc4_hwskus = asic_mapping["mellanox_asics"]["spc4"]
-        spc5_hwskus = asic_mapping["mellanox_asics"]["spc5"]
-        spc6_hwskus = asic_mapping["mellanox_asics"]["spc6"]
-        if sku.lower() in [spc1_hwsku.lower() for spc1_hwsku in spc1_hwskus]:
-            return "spc1"
-        if sku.lower() in [spc2_hwsku.lower() for spc2_hwsku in spc2_hwskus]:
-            return "spc2"
-        if sku.lower() in [spc3_hwsku.lower() for spc3_hwsku in spc3_hwskus]:
-            return "spc3"
-        if sku.lower() in [spc4_hwsku.lower() for spc4_hwsku in spc4_hwskus]:
-            return "spc4"
-        if sku.lower() in [spc5_hwsku.lower() for spc5_hwsku in spc5_hwskus]:
-            return "spc5"
-        if sku.lower() in [spc6_hwsku.lower() for spc6_hwsku in spc6_hwskus]:
-            return "spc6"
-        return "unknown"
-
-    def _resolve_broadcom_asic(sku):
-        broadcom_asics = asic_mapping["broadcom_asics"]
-        for asic_shorthand, hwskus in broadcom_asics.items():
-            for hwsku_cur in hwskus:
-                if hwsku_cur.lower() in sku.lower():
-                    return asic_shorthand
-        return "unknown"
+    asic_type = device_info.get_sonic_version_info()['asic_type'] 
 
     if asic_type in ('cisco-8000', 'cisco'):
         asic = asic_type
     elif asic_type == 'marvell-teralynx':
         asic = "marvell-teralynx"
-    elif asic_type in ('mellanox', 'vs', 'broadcom'):
+    elif asic_type == 'mellanox' or asic_type == 'vs' or asic_type == 'broadcom':
         proc = subprocess.Popen(GET_HWSKU_CMD, shell=True, universal_newlines=True, stdout=subprocess.PIPE)
         output, err = proc.communicate()
         hwsku = output.rstrip('\n')
-        if asic_type in ('mellanox', 'vs'):
-            asic = _resolve_mellanox_asic(hwsku)
-            if asic == "unknown":
-                asic = _resolve_mellanox_asic(get_base_sku())
-        if asic_type == 'broadcom' or (asic_type == 'vs' and asic == "unknown"):
-            # Broadcom matching uses substrings, so a base HWSKU listed in
-            # asic_mapping already matches its generated full HWSKUs.
-            asic = _resolve_broadcom_asic(hwsku)
+        if asic_type == 'broadcom' or asic_type == 'vs':
+            broadcom_asics = asic_mapping["broadcom_asics"]
+            for asic_shorthand, hwskus in broadcom_asics.items():
+                if asic != "unknown":
+                    break
+                for hwsku_cur in hwskus:
+                    if hwsku_cur.lower() in hwsku.lower():
+                        asic = asic_shorthand
+                        break
+        # Platform bases are only considered after the explicit lookup above fails,
+        # so HWSKUs listed in broadcom_asics keep their existing mapping.
+        if asic == "unknown":
+            asic = get_platform_asic(asic_mapping, hwsku)
 
     return asic
 
