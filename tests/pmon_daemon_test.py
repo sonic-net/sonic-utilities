@@ -1,12 +1,15 @@
 import os
 from unittest import mock
 
+import jsonpatch
+import pytest
 from click.testing import CliRunner
 from jsonpatch import JsonPatchConflict
 
 import config.main as config
 import show.main as show
-from generic_config_updater.gu_common import GenericConfigUpdaterError
+from generic_config_updater.change_applier import ChangeApplier
+from generic_config_updater.gu_common import GenericConfigUpdaterError, JsonChange
 from generic_config_updater.services_validator import pmon_daemon_validator
 from utilities_common.db import Db
 
@@ -267,6 +270,21 @@ class TestPmonDaemonValidator(object):
             assert pmon_daemon_validator(old, upd, None)
         assert restart.call_args_list == [mock.call('pmon'), mock.call('pmon')]
 
-    @mock.patch('generic_config_updater.services_validator._service_restart', return_value=False)
-    def test_restart_failure(self, restart):
-        assert not pmon_daemon_validator({}, {'PMON_DAEMON': {'psud': {'implementation': 'rust'}}}, None)
+    @mock.patch('generic_config_updater.change_applier.set_config')
+    @mock.patch('generic_config_updater.change_applier.get_config_db')
+    @mock.patch('generic_config_updater.services_validator._service_restart')
+    def test_patch_fails_when_pmon_does_not_restart(self, restart, get_config_db, set_config):
+        """Through ChangeApplier and the shipped gcu_services_validator.conf.json."""
+        change = JsonChange(jsonpatch.JsonPatch(
+            [{'op': 'add', 'path': '/PMON_DAEMON', 'value': {'ycabled': {'implementation': 'rust'}}}]))
+        ChangeApplier.updater_conf = None
+        try:
+            applier = ChangeApplier()
+            restart.return_value = True
+            assert applier.apply({}, change) == {'PMON_DAEMON': {'ycabled': {'implementation': 'rust'}}}
+            restart.return_value = False
+            with pytest.raises(GenericConfigUpdaterError, match='Failed to restart pmon to apply PMON_DAEMON'):
+                applier.apply({}, change)
+        finally:
+            ChangeApplier.updater_conf = None
+        assert restart.call_args_list == [mock.call('pmon'), mock.call('pmon')]

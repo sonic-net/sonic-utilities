@@ -4,7 +4,7 @@ import re
 import shlex
 import subprocess
 import time
-from .gu_common import genericUpdaterLogging
+from .gu_common import GenericConfigUpdaterError, genericUpdaterLogging
 
 IFNAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,15}")
 
@@ -167,8 +167,12 @@ def caclmgrd_validator(old_config, upd_config, keys):
 
 def pmon_daemon_validator(old_config, upd_config, keys):
     # pmon chooses each daemon's implementation when it starts.
-    if old_config.get("PMON_DAEMON", {}) != upd_config.get("PMON_DAEMON", {}):
-        return _service_restart("pmon")
+    if old_config.get("PMON_DAEMON", {}) == upd_config.get("PMON_DAEMON", {}):
+        return True
+    if not _service_restart("pmon"):
+        # ChangeApplier logs a False return and goes on: fail the patch instead,
+        # as the change is not applied and pmon may be down.
+        raise GenericConfigUpdaterError("Failed to restart pmon to apply PMON_DAEMON")
     return True
 
 
