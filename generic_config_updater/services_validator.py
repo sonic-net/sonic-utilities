@@ -165,6 +165,13 @@ def caclmgrd_validator(old_config, upd_config, keys):
     return True
 
 
+def pmon_daemon_validator(old_config, upd_config, keys):
+    # pmon chooses each daemon's implementation when it starts.
+    if old_config.get("PMON_DAEMON", {}) != upd_config.get("PMON_DAEMON", {}):
+        return _service_restart("pmon")
+    return True
+
+
 def ntp_validator(old_config, upd_config, keys):
     return _service_restart("chrony")
 

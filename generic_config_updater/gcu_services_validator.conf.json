@@ -54,6 +54,9 @@
         },
         "GNMI": {
             "services_to_validate": [ "gnmi-service" ]
+        },
+        "PMON_DAEMON": {
+            "services_to_validate": [ "pmon-service" ]
         }
     },
     "services": {
@@ -83,6 +86,9 @@
         },
         "gnmi-service": {
             "validate_commands": [ "generic_config_updater.services_validator.gnmi_validator" ]
+        },
+        "pmon-service": {
+            "validate_commands": [ "generic_config_updater.services_validator.pmon_daemon_validator" ]
         }
     }
 }
