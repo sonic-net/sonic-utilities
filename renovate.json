@@ -3,8 +3,7 @@
   "extends": ["local>sonic-net/sonic-pipelines//renovate/default"],
   "packageRules": [
     {
-      "description": "setup.py holds click below 8.2: 8.2 exits with 2, not 0, when a command gets no arguments, and 8.3 breaks mutually exclusive options. No update is proposed until those are handled and this rule and that bound are changed together",
-      "matchManagers": ["pip_setup"],
+      "description": "setup.py holds click below 8.2: 8.2 exits with 2, not 0, when a command gets no arguments, and 8.3 breaks mutually exclusive options. bazel/requirements_test_lock.txt pins click 8.1.8 for the same reasons. No update is proposed in any file until those are handled and this rule and both pins are changed together",
       "matchPackageNames": ["click"],
       "allowedVersions": "<8.2"
     },
