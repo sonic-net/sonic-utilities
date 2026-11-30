@@ -406,6 +406,7 @@ class TestDirectPlatformApiCommands(object):
         (["tx-disable"], "get_tx_disable", {"lane00": None, "lane01": None}),
         (["speed", "application"], "get_application_advertisement", None),
         (["lane-status"], "get_presence", None),
+        (["lane-status"], "get_datapath_state", None),
         (["lane-status"], "get_per_lane_state", None),
     ])
     def test_bulk_interface_query_keeps_other_results(self, command, getter, expected, capsys):
@@ -427,7 +428,13 @@ class TestDirectPlatformApiCommands(object):
         else:
             assert result.err == ""
         assert records["Ethernet1"]
-        if command == ["lane-status"]:
+        if getter == "get_datapath_state":
+            record = records["Ethernet0"]
+            assert record["OE Datapath State Error"] == "N/A"
+            assert record["Data Path State Indicator"] == {}
+            assert record["ELS Lane State"]
+            assert records["Ethernet1"]["Data Path State Indicator"]
+        elif command == ["lane-status"]:
             assert records["Ethernet0"]["Data Path State Indicator"]
             assert records["Ethernet0"]["ELS Lane State"] == {}
             assert records["Ethernet0"]["ELS Lane State Error"] == "N/A"
@@ -435,14 +442,22 @@ class TestDirectPlatformApiCommands(object):
         else:
             assert records["Ethernet0"] == expected
 
-    @pytest.mark.parametrize("failure", ["presence", "oe_api", "els_api", "els_dom"])
-    def test_bulk_dom_keeps_healthy_interfaces_and_endpoints(self, failure, capsys):
+    @pytest.mark.parametrize("failure, json_output", [
+        ("presence", True),
+        ("oe_api", True),
+        ("els_api", True),
+        ("els_dom", True),
+        ("els_dom_runtime", True),
+        ("els_api", False),
+    ])
+    def test_bulk_dom_keeps_healthy_interfaces_and_endpoints(self, failure, json_output, capsys):
         specs = _install_dom_ports([
             {"name": "Ethernet0", "physical": 1, "tag": 1, "oe": "oe0", "oe_bank": 0, "els": "els0"},
             {"name": "Ethernet1", "physical": 2, "tag": 2, "oe": "oe1", "oe_bank": 0, "els": "els1"},
         ])
         broken = specs[0]["cpo"]
-        read_error = mock.Mock(side_effect=OSError("read failed"))
+        error_type = RuntimeError if failure == "els_dom_runtime" else OSError
+        read_error = mock.Mock(side_effect=error_type("read failed"))
         if failure == "presence":
             broken.get_presence = read_error
         elif failure == "oe_api":
@@ -451,10 +466,19 @@ class TestDirectPlatformApiCommands(object):
             broken.elsfp = mock.Mock(get_api=read_error)
         else:
             broken.api.get_elsfp_dom_real_value = read_error
+        args = ["show", "interface", "dom"] + (["--json"] if json_output else [])
         entries = [(spec["name"], spec["physical"], spec["cpo"], spec["name"]) for spec in specs]
         with mock.patch.object(cpoutil, "get_port_cpo_entries", return_value=entries):
-            status, result = invoke_with_streams(["show", "interface", "dom", "--json"], capsys)
+            status, result = invoke_with_streams(args, capsys)
         assert status == 0, result.err
+        if not json_output:
+            failed, healthy = result.out.split("Ethernet1: CPO EEPROM detected", 1)
+            assert "Read errors: ELS API" in failed
+            assert "    ELS:\n        N/A" in failed
+            assert "OE 1" in failed
+            assert "OE 2" in healthy and "ELS 2" in healthy
+            assert result.err == ""
+            return
         records = json.loads(result.out)
         record = records["Ethernet0"]
         assert "read failed" in record["read_errors"][0]
@@ -467,6 +491,25 @@ class TestDirectPlatformApiCommands(object):
             failed = "oe" if failure == "oe_api" else "els"
             healthy = "els" if failed == "oe" else "oe"
             assert record[failed]["dom"] is None and record[healthy]["dom"]
+
+    def test_bulk_dom_reports_failed_shared_els_bank_for_each_port(self, capsys):
+        specs = _install_dom_ports([
+            {"name": "Ethernet0", "physical": 1, "tag": 1, "oe": "oe0", "oe_bank": 0, "els": "els0"},
+            {"name": "Ethernet8", "physical": 2, "tag": 2, "oe": "oe1", "oe_bank": 0, "els": "els0"},
+            {"name": "Ethernet16", "physical": 3, "tag": 3, "oe": "oe2", "oe_bank": 0, "els": "els1"},
+        ])
+        read_error = mock.Mock(side_effect=OSError("read failed"))
+        specs[0]["cpo"].elsfp = mock.Mock(get_api=read_error)
+        status, result = invoke_with_streams(["show", "interface", "dom", "--json"], capsys)
+        assert status == 0 and result.err == ""
+        records = json.loads(result.out)
+        for name in ("Ethernet0", "Ethernet8"):
+            assert "read failed" in records[name]["read_errors"][0]
+            assert records[name]["els"]["dom"] is None
+            assert records[name]["oe"]["dom"]
+        assert records["Ethernet16"]["els"]["dom"]
+        read_error.assert_called_once_with()
+        specs[1]["cpo"].api.get_elsfp_info.assert_not_called()
 
     @pytest.mark.parametrize("present", [True, False])
     def test_interface_presence_calls_cpo_instead_of_endpoints(self, present):
