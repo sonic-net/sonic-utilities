@@ -8,25 +8,13 @@ import utilities_common.cli as clicommon
 
 TABLE = 'PMON_DAEMON'
 STATE_TABLE = 'PMON_DAEMON_TABLE'
-# Entries pmon reports without applying them: they are never pending.
-NOT_APPLIED = ('not_running', 'not_switchable')
+FIELDS = ('implementation', 'platform_api')
 
 
 def pending(configured, running):
-    """Whether pmon, which reads PMON_DAEMON when it starts, has not applied the
-    entry yet."""
-    if running.get('reason') in NOT_APPLIED:
-        return False
-    implementation = configured.get('implementation')
-    if (running.get('source') == 'config_db') != (implementation is not None):
-        return True
-    # A daemon runs the implementation CONFIG_DB chose unless pmon says why not.
-    if implementation and not running.get('reason') and running.get('implementation') != implementation:
-        return True
-    platform_api = configured.get('platform_api')
-    # A daemon without a platform API to choose (ycabled) reports none.
-    return bool(platform_api and running.get('implementation') == 'rust'
-                and running.get('platform_api') and running['platform_api'] != platform_api)
+    """Whether the entry differs from the one pmon read when it started, which
+    pmon records in STATE_DB as config_db_<field>."""
+    return any(configured.get(field, '') != running.get('config_db_' + field, '') for field in FIELDS)
 
 
 @click.command(name='pmon-daemon')
