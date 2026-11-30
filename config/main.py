@@ -65,6 +65,7 @@ from . import kdump
 from . import kube
 from . import muxcable
 from . import nat
+from . import pmon_daemon
 from . import sed
 from . import vlan
 from . import vxlan
@@ -1987,6 +1988,7 @@ config.add_command(kdump.kdump)
 config.add_command(kube.kubernetes)
 config.add_command(muxcable.muxcable)
 config.add_command(nat.nat)
+config.add_command(pmon_daemon.pmon_daemon)
 config.add_command(vlan.vlan)
 config.add_command(vxlan.vxlan)
 config.add_command(evpn_mh.evpn_mh)

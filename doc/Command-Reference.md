@@ -180,6 +180,9 @@
   * [Platform Component Firmware vendor specific behaviour](#platform-component-firmware-vendor-specific-behaviour)
 * [Platform Specific Commands](#platform-specific-commands)
   * [Mellanox Platform Specific Commands](#mellanox-platform-specific-commands)
+* [PMON Daemon](#pmon-daemon)
+  * [PMON Daemon show commands](#pmon-daemon-show-commands)
+  * [PMON Daemon config commands](#pmon-daemon-config-commands)
 * [PINS](#pins-show commands)
 * [PortChannels](#portchannels)
   * [PortChannel Show commands](#portchannel-show-commands)
@@ -11547,6 +11550,75 @@ This command is valid only on mellanox devices. The sub-commands for "config pla
 The platform mellanox command currently includes no sub command.
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#platform-specific-commands)
+
+
+## PMON Daemon
+
+A pmon daemon with both a Python and a Rust implementation runs the one the platform's pmon_daemon_control.json chooses (`use_rust_<daemon>`), the Python one by default. The PMON_DAEMON table in CONFIG_DB overrides that choice per daemon, and, for a Rust daemon, how it reaches the platform API. pmon reads the table when it starts, and records in STATE_DB PMON_DAEMON_TABLE what each of these daemons runs.
+
+### PMON Daemon show commands
+
+**show pmon-daemon**
+
+This command displays, for each pmon daemon that pmon can switch or that PMON_DAEMON configures, the configured implementation and platform API, what pmon runs, where that choice came from, and why a daemon does not run what was asked for.
+
+- Usage:
+  ```
+  show pmon-daemon
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ show pmon-daemon
+  Daemon       Configured    Configured API    Running    Running API    Source     Reason
+  -----------  ------------  ----------------  ---------  -------------  ---------  ------------------
+  psud         rust          pyo3              rust       pyo3           config_db
+  stormond     rust          -                 python     -              config_db  rust_not_installed
+  thermalctld  -             -                 rust       native         platform
+  xcvrd        rust          -                 -          -              config_db  not_switchable
+  ycabled      rust          -                 rust       -              config_db
+  ```
+
+  - Source: `config_db` (PMON_DAEMON), `platform` (pmon_daemon_control.json) or `default` (the Python daemon).
+  - Reason: `rust_not_installed` (the image has no Rust daemon), `python2_platform_api` (the platform API is Python 2), `not_supported` (pmon cannot run this daemon in Rust), `not_running` (the platform does not run the daemon) or `not_switchable` (pmon cannot switch the daemon).
+
+  When PMON_DAEMON has changed since pmon started, the command says so: restart pmon to apply the change.
+
+### PMON Daemon config commands
+
+**config pmon-daemon implementation**
+
+This command chooses the Python or Rust implementation of a pmon daemon, or, with `default`, removes the choice so that the platform's applies. `all` is every daemon that pmon runs and can switch, or, with `default`, every daemon that PMON_DAEMON configures. The change takes effect when pmon restarts.
+
+- Usage:
+  ```
+  config pmon-daemon implementation <daemon>|all python|rust|default
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config pmon-daemon implementation ycabled rust
+  ycabled: implementation set to rust
+  Restart pmon to apply: sudo systemctl restart pmon
+  ```
+
+**config pmon-daemon platform-api**
+
+This command chooses how a Rust pmon daemon reaches the platform API: `pyo3` calls the platform's Python sonic_platform package, `native` a Rust implementation of the platform API. `default` removes the choice so that the platform's applies. On an image without a native platform API, a Rust daemon set to `native` exits at startup, so the command asks for confirmation unless given `-y`. ycabled has no platform API to choose. The change takes effect when pmon restarts.
+
+- Usage:
+  ```
+  config pmon-daemon platform-api [-y] <daemon>|all pyo3|native|default
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config pmon-daemon platform-api psud pyo3
+  psud: platform_api set to pyo3
+  Restart pmon to apply: sudo systemctl restart pmon
+  ```
+
+Go Back To [Beginning of the document](#) or [Beginning of this section](#pmon-daemon)
 
 
 ## PortChannels
