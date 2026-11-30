@@ -10,6 +10,8 @@ from utilities_common.flock import acquire_flock, release_flock
 
 
 SAMPLE_TABLE = 'PORT_MIRROR_SAMPLE'
+MIRROR_SESSION_TABLE = 'MIRROR_SESSION'
+HWSFLOW_TYPE = 'HWSFLOW'
 SFLOW_TABLE = 'SFLOW'
 SFLOW_GLOBAL = 'global'
 if os.environ.get('UTILITIES_UNIT_TESTING', '0') in ('1', '2'):
@@ -18,7 +20,7 @@ if os.environ.get('UTILITIES_UNIT_TESTING', '0') in ('1', '2'):
 else:
     SAMPLING_CONFIG_LOCK = '/etc/sonic/sampling.lock'
 EXCLUSION_ERROR = (
-    'SFLOW global configuration and PORT_MIRROR_SAMPLE entries cannot coexist. '
+    'SFLOW global configuration and sampled mirror configuration cannot coexist. '
     'Remove the conflicting configuration first; disabling it is not sufficient.'
 )
 
@@ -37,10 +39,23 @@ def config_databases(host_db=None, connector_factory=None):
     return databases
 
 
+def has_sampled_mirror_config(config):
+    """Return whether a scope contains sampled-mirror mode ownership."""
+    return bool(config.get(SAMPLE_TABLE)) or any(
+        entry.get('type') == HWSFLOW_TYPE
+        for entry in config.get(MIRROR_SESSION_TABLE, {}).values()
+        if isinstance(entry, dict)
+    )
+
+
 def reject_sflow_global_with_sample_bindings(ctx, host_db):
-    """Reject a global sFlow write if any sampled binding is configured."""
+    """Reject a global sFlow write if sampled-mirror configuration exists."""
     for database in config_databases(host_db).values():
-        if database.get_keys(SAMPLE_TABLE):
+        config = {
+            SAMPLE_TABLE: database.get_table(SAMPLE_TABLE),
+            MIRROR_SESSION_TABLE: database.get_table(MIRROR_SESSION_TABLE),
+        }
+        if has_sampled_mirror_config(config):
             ctx.fail(EXCLUSION_ERROR)
 
 
@@ -65,11 +80,9 @@ def validate_sampling_config(config):
         SFLOW_GLOBAL in scope_config.get(SFLOW_TABLE, {})
         for scope_config in configs
     )
-    has_sample_bindings = any(
-        bool(scope_config.get(SAMPLE_TABLE))
-        for scope_config in configs
-    )
-    if has_sflow and has_sample_bindings:
+    has_sampled_mirror = any(has_sampled_mirror_config(scope_config)
+                             for scope_config in configs)
+    if has_sflow and has_sampled_mirror:
         raise ValueError(EXCLUSION_ERROR)
 
 
