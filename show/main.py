@@ -42,7 +42,7 @@ try:
 except KeyError:
     pass
 
-from . import acl
+from . import acl as show_acl
 from . import bgp_common
 from .vtysh_helper import vtysh_command
 from . import chassis_modules
@@ -295,12 +295,13 @@ def cli(ctx):
     load_db_config()
     if ctx.invoked_subcommand:
         command = ctx.command.get_command(ctx, ctx.invoked_subcommand)
-        if command in (acl.acl, muxcable.muxcable):
+        if command in (show_acl.acl, muxcable.muxcable):
             return
     ctx.obj = Db(use_tcp=not cli_uses_unix_socket())
 
+
 # Add groups from other modules
-cli.add_command(acl.acl)
+cli.add_command(show_acl.acl)
 cli.add_command(chassis_modules.chassis)
 cli.add_command(dropcounters.dropcounters)
 cli.add_command(evpn.evpn)

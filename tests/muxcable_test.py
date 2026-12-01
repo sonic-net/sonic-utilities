@@ -684,10 +684,16 @@ class TestMuxcable(object):
         #show.muxcable.platform_sfputil.logical = mock.Mock(return_value=["Ethernet0", "Ethernet4"])
         print("SETUP")
 
-    @pytest.mark.parametrize('module', [muxcable, show_muxcable], ids=['config', 'show'])
+    @pytest.mark.parametrize('module, protected', [
+        pytest.param(muxcable, True, id='config'),
+        pytest.param(show_muxcable, True, id='protected-show'),
+        pytest.param(show_muxcable, False, id='legacy-show'),
+    ])
     @pytest.mark.parametrize('namespace', ['', 'asic0'])
-    def test_db_connect_uses_local_socket(self, module, namespace):
+    def test_db_connect_selects_transport_explicitly(self, module, protected, namespace, monkeypatch):
         connection = mock.Mock()
+        if module is show_muxcable:
+            monkeypatch.setattr(module, 'redis_socket_is_protected', lambda db, ns: protected)
 
         with mock.patch.object(module.swsscommon.SonicDBConfig, 'getDbPort',
                                side_effect=RuntimeError('transport must be explicit')) as get_port, \
@@ -697,7 +703,8 @@ class TestMuxcable(object):
 
         assert result is connection
         get_port.assert_not_called()
-        connector.assert_called_once_with('STATE_DB', 0, False, namespace, True)
+        expected = ('STATE_DB', 0, False, namespace, True) if protected else ('STATE_DB', 0, True, namespace)
+        connector.assert_called_once_with(*expected)
 
     @mock.patch('show.muxcable.get_hwmode_mux_direction_port', mock.MagicMock(return_value=({ 0 :"active",
                                                                                               1  :"standby",
