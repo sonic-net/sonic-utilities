@@ -200,6 +200,14 @@ def validate_patch(patch_ops, all_running_config):
     Raises ``GenericConfigUpdaterError`` on unexpected failures.
     """
     try:
+        from sonic_yang_cfg_generator import SonicYangCfgDbGenerator
+    except ImportError:
+        logger.warning(
+            "sonic_yang_cfg_generator not available; skipping YANG validation"
+        )
+        return True
+
+    try:
         config = (
             json.loads(all_running_config)
             if isinstance(all_running_config, str)
@@ -209,22 +217,6 @@ def validate_patch(patch_ops, all_running_config):
             [copy.deepcopy(op) for op in patch_ops]
         )
         all_target_config = patch_copy.apply(config)
-        port_mirror.validate_sampling_config(all_target_config)
-    except Exception as e:
-        raise GenericConfigUpdaterError(
-            f"Validate json patch: {patch_ops} failed due to: {e}"
-        )
-
-    try:
-        from sonic_yang_cfg_generator import SonicYangCfgDbGenerator
-    except ImportError:
-        # The system-level validation above is independent of YANG support.
-        logger.warning(
-            "sonic_yang_cfg_generator not available; skipping YANG validation"
-        )
-        return True
-
-    try:
         target_config = (
             all_target_config[HOST_NAMESPACE]
             if multi_asic.is_multi_asic()

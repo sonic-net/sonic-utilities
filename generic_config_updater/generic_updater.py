@@ -116,6 +116,7 @@ class PatchApplier:
         # Generate target config
         self.logger.log_notice(f"{scope}: simulating the target full config after applying the patch.")
         target_config = self.patch_wrapper.simulate_config_db_patch(patch, old_config)
+        port_mirror.validate_sampling_config(target_config)
 
         # Validate all JsonPatch operations on specified fields
         self.logger.log_notice(f"{scope}: validating all JsonPatch operations are permitted on the specified fields")
@@ -170,6 +171,7 @@ class ConfigReplacer:
         self.patch_wrapper = patch_wrapper if patch_wrapper is not None else PatchWrapper(scope=self.scope)
 
     def replace(self, target_config, trace_io: Optional[IO] = None):
+        port_mirror.validate_sampling_config(target_config)
         self.logger.log_notice("Config replacement starting.")
         self.logger.log_notice(f"Target config length: {len(json.dumps(target_config))}.")
 
@@ -342,7 +344,11 @@ class MultiASICConfigRollbacker(FileSystemConfigRollbacker):
         self.logger.log_notice(f"Loading checkpoint '{checkpoint_name}' into memory.")
         target_config = self.util.get_checkpoint_content(checkpoint_name)
         self.logger.log_notice(f"Replacing config '{checkpoint_name}' using 'Config Replacer'.")
-        self.config_replacer.replace(target_config)
+        for scope in self.scopelist:
+            config = target_config.pop(scope)
+            if scope.lower() == HOST_NAMESPACE:
+                scope = multi_asic.DEFAULT_NAMESPACE
+            ConfigReplacer(scope=scope).replace(config)
 
         self.logger.log_notice("Config rollbacking completed.")
 
@@ -458,12 +464,6 @@ class SonicYangDecorator(Decorator):
         Decorator.replace(self, config_db_target_config, trace_io=trace_io)
 
 
-class SamplingConfigValidatorDecorator(Decorator):
-    def replace(self, target_config, trace_io: Optional[IO] = None):
-        port_mirror.validate_sampling_config(target_config)
-        Decorator.replace(self, target_config, trace_io=trace_io)
-
-
 class SamplingConfigLockDecorator(Decorator):
     def replace(self, target_config, trace_io: Optional[IO] = None):
         with port_mirror.sampling_config_lock():
@@ -572,11 +572,6 @@ class GenericUpdateFactory:
                                              config_wrapper=config_wrapper,
                                              scope=self.scope)
 
-        config_replacer = SamplingConfigValidatorDecorator(
-            decorated_config_replacer=config_replacer,
-            scope=self.scope,
-        )
-
         if config_format == ConfigFormat.CONFIGDB:
             pass
         elif config_format == ConfigFormat.SONICYANG:
@@ -619,12 +614,6 @@ class GenericUpdateFactory:
             config_rollbacker = FileSystemConfigRollbacker(config_wrapper=config_wrapper,
                                                            config_replacer=config_replacer,
                                                            scope=self.scope)
-
-        config_replacer = SamplingConfigValidatorDecorator(
-            decorated_config_replacer=config_replacer,
-            scope=self.scope,
-        )
-        config_rollbacker.config_replacer = config_replacer
 
         if not dry_run:
             config_rollbacker = ConfigLockDecorator(decorated_config_rollbacker=config_rollbacker, scope=self.scope)

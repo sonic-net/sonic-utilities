@@ -15,13 +15,14 @@ SFLOW_GLOBAL = 'global'
 SAMPLING_CONFIG_LOCK = '/etc/sonic/sampling.lock'
 _temp_sampling_lockfile = None
 EXCLUSION_ERROR = (
-    'SFLOW global configuration and PORT_MIRROR_SAMPLE entries cannot coexist. '
+    'SFLOW global configuration and PORT_MIRROR_SAMPLE entries cannot coexist '
+    'in the same namespace. '
     'Remove the conflicting configuration first; disabling it is not sufficient.'
 )
 
 
 def config_databases(host_db=None, connector_factory=None):
-    """Return host and front-end ASIC databases for system-wide checks."""
+    """Return host and front-end ASIC databases for source and reference lookup."""
     connector_factory = connector_factory or ConfigDBConnector
     if host_db is None:
         host_db = connector_factory()
@@ -35,21 +36,20 @@ def config_databases(host_db=None, connector_factory=None):
 
 
 def reject_sflow_global_with_sample_bindings(ctx, host_db):
-    """Reject a global sFlow write if any sampled binding is configured."""
-    for database in config_databases(host_db).values():
-        if database.get_keys(SAMPLE_TABLE):
-            ctx.fail(EXCLUSION_ERROR)
+    """Reject a global sFlow write if its database contains sampled bindings."""
+    if host_db.get_keys(SAMPLE_TABLE):
+        ctx.fail(EXCLUSION_ERROR)
 
 
 def reject_sample_bindings_with_sflow_global(ctx, databases):
-    """Reject a sampled binding write if global sFlow is configured."""
+    """Reject sampled binding writes if a destination database has global sFlow."""
     for database in databases.values():
         if SFLOW_GLOBAL in database.get_keys(SFLOW_TABLE):
             ctx.fail(EXCLUSION_ERROR)
 
 
 def validate_sampling_config(config):
-    """Validate chassis-wide sampling-mode ownership in a final config."""
+    """Validate sampling-mode ownership independently in each namespace."""
     if not isinstance(config, dict):
         raise ValueError('Sampling configuration must be a JSON object.')
 
@@ -58,16 +58,10 @@ def validate_sampling_config(config):
         if scope == 'localhost' or re.fullmatch(r'asic\d+', scope)
     ]
     configs = scoped_configs or [config]
-    has_sflow = any(
-        SFLOW_GLOBAL in scope_config.get(SFLOW_TABLE, {})
-        for scope_config in configs
-    )
-    has_sample_bindings = any(
-        bool(scope_config.get(SAMPLE_TABLE))
-        for scope_config in configs
-    )
-    if has_sflow and has_sample_bindings:
-        raise ValueError(EXCLUSION_ERROR)
+    for scope_config in configs:
+        if (SFLOW_GLOBAL in scope_config.get(SFLOW_TABLE, {})
+                and scope_config.get(SAMPLE_TABLE)):
+            raise ValueError(EXCLUSION_ERROR)
 
 
 def get_sampling_config_lock():
