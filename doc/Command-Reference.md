@@ -10418,9 +10418,8 @@ the collector, the sample rate and the truncate size. Bind source ports with
   `MIRROR_SESSION_TRUNCATION_CAPABLE` as `false`.
 - The session takes no GRE type, queue, policer, source port or direction.
 - An HWSFLOW session is not supported as an ACL mirror action.
-- An HWSFLOW session and explicit `SFLOW|global` configuration are mutually exclusive
-  system-wide. `hwsflow add` fails while `SFLOW|global` exists, and the global sFlow
-  commands fail while an HWSFLOW session exists.
+- An HWSFLOW session without bindings can coexist with `SFLOW|global`. Its bindings
+  follow the same exclusion with `SFLOW|global` as sampled ERSPAN bindings.
 - Where STATE_DB reports `LAG_INGRESS_SAMPLE_MIRROR_CAPABLE` or
   `LAG_EGRESS_SAMPLE_MIRROR_CAPABLE` as `true` for a requested direction, `sample add`
   rejects a PortChannel member port. Bind the PortChannel.

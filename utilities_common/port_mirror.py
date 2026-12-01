@@ -25,10 +25,9 @@ def config_databases(host_db=None, connector_factory=None):
 
 
 def reject_sflow_global_with_sample_bindings(ctx, host_db):
-    """Reject a global sFlow write if any sampled binding or HWSFLOW session is configured."""
+    """Reject a global sFlow write if any sampled binding is configured."""
     for database in config_databases(host_db).values():
-        if database.get_keys(SAMPLE_TABLE) or any(
-                entry.get('type') == 'HWSFLOW' for entry in database.get_table('MIRROR_SESSION').values()):
+        if database.get_keys(SAMPLE_TABLE):
             ctx.fail(EXCLUSION_ERROR)
 
 

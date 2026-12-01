@@ -179,20 +179,32 @@ def test_hwsflow_add_follows_capabilities(hwsflow_database, monkeypatch, unsuppo
     assert not hwsflow_database.writes
 
 
-def test_hwsflow_session_and_sflow_global_exclude_each_other(hwsflow_database):
+def test_unbound_hwsflow_session_coexists_with_sflow_global(hwsflow_database):
     hwsflow_database.tables['SFLOW'] = {'global': {'admin_state': 'down'}}
     result = invoke(HWSFLOW_ADD + ['--sample_rate', '1024'])
-    assert result.exit_code != 0
-    assert 'cannot coexist' in result.output
-    assert not hwsflow_database.writes
+    assert result.exit_code == 0, result.output
 
-    del hwsflow_database.tables['SFLOW']
-    hwsflow_database.tables['MIRROR_SESSION']['hws1'] = {'type': 'HWSFLOW'}
-    result = CliRunner().invoke(config.config.commands['sflow'].commands['enable'], [],
+    result = CliRunner().invoke(config.config.commands['sflow'].commands['polling-interval'], ['20'],
                                 obj={'db': hwsflow_database})
+    assert result.exit_code == 0, result.output
+    assert hwsflow_database.tables['SFLOW']['global']['polling_interval'] == 20
+
+
+def test_hwsflow_binding_and_sflow_global_exclude_each_other(database):
+    database.tables['MIRROR_SESSION']['hws1'] = {'type': 'HWSFLOW', 'sample_rate': '1024'}
+    database.tables['SFLOW'] = {'global': {'admin_state': 'down'}}
+    result = invoke(['sample', 'add', 'hws1', 'Ethernet4', 'rx'])
     assert result.exit_code != 0
     assert 'cannot coexist' in result.output
-    assert not hwsflow_database.writes
+    assert not database.writes
+
+    database.tables['SFLOW'] = {}
+    database.tables['PORT_MIRROR_SAMPLE'] = {('Ethernet4', 'rx'): {'mirror_session': 'hws1', 'admin_state': 'down'}}
+    result = CliRunner().invoke(config.config.commands['sflow'].commands['enable'], [],
+                                obj={'db': database})
+    assert result.exit_code != 0
+    assert 'cannot coexist' in result.output
+    assert not database.writes
 
 
 def test_hwsflow_binding_takes_its_policy_from_the_session(database):

@@ -3984,10 +3984,6 @@ def hwsflow_add(ctx, session_name, src_ip, dst_ip, dscp, ttl, sample_rate, trunc
         if value is not None:
             session_info[field] = value
 
-    for database in port_mirror.config_databases().values():
-        if 'global' in database.get_keys('SFLOW'):
-            ctx.fail(port_mirror.EXCLUSION_ERROR)
-
     """
     For multi-npu platforms we need to program all front asic namespaces
     """
