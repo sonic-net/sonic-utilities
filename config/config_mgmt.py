@@ -28,6 +28,33 @@ CONFIG_DB_JSON_FILE = '/etc/sonic/confib_db.json'
 # TODO: Find a place for it on sonic switch.
 DEFAULT_CONFIG_DB_JSON_FILE = '/etc/sonic/port_breakout_config_db.json'
 
+
+class AsicDbReadError(RuntimeError):
+    """A transient native Redis transport failure during deletion checks."""
+
+
+def _is_transient_asic_db_error(error, connecting=False):
+    # The SWIG API exposes both hiredis transport and command failures as
+    # RuntimeError. Only hiredis IO (1), EOF (3) and TIMEOUT (6) are retriable;
+    # server errors, protocol errors, allocation failures and unknown errors
+    # must propagate. Match the native driver's framing, not arbitrary text.
+    if not isinstance(error, RuntimeError):
+        return False
+    message = str(error)
+    if message.startswith('RedisError: Failed to redisGetReply with '):
+        # The serialized command can contain similar text. Inspect the final
+        # native error field, rather than a marker inside the command payload.
+        detail = message.rpartition(', err=')[2]
+        native_error = re.fullmatch(r'(\d+): errstr=.*', detail, flags=re.DOTALL)
+    elif connecting:
+        native_error = re.fullmatch(
+            r'Unable to connect to redis - .*\((\d+)\):[^\r\n]*', message
+        )
+    else:
+        return False
+    return native_error is not None and native_error.group(1) in ('1', '3', '6')
+
+
 class ConfigMgmt():
     '''
     Class to handle config management for SONIC, this class will use sonic_yang
@@ -326,6 +353,12 @@ class ConfigMgmtDPB(ConfigMgmt):
     def __del__(self):
         pass
 
+    @staticmethod
+    def _validatePortOidMap(ports, portMap):
+        missing = [port for port in ports if not portMap.get(port)]
+        if missing:
+            raise RuntimeError("No ASIC DB OID mapping for {}".format(', '.join(missing)))
+
     def _checkKeyinAsicDB(self, key, db):
         '''
         Check if a key exists in ASIC DB or not.
@@ -342,9 +375,11 @@ class ConfigMgmtDPB(ConfigMgmt):
             # chk key in ASIC DB
             if db.exists('ASIC_DB', key):
                 return True
-        except Exception as e:
-            self.sysLog(doPrint=True, logLevel=syslog.LOG_ERR, msg=str(e))
-            raise(e)
+        except RuntimeError as e:
+            if not _is_transient_asic_db_error(e):
+                raise
+            reason = ' '.join(str(e).split()) or type(e).__name__
+            raise AsicDbReadError("Failed to read port state from ASIC DB: {}".format(reason)) from e
 
         return False
 
@@ -360,56 +395,83 @@ class ConfigMgmtDPB(ConfigMgmt):
         Returns:
             (bool): True, if all ports are not present.
         '''
+        # Validate the complete map before an early ports-present return can
+        # conceal a missing mapping for a later port.
+        self._validatePortOidMap(ports, portMap)
         try:
             # connect to ASIC DB,
-            db.connect(db.ASIC_DB)
-            for port in ports:
-                key = self.oidKey + portMap[port]
-                if self._checkKeyinAsicDB(key, db) == True:
-                    return False
+            # Let the caller own the retry budget instead of the native API's
+            # persistent-connect loop.
+            db.connect(db.ASIC_DB, retry_on=False)
+        except RuntimeError as e:
+            if not _is_transient_asic_db_error(e, connecting=True):
+                raise
+            reason = ' '.join(str(e).split()) or type(e).__name__
+            raise AsicDbReadError("Failed to connect to ASIC DB: {}".format(reason)) from e
 
-        except Exception as e:
-            self.sysLog(doPrint=True, logLevel=syslog.LOG_ERR, msg=str(e))
-            return False
+        for port in ports:
+            key = self.oidKey + portMap[port]
+            if self._checkKeyinAsicDB(key, db):
+                return False
 
         return True
 
     def _verifyAsicDB(self, db, ports, portMap, timeout):
         '''
-        Verify in the Asic DB that port are deleted, Keep on trying till timeout
-        period.
+        Verify port deletion within the existing one-second polling budget.
+        Transient connect/read failures consume that same budget. A complete
+        successful poll clears any earlier read error, even if ports remain.
 
         Parameters:
             db (SonicV2Connector): database.
             ports (list): port list to check in ASIC DB.
             portMap (dict): oid<->port map.
-            timeout (int): timeout period
+            timeout (int): positive maximum number of polling attempts.
 
         Returns:
             (bool)
         '''
         self.sysLog(doPrint=True, msg="Verify Port Deletion from Asic DB, Wait...")
         try:
+            if timeout <= 0:
+                raise ValueError("ASIC DB polling timeout must be positive")
+            last_read_error = None
             for waitTime in range(timeout):
                 self.sysLog(logLevel=syslog.LOG_DEBUG, msg='Check Asic DB: {} \
                     try'.format(waitTime+1))
-                # checkNoPortsInAsicDb will return True if all ports are not
-                # present in ASIC DB
-                if self._checkNoPortsInAsicDb(db, ports, portMap):
-                    break
+                try:
+                    deleted = self._checkNoPortsInAsicDb(db, ports, portMap)
+                except AsicDbReadError as e:
+                    last_read_error = e
+                    self.sysLog(logLevel=syslog.LOG_DEBUG, msg=str(e))
+                    # connect() caches its socket. Discard a failed connection
+                    # so the next poll actually reconnects instead of reusing it.
+                    try:
+                        db.close(db.ASIC_DB)
+                    except Exception as close_error:
+                        reason = str(close_error).strip() or type(close_error).__name__
+                        raise RuntimeError(
+                            "{}; failed to reset ASIC DB connection: {}".format(e, reason)
+                        ) from close_error
+                else:
+                    last_read_error = None
+                    if deleted:
+                        return True
                 tsleep(1)
 
-            # raise if timer expired
-            if waitTime + 1 == timeout:
-                self.sysLog(syslog.LOG_CRIT, "!!!  Critical Failure, Ports \
-                    are not Deleted from ASIC DB, Bail Out  !!!", doPrint=True)
-                raise Exception("Ports are present in ASIC DB after {} secs".format(timeout))
+            if last_read_error is not None:
+                raise AsicDbReadError(
+                    "Could not verify ASIC DB port deletion after {} polls: {}".format(
+                        timeout, last_read_error
+                    )
+                ) from last_read_error
+            self.sysLog(syslog.LOG_CRIT, "!!!  Critical Failure, Ports \
+                are not Deleted from ASIC DB, Bail Out  !!!")
+            raise Exception("Ports are present in ASIC DB after {} secs".format(timeout))
 
         except Exception as e:
-            self.sysLog(doPrint=True, logLevel=syslog.LOG_ERR, msg=str(e))
-            raise e
-
-        return True
+            self.sysLog(logLevel=syslog.LOG_ERR, msg=str(e))
+            raise
 
     def breakOutPort(self, delPorts=list(), portJson=dict(), force=False, \
             loadDefConfig=True):
@@ -425,6 +487,10 @@ class ConfigMgmtDPB(ConfigMgmt):
 
         Returns:
             (deps, ret) (tuple)[list, bool]: dependencies and success/failure.
+
+        Raises:
+            Exception: operational failures are propagated to the CLI so that
+                it can report the original reason once.
         '''
         MAX_WAIT = 60
         try:
@@ -446,6 +512,7 @@ class ConfigMgmtDPB(ConfigMgmt):
             dataBase = SonicV2Connector(host="127.0.0.1")
             if_name_map, if_oid_map = port_util.get_interface_oid_map(dataBase)
             self.sysLog(syslog.LOG_DEBUG, 'if_name_map {}'.format(if_name_map))
+            self._validatePortOidMap(delPorts, if_name_map)
 
             # If we are here, then get ready to update the Config DB as below:
             # -- shutdown the ports,
@@ -460,8 +527,8 @@ class ConfigMgmtDPB(ConfigMgmt):
             self.writeConfigDB(addConfigtoLoad)
 
         except Exception as e:
-            self.sysLog(doPrint=True, logLevel=syslog.LOG_ERR, msg=str(e))
-            return None, False
+            self.sysLog(logLevel=syslog.LOG_ERR, msg=str(e))
+            raise
 
         return None, True
 
@@ -523,10 +590,8 @@ class ConfigMgmtDPB(ConfigMgmt):
             configToLoad = self._updateDiffConfigDB()
 
         except Exception as e:
-            self.sysLog(doPrint=True, logLevel=syslog.LOG_ERR, msg=str(e))
-            self.sysLog(doPrint=True, logLevel=syslog.LOG_ERR, \
-                msg="Port Deletion Failed")
-            return configToLoad, deps, False
+            self.sysLog(logLevel=syslog.LOG_ERR, msg="Port deletion failed: {}".format(e))
+            raise
 
         return configToLoad, deps, True
 
@@ -581,10 +646,8 @@ class ConfigMgmtDPB(ConfigMgmt):
             configToLoad = self._updateDiffConfigDB()
 
         except Exception as e:
-            self.sysLog(doPrint=True, logLevel=syslog.LOG_ERR, msg=str(e))
-            self.sysLog(doPrint=True, logLevel=syslog.LOG_ERR, \
-                msg="Port Addition Failed")
-            return configToLoad, False
+            self.sysLog(logLevel=syslog.LOG_ERR, msg="Port addition failed: {}".format(e))
+            raise
 
         return configToLoad, True
 
