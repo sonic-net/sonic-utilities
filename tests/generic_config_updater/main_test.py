@@ -1,3 +1,4 @@
+import copy
 import io
 import json
 import os
@@ -194,6 +195,196 @@ class TestAppendEmptyTablesIfRequired(unittest.TestCase):
         result = gcu_main.append_emptytables_if_required(patch_ops, json.dumps(config))
         created_paths = [op["path"] for op in result if op.get("value") == {}]
         self.assertIn("/asic0/NEW_TABLE", created_paths)
+
+
+# ---------------------------------------------------------------------------
+# SONICYANG pre-processing
+# ---------------------------------------------------------------------------
+
+class TestSonicYangPreprocessing(unittest.TestCase):
+    def setUp(self):
+        self.modeled_tables = {'SFLOW', 'PORT_MIRROR_SAMPLE', 'PORT'}
+        self.wrapper = mock.Mock()
+        self.wrapper.convert_config_db_to_sonic_yang.side_effect = self._to_yang
+        self.wrapper.convert_sonic_yang_to_config_db.side_effect = self._to_config_db
+        self.updaters = {}
+        patcher = mock.patch.object(
+            gcu_main.port_mirror, 'validate_sampling_config',
+            wraps=gcu_main.port_mirror.validate_sampling_config
+        )
+        self.validate_sampling = patcher.start()
+        self.addCleanup(patcher.stop)
+        patches = {
+            'generic_config_updater.main.ConfigWrapper': {'return_value': self.wrapper},
+            'generic_config_updater.main.GenericUpdater': {'side_effect': self._updater},
+            'sonic_py_common.multi_asic.is_multi_asic': {'return_value': False},
+        }
+        for target, kwargs in patches.items():
+            patcher = mock.patch(target, **kwargs)
+            patched = patcher.start()
+            self.addCleanup(patcher.stop)
+            if target.endswith('is_multi_asic'):
+                self.is_multi_asic = patched
+        patcher = mock.patch.dict('sys.modules', {'sonic_yang_cfg_generator': None})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _to_yang(self, config):
+        return {
+            'test-model:config': {
+                table: copy.deepcopy(entries)
+                for table, entries in config.items()
+                if table in self.modeled_tables
+            }
+        }
+
+    def _to_config_db(self, yang):
+        return copy.deepcopy(yang['test-model:config'])
+
+    def _updater(self, scope):
+        self.updaters[scope] = mock.Mock()
+        return self.updaters[scope]
+
+    def _apply(self, config, patch, preprocess=True):
+        original_config = copy.deepcopy(config)
+        original_patch = copy.deepcopy(patch)
+        with mock.patch('builtins.open', mock.mock_open(read_data=json.dumps(patch))):
+            with mock.patch.object(gcu_main, 'get_all_running_config',
+                                   return_value=json.dumps(config)):
+                gcu_main.apply_patch_from_file(
+                    '/fake/patch.json', 'SONICYANG',
+                    False, False, False, False, (), preprocess=preprocess
+                )
+        self.assertEqual(config, original_config)
+        self.assertEqual(patch, original_patch)
+
+    def _assert_dispatched_patch(self, scope, expected):
+        args = self.updaters[scope].apply_patch.call_args.args
+        self.assertEqual(args[1], ConfigFormat.SONICYANG)
+        self.assertEqual(list(args[0]), expected)
+
+    def test_valid_patch_without_optional_yang_validator(self):
+        config = {
+            'PORT': {'Ethernet0': {'admin_status': 'down'}},
+            'UNMODELED': {'keep': {'field': 'value'}},
+        }
+        patch = [{
+            'op': 'replace',
+            'path': '/test-model:config/PORT/Ethernet0/admin_status',
+            'value': 'up',
+        }]
+        self._apply(config, patch)
+        expected = copy.deepcopy(config)
+        expected['PORT']['Ethernet0']['admin_status'] = 'up'
+        self.validate_sampling.assert_called_once_with(expected)
+        self._assert_dispatched_patch(gcu_main.multi_asic.DEFAULT_NAMESPACE, patch)
+
+    def test_single_asic_sampling_conflict_rejected_before_dispatch(self):
+        config = {'SFLOW': {'global': {'admin_state': 'down'}}}
+        patch = [{
+            'op': 'add',
+            'path': '/test-model:config/PORT_MIRROR_SAMPLE',
+            'value': {'Ethernet0|rx': {'mirror_session': 'export1'}},
+        }]
+        with self.assertRaisesRegex(GenericConfigUpdaterError, 'cannot coexist'):
+            self._apply(config, patch)
+        self.assertFalse(self.updaters)
+
+    def test_optional_yang_validator_receives_config_db_candidate(self):
+        config = {'PORT': {'Ethernet0': {'admin_status': 'down'}}}
+        patch = [{
+            'op': 'replace',
+            'path': '/test-model:config/PORT/Ethernet0/admin_status',
+            'value': 'up',
+        }]
+        generator_module = mock.Mock()
+        generator = generator_module.SonicYangCfgDbGenerator.return_value
+        generator.validate_config_db_json.return_value = True
+        with mock.patch.dict('sys.modules', {'sonic_yang_cfg_generator': generator_module}):
+            self._apply(config, patch)
+        generator.validate_config_db_json.assert_called_once_with(
+            {'PORT': {'Ethernet0': {'admin_status': 'up'}}}
+        )
+        self._assert_dispatched_patch(gcu_main.multi_asic.DEFAULT_NAMESPACE, patch)
+
+    def test_cross_namespace_conflict_preserves_unmodeled_owner(self):
+        self.is_multi_asic.return_value = True
+        self.modeled_tables.remove('SFLOW')
+        config = {
+            'localhost': {'SFLOW': {'global': {'admin_state': 'down'}}},
+            'asic0': {},
+        }
+        patch = [{
+            'op': 'add',
+            'path': '/asic0/test-model:config/PORT_MIRROR_SAMPLE',
+            'value': {'Ethernet0|rx': {'mirror_session': 'export1'}},
+        }]
+        with self.assertRaisesRegex(GenericConfigUpdaterError, 'cannot coexist'):
+            self._apply(config, patch)
+        self.assertFalse(self.updaters)
+
+    def test_cross_namespace_reverse_conflict_rejected_before_dispatch(self):
+        self.is_multi_asic.return_value = True
+        config = {
+            'localhost': {},
+            'asic0': {},
+            'asic1': {'PORT_MIRROR_SAMPLE': {'Ethernet0|rx': {'mirror_session': 'export1'}}},
+        }
+        patch = [{
+            'op': 'add',
+            'path': '/localhost/test-model:config/SFLOW',
+            'value': {'global': {'admin_state': 'down'}},
+        }]
+        with self.assertRaisesRegex(GenericConfigUpdaterError, 'cannot coexist'):
+            self._apply(config, patch)
+        self.assertFalse(self.updaters)
+
+    def test_cross_namespace_atomic_mode_switch(self):
+        self.is_multi_asic.return_value = True
+        config = {
+            'localhost': {'SFLOW': {'global': {'admin_state': 'down'}}},
+            'asic0': {'UNMODELED': {'keep': {}}},
+        }
+        bindings = {'Ethernet0|rx': {'mirror_session': 'export1'}}
+        patch = [
+            {'op': 'remove', 'path': '/localhost/test-model:config/SFLOW'},
+            {'op': 'add', 'path': '/asic0/test-model:config/PORT_MIRROR_SAMPLE',
+             'value': bindings},
+        ]
+        self._apply(config, patch)
+        self.validate_sampling.assert_called_once_with({
+            'localhost': {},
+            'asic0': {'UNMODELED': {'keep': {}}, 'PORT_MIRROR_SAMPLE': bindings},
+        })
+        self._assert_dispatched_patch(
+            gcu_main.multi_asic.DEFAULT_NAMESPACE,
+            [{'op': 'remove', 'path': '/test-model:config/SFLOW'}]
+        )
+        self._assert_dispatched_patch(
+            'asic0', [{'op': 'add', 'path': '/test-model:config/PORT_MIRROR_SAMPLE',
+                       'value': bindings}]
+        )
+
+    def test_conversion_failure_prevents_dispatch(self):
+        self.wrapper.convert_config_db_to_sonic_yang.side_effect = ValueError('conversion failed')
+        with self.assertRaisesRegex(ValueError, 'conversion failed'):
+            self._apply({}, [])
+        self.assertFalse(self.updaters)
+
+    def test_namespace_removal_prevents_dispatch(self):
+        self.is_multi_asic.return_value = True
+        patch = [{'op': 'remove', 'path': '/asic0'}]
+        with self.assertRaisesRegex(GenericConfigUpdaterError, 'cannot add or remove namespaces'):
+            self._apply({'localhost': {}, 'asic0': {}}, patch)
+        self.assertFalse(self.updaters)
+
+    def test_no_preprocess_keeps_sonic_yang_dispatch(self):
+        patch = [{'op': 'add', 'path': '/test-model:config', 'value': {}}]
+        self._apply({}, patch, preprocess=False)
+        args = self.updaters[gcu_main.multi_asic.DEFAULT_NAMESPACE].apply_patch.call_args.args
+        self.assertEqual(list(args[0]), patch)
+        self.assertEqual(args[1], ConfigFormat.SONICYANG)
+        self.wrapper.convert_config_db_to_sonic_yang.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
