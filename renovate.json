@@ -5,7 +5,8 @@
     {
       "description": "setup.py holds click below 8.2: 8.2 exits with 2, not 0, when a command gets no arguments, and 8.3 breaks mutually exclusive options. bazel/requirements_test_lock.txt pins click 8.1.8 for the same reasons. No update is proposed in any file until those are handled and this rule and both pins are changed together",
       "matchPackageNames": ["click"],
-      "allowedVersions": "<8.2"
+      "allowedVersions": "<8.2",
+      "minimumReleaseAge": "7 days"
     },
     {
       "description": "Renovate merges the updates the preset labels automerge: security updates below a major version, except patched modules. It merges on a later run, once every check on the head commit has passed, not only the required ones, and the renovate-approve app has approved the pull request. Reviewers are still assigned, so one that fails reaches them.",
