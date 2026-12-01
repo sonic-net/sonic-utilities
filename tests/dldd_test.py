@@ -1,5 +1,6 @@
 """Tests for DLDD configuration and operational display commands."""
 
+import hashlib
 import json
 from unittest.mock import Mock, call
 
@@ -262,27 +263,72 @@ def test_show_rules_displays_count_and_only_exceptions(monkeypatch):
 @pytest.mark.parametrize("option", ("--verbose", "--detail"))
 def test_show_rules_verbose_dumps_complete_active_file(monkeypatch, option):
     db = _db()
-    db.db.get_all.return_value = {"rule_count": "3"}
-    content = "schema_version: 0.0.1\nsignatures:\n  - name: SENSOR_FAULT\n"
-    run = Mock(return_value=Mock(returncode=0, stdout=content, stderr=""))
+    content = b"schema_version: 0.0.1\nsignatures:\n  - name: SENSOR_FAULT\n"
+    db.db.get_all.return_value = {
+        "rule_count": "3",
+        "active_rules_file": "/var/lib/sonic/dldd/rules/dld_rules.active.yaml",
+        "active_rules_checksum": "sha256:" + hashlib.sha256(content).hexdigest(),
+    }
+    run = Mock(return_value=Mock(returncode=0, stdout=content, stderr=b""))
     monkeypatch.setattr("show.dldd.subprocess.run", run)
 
     result = _invoke_ok(show_dldd, ("rules", option), obj=db)
 
     run.assert_called_once_with(
         ["sudo", "-n", "cat", "--", "/var/lib/sonic/dldd/rules/dld_rules.active.yaml"],
-        capture_output=True, text=True, check=False,
+        capture_output=True, check=False,
     )
     assert "Loaded rules: 3\nNo rule exceptions.\n" in result.output
     assert "Active rules (/var/lib/sonic/dldd/rules/dld_rules.active.yaml)\n" in result.output
-    assert result.output.endswith(content)
+    assert result.output.endswith(content.decode())
+
+
+@pytest.mark.parametrize("publish_previous_snapshot", (False, True))
+def test_show_rules_verbose_reports_no_active_snapshot(monkeypatch, publish_previous_snapshot):
+    db = _db()
+    state = _detailed_status_state() if publish_previous_snapshot else {}
+    db.db.get_all.return_value = dict(state, state="BROKEN|FATAL", rule_count="0")
+    run = Mock()
+    monkeypatch.setattr("show.dldd.subprocess.run", run)
+
+    result = _invoke_ok(show_dldd, ("rules", "--verbose"), obj=db)
+
+    assert "No active rules snapshot is available." in result.output
+    run.assert_not_called()
+
+
+def test_show_rules_verbose_rejects_unexpected_published_path(monkeypatch):
+    db = _db()
+    db.db.get_all.return_value = dict(_detailed_status_state(), active_rules_file="/etc/shadow")
+    run = Mock()
+    monkeypatch.setattr("show.dldd.subprocess.run", run)
+
+    result = CliRunner().invoke(show_dldd, ("rules", "--verbose"), obj=db)
+
+    assert result.exit_code == 1
+    assert "The published active rules path is invalid." in result.output
+    run.assert_not_called()
+
+
+def test_show_rules_verbose_rejects_file_with_different_checksum(monkeypatch):
+    db = _db()
+    db.db.get_all.return_value = _detailed_status_state()
+    monkeypatch.setattr("show.dldd.subprocess.run", Mock(return_value=Mock(
+        returncode=0, stdout=b"unexpected rules", stderr=b"",
+    )))
+
+    result = CliRunner().invoke(show_dldd, ("rules", "--verbose"), obj=db)
+
+    assert result.exit_code == 1
+    assert "does not match the published checksum" in result.output
+    assert "unexpected rules" not in result.output
 
 
 def test_show_rules_verbose_reports_read_failure(monkeypatch):
     db = _db()
-    db.db.get_all.return_value = {"rule_count": "3"}
+    db.db.get_all.return_value = _detailed_status_state()
     monkeypatch.setattr("show.dldd.subprocess.run", Mock(return_value=Mock(
-        returncode=1, stdout="", stderr="cat: active rules: Permission denied\n",
+        returncode=1, stdout=b"", stderr=b"cat: active rules: Permission denied\n",
     )))
 
     result = CliRunner().invoke(show_dldd, ("rules", "--verbose"), obj=db)
@@ -385,9 +431,11 @@ def _detailed_fault_row():
         }),
         "severity": "WARNING",
         "symptom": "SYMPTOM_OVER_THRESHOLD",
-        "status": "ACTIVE",
+        "status": "INACTIVE",
         "origin_time": "1745614200.9",
         "last_detection_time": "1745614266.8",
+        "inactive_since": "1745614320.6",
+        "healthz_artifact_id": "artifact-123",
         "occurrences": "1",
         "reason": "",
         "description": "Current is high",
@@ -414,8 +462,9 @@ def test_show_faults_detail_decodes_nested_fields():
         result.output,
         present=("Fault SENSOR0 / SYMPTOM_OVER_THRESHOLD", "Producer", "dldd",
                  "Component serial number", "SERIAL0", "Events",
-                 '"value_read": "30000"', "Local action state"),
-        absent=("1745614266.8", "correlation_key"),
+                 '"value_read": "30000"', "Local action state",
+                 "Inactive since", "1745614320", "Healthz artifact ID", "artifact-123"),
+        absent=("1745614266.8", "1745614320.6", "correlation_key", "{}"),
     )
 
 
@@ -435,6 +484,8 @@ def test_show_faults_json_emits_structured_documents():
     assert (fault["origin_time"], fault["last_detection_time"]) == (
         1745614200, 1745614266,
     )
+    assert fault["inactive_since"] == 1745614320
+    assert fault["healthz_artifact_id"] == "artifact-123"
     assert fault["events"][0]["value_read"] == "30000"
     assert fault["local_action_state"] == {
         "state": "IDLE",

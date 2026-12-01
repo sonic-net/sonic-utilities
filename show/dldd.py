@@ -1,5 +1,6 @@
 """Operational display commands for the device-local diagnosis daemon."""
 
+import hashlib
 import json
 import math
 import subprocess
@@ -126,7 +127,7 @@ def _fault_document(key, fault):
         if field in document:
             document[field] = _json_value(document[field], default)
     for fields, transform in (
-        (("origin_time", "last_detection_time"), _timestamp_value),
+        (("origin_time", "last_detection_time", "inactive_since"), _timestamp_value),
         (("rule_id", "occurrences", "remote_action_time_window"), _int_value),
         (("source_stale",), _bool_value),
     ):
@@ -237,7 +238,9 @@ FAULT_DETAIL_FIELDS = (
     ("Status", "status"),
     ("Origin time", "origin_time"),
     ("Last detection time", "last_detection_time"),
+    ("Inactive since", "inactive_since"),
     ("Occurrences", "occurrences"),
+    ("Healthz artifact ID", "healthz_artifact_id"),
     ("Remote action time window", "remote_action_time_window"),
     ("Source stale", _record_field("source_stale", False)),
     ("Reason", "reason"),
@@ -371,26 +374,39 @@ def rules(db, verbose):
         click.echo("DLDD status is unavailable in STATE_DB.")
         return
     broken = _json_value(process_state.get("broken_rules"), [])
-    click.echo("Loaded rules: {}".format(process_state.get("rule_count", 0)))
+    rule_count = process_state.get("rule_count", 0)
+    click.echo("Loaded rules: {}".format(rule_count))
     if not broken:
         click.echo("No rule exceptions.")
     else:
         _print_record_table(broken, BROKEN_RULE_COLUMNS)
 
-    if verbose:
-        try:
-            result = subprocess.run(
-                ["sudo", "-n", "cat", "--", ACTIVE_RULES_FILE],
-                capture_output=True, text=True, check=False,
-            )
-        except OSError as error:
-            raise click.ClickException("Unable to read active rules: {}".format(error))
-        if result.returncode:
-            raise click.ClickException(
-                result.stderr.strip() or "Unable to read active rules."
-            )
-        click.echo("\nActive rules ({})".format(ACTIVE_RULES_FILE))
-        click.echo(result.stdout, nl=False)
+    if not verbose:
+        return
+    active_file = process_state.get("active_rules_file")
+    checksum = process_state.get("active_rules_checksum")
+    if _int_value(rule_count) <= 0 or not active_file or not checksum:
+        click.echo("No active rules snapshot is available.")
+        return
+    # The published path must never authorize a privileged read of another file.
+    if active_file != ACTIVE_RULES_FILE:
+        raise click.ClickException("The published active rules path is invalid.")
+    try:
+        result = subprocess.run(
+            ["sudo", "-n", "cat", "--", active_file],
+            capture_output=True, check=False,
+        )
+    except OSError as error:
+        raise click.ClickException("Unable to read active rules: {}".format(error))
+    if result.returncode:
+        raise click.ClickException(
+            result.stderr.decode("utf-8", errors="replace").strip()
+            or "Unable to read active rules."
+        )
+    if "sha256:" + hashlib.sha256(result.stdout).hexdigest() != checksum:
+        raise click.ClickException("The active rules file does not match the published checksum.")
+    click.echo("\nActive rules ({})".format(active_file))
+    click.echo(result.stdout, nl=False)
 
 
 @dldd.command("faults")
@@ -452,10 +468,12 @@ def faults(db, status_filter, component_filter, detail, json_output):
             for label, accessor in FAULT_DETAIL_FIELDS
         ]
         _print_table(scalar_rows, ("Field", "Value"))
-        for field, title, default in FAULT_NESTED_FIELDS:
+        for field, title, _unused_default in FAULT_NESTED_FIELDS:
+            if field not in fault:
+                continue
             click.echo("\n{}".format(title))
             click.echo(json.dumps(
-                fault.get(field, default),
+                fault[field],
                 sort_keys=True,
                 indent=2,
             ))
