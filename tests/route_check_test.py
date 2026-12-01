@@ -398,17 +398,61 @@ class TestRouteCheck(object):
 
         assert (ret, results) == (0, None)
 
-    def test_confirmation_reads_fresh_database_snapshots(self):
+    @pytest.mark.parametrize("namespace", ["", "asic1"])
+    @pytest.mark.parametrize("operation", [OP_SET, OP_DEL])
+    @pytest.mark.parametrize("boundary", ["select_at_deadline", "select_after_deadline", "during_drain"])
+    @pytest.mark.parametrize("persistent", [False, True])
+    def test_confirmation_with_matching_notification_buffered_at_deadline(
+            self, namespace, operation, boundary, persistent):
+        prefix = "192.0.2.0/24"
+        category = ("missed_ROUTE_TABLE_routes" if operation == OP_SET
+                    else "Unaccounted_ROUTE_ENTRY_TABLE_entries")
+        initial_asic = [] if operation == OP_SET else [prefix]
+        appl_routes = [prefix] if operation == OP_SET else []
+        confirmed_asic = initial_asic if persistent else appl_routes
+        route = 'SAI_OBJECT_TYPE_ROUTE_ENTRY:{"dest":"' + prefix + '"}'
+        pending = [(route, operation, [])]
+        if boundary == "during_drain":
+            pending.insert(0, ('SAI_OBJECT_TYPE_ROUTE_ENTRY:{"dest":"198.51.100.0/24"}',
+                               operation, []))
+        now = [0.0]
         config_db = MagicMock()
         config_db.get_entry.return_value = {}
         config_db.get_table.return_value = {}
         first_selector, second_selector = MagicMock(), MagicMock()
         first_subscriber, second_subscriber = MagicMock(), MagicMock()
+
+        def select(timeout):
+            assert timeout == 1000
+            if boundary != "during_drain":
+                now[0] += 1.01 if boundary == "select_after_deadline" else 1.0
+
+        def pop():
+            now[0] += 1.0
+            return pending.pop(0)
+
+        def confirm_wait(seconds):
+            now[0] += seconds
+
+        def finish_window(timeout):
+            now[0] += timeout / 1000.0
+
+        first_selector.select.side_effect = select
+        second_selector.select.side_effect = finish_window
+        first_subscriber.pop.side_effect = pop
+        samples = []
+        compare = route_check.get_route_db_mismatches
+
+        def compare_and_record(ns):
+            sample = compare(ns)
+            samples.append(sample[0])
+            return sample
+
         with patch("route_check.get_asicdb_routes", side_effect=[
-                (first_selector, first_subscriber, []),
-                (second_selector, second_subscriber, ["192.0.2.0/24"]),
+                (first_selector, first_subscriber, initial_asic),
+                (second_selector, second_subscriber, confirmed_asic),
              ]) as asic, \
-                patch("route_check.get_appdb_routes", return_value=["192.0.2.0/24"]) as appl, \
+                patch("route_check.get_appdb_routes", return_value=appl_routes) as appl, \
                 patch("route_check.get_interfaces", return_value=[]), \
                 patch("route_check.filter_out_vnet_routes", side_effect=lambda ns, routes: routes), \
                 patch("route_check.filter_out_standalone_tunnel_routes", side_effect=lambda ns, routes: routes), \
@@ -418,16 +462,22 @@ class TestRouteCheck(object):
                 patch("route_check.filter_out_local_p2p_ips", side_effect=lambda ns, routes: routes), \
                 patch("route_check.filter_out_vlan_neigh_route_miss",
                       side_effect=lambda ns, missing, extra: (missing, extra)), \
-                patch("route_check.get_subscribe_updates", return_value=([], [])), \
+                patch("route_check.get_route_db_mismatches", side_effect=compare_and_record), \
                 patch("route_check.check_frr_pending_routes", return_value=([], [])) as frr, \
                 patch("route_check.multi_asic.connect_config_db_for_ns", return_value=config_db), \
-                patch("route_check.time.sleep"):
-            result, _, _ = route_check.check_routes_for_namespace("asic1")
+                patch("route_check.time.monotonic", side_effect=lambda: now[0]), \
+                patch("route_check.time.sleep", side_effect=confirm_wait) as sleep:
+            result, _, _ = route_check.check_routes_for_namespace(namespace)
 
-        assert result == {}
-        assert asic.call_args_list == [call("asic1"), call("asic1")]
-        assert appl.call_args_list == [call("asic1"), call("asic1")]
-        frr.assert_called_once_with("asic1")
+        expected = {category: [prefix]} if persistent else {}
+        assert samples == [{category: [prefix]}, expected]
+        assert result == expected
+        assert pending == [(route, operation, [])]
+        assert first_subscriber.pop.call_count == (1 if boundary == "during_drain" else 0)
+        assert asic.call_args_list == [call(namespace), call(namespace)]
+        assert appl.call_args_list == [call(namespace), call(namespace)]
+        frr.assert_called_once_with(namespace)
+        sleep.assert_called_once_with(route_check.ROUTE_CONFIRM_WAIT_SECS)
 
     @pytest.mark.parametrize("error", [RuntimeError("database read failed"), TimeoutError("deadline")])
     def test_confirmation_errors_remain_failures(self, error):
