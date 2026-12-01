@@ -80,6 +80,7 @@ from . import switch
 from . import icmp
 from . import copp
 from . import orchagent
+from . import bridge_port_protection
 
 # Global Variables
 PLATFORM_JSON = 'platform.json'
@@ -336,6 +337,7 @@ cli.add_command(switch.switch)
 cli.add_command(icmp.icmp)
 cli.add_command(copp.copp)
 cli.add_command(orchagent.orchagent)
+cli.add_command(bridge_port_protection.bridge_port_protection)
 
 # syslog module
 cli.add_command(syslog.syslog)
@@ -755,15 +757,29 @@ def config(namespace, display, json_output, verbose):
 
 @pfcwd.command()
 @multi_asic_util.multi_asic_click_options
+@click.option('--history', is_flag=True,
+              help='Show recent PFC storms, newest first: the 5 most recent on the switch, '
+                   'or every stored storm of the given queues or ports')
+@click.option('--count', type=click.IntRange(min=1), default=None, help='Number of storms to show (with --history)')
+@click.option('--json', 'json_output', is_flag=True, help="Display output in JSON format")
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
-def stats(namespace, display, verbose):
+@click.argument('queues', nargs=-1)
+def stats(namespace, display, history, count, json_output, verbose, queues):
     """Show pfc watchdog stats"""
 
     cmd = ['pfcwd', 'show', 'stats', '-d', str(display)]
     if namespace is not None:
         cmd += ['-n', str(namespace)]
+    if history:
+        cmd += ['--history']
+    if count is not None:
+        cmd += ['--count', str(count)]
+    if json_output:
+        cmd += ['--json']
+    cmd += list(queues)
 
-    run_command(cmd, display_cmd=verbose)
+    # echoing the command would corrupt the JSON
+    run_command(cmd, display_cmd=verbose and not json_output)
 
 #
 # 'watermark' group ("show watermark telemetry interval")
@@ -1279,6 +1295,50 @@ def aging_time(ctx):
             click.echo("Aging time for {} is {} seconds".format(key.split(':')[-1], fdb_aging_time))
         else:
             click.echo("Aging time not configured for the {}".format(key.split(':')[-1]))
+
+
+def get_mac_sync_mode(config_db):
+    # An L3EvpnMH device always synchronizes MACs over FPM, whatever FDB_SYNC says.
+    metadata = config_db.get_entry('DEVICE_METADATA', 'localhost')
+    if metadata.get('subtype') == 'L3EvpnMH':
+        return 'fpm'
+    # Table name matches CFG_FDB_SYNC_TABLE_NAME in sonic-swss (fpmsyncd/macsync.h).
+    fdb_sync = config_db.get_entry('FDB_SYNC', 'global')
+    return fdb_sync.get('mac_sync_mode', 'kernel')
+
+
+def get_running_mac_sync_mode(state_db):
+    # fpmsyncd publishes the mode it started with, so it lags a config change until the bgp container restarts.
+    # Table name matches STATE_FDB_SYNC_TABLE_NAME in sonic-swss (fpmsyncd/macsync.h).
+    return state_db.get('STATE_DB', 'FDB_SYNC|global', 'mac_sync_mode') or 'unknown'
+
+
+@mac.command('sync-mode')
+@clicommon.pass_db
+@click.pass_context
+def mac_sync_mode(ctx, db):
+    """Show how MAC (FDB) state is synchronized with FRR"""
+    # Each ASIC has its own mode, in the CONFIG_DB of its namespace: the one selected, or all of them.
+    try:
+        ns_list = multi_asic_util.multi_asic_get_ns_list(multi_asic_util.get_namespace_from_ctx())
+    except ValueError as e:
+        ctx.fail(str(e))
+
+    for ns in ns_list:
+        configured = get_mac_sync_mode(db.cfgdb_clients[ns])
+        running = get_running_mac_sync_mode(db.db_clients[ns])
+        indent = ""
+        if len(ns_list) > 1:
+            click.echo("{}:".format(ns))
+            indent = "  "
+        click.echo("{}Configured: {}".format(indent, configured))
+        click.echo("{}Running: {}".format(indent, running))
+        # fpmsyncd runs in fpm mode only for an exact 'fpm' and in kernel mode for anything else.
+        effective = 'fpm' if configured == 'fpm' else 'kernel'
+        if running != 'unknown' and running != effective:
+            click.echo("{}The configured mode takes effect when the bgp container restarts.".format(indent))
+
+
 #
 # 'show route-map' command ("show route-map")
 #

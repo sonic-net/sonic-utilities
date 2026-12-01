@@ -78,6 +78,7 @@ from . import bgp_cli
 from . import stp
 from . import evpn_mh
 from . import llr
+from . import bridge_port_protection
 
 # mock masic APIs for unit test
 try:
@@ -3134,9 +3135,13 @@ def portchannel(db, ctx, namespace):
     config_db.connect()
     ctx.obj = {'db': config_db, 'namespace': str(namespace), 'db_wrap': db}
 
+
+portchannel.add_command(bridge_port_protection.protection)
+
+
 @portchannel.command('add')
 @click.argument('portchannel_name', metavar='<portchannel_name>', required=True)
-@click.option('--min-links', default=1, type=click.IntRange(1,1024))
+@click.option('--min-links', default=1, type=click.IntRange(1, 1024))
 @click.option('--fallback', default='false')
 @click.option('--fast-rate', default='false',
               type=click.Choice(['true', 'false'],
@@ -3178,10 +3183,16 @@ def remove_portchannel(ctx, portchannel_name):
     """Remove port channel"""
 
     db = ValidatedConfigDBConnector(ctx.obj['db'])
+    # Test key presence: a defaults-only protection row decodes to {}.
+    # Enforce this dependency with both ad-hoc and YANG validation modes.
+    if portchannel_name in db.get_table(bridge_port_protection.TABLE):
+        ctx.fail("{} has bridge-port protection configured. Remove protection "
+                 "configuration before deleting the PortChannel."
+                 .format(portchannel_name))
     if ADHOC_VALIDATION:
-        if is_portchannel_name_valid(portchannel_name) != True:
+        if not is_portchannel_name_valid(portchannel_name):
             ctx.fail("{} is invalid!, name should have prefix '{}' and suffix '{}'"
-                    .format(portchannel_name, CFG_PORTCHANNEL_PREFIX, CFG_PORTCHANNEL_NO))
+                     .format(portchannel_name, CFG_PORTCHANNEL_PREFIX, CFG_PORTCHANNEL_NO))
 
         # Don't proceed if the port channel does not exist
         if is_portchannel_present_in_db(db, portchannel_name) is False:
@@ -8699,8 +8710,8 @@ def add_vrf_vni_map(ctx, vrfname, vni):
     if multi_asic.is_multi_asic() and ctx.obj['namespace'] is None:
         ctx.fail("-n/--namespace is required on multi-ASIC platforms.")
     config_db = ctx.obj['config_db']
-    found = 0
-    if vrfname not in config_db.get_table('VRF').keys():
+    vrf_table = config_db.get_table('VRF')
+    if vrfname != 'default' and vrfname not in vrf_table:
         ctx.fail("vrf {} doesn't exist".format(vrfname))
     if not vni.isdigit():
         ctx.fail("Invalid VNI {}. Only valid VNI is accepted".format(vni))
@@ -8708,6 +8719,14 @@ def add_vrf_vni_map(ctx, vrfname, vni):
     if clicommon.vni_id_is_valid(int(vni)) is False:
         ctx.fail("Invalid VNI {}. Valid range [1 to 16777215].".format(vni))
 
+    current_vni = vrf_table.get(vrfname, {}).get('vni')
+    if current_vni is not None and str(current_vni) != '0':
+        if str(current_vni) == vni:
+            return
+        ctx.fail("VRF {} is already mapped to VNI {}. Delete the existing mapping before assigning VNI {}"
+                 .format(vrfname, current_vni, vni))
+
+    found = 0
     vxlan_table = config_db.get_table('VXLAN_TUNNEL_MAP')
     vxlan_keys = vxlan_table.keys()
     if vxlan_keys is not None:
@@ -8720,11 +8739,11 @@ def add_vrf_vni_map(ctx, vrfname, vni):
         ctx.fail("VLAN VNI not mapped. Please create VLAN VNI map entry first")
 
     found = 0
-    vrf_table = config_db.get_table('VRF')
     vrf_keys = vrf_table.keys()
     if vrf_keys is not None:
         for vrf_key in vrf_keys:
-            if ('vni' in vrf_table[vrf_key] and vrf_table[vrf_key]['vni'] == vni):
+            if (vrf_key != vrfname and 'vni' in vrf_table[vrf_key] and
+                    str(vrf_table[vrf_key]['vni']) == vni):
                 found = 1
                 break
 
@@ -8740,10 +8759,22 @@ def del_vrf_vni_map(ctx, vrfname):
     if multi_asic.is_multi_asic() and ctx.obj['namespace'] is None:
         ctx.fail("-n/--namespace is required on multi-ASIC platforms.")
     config_db = ctx.obj['config_db']
-    if vrfname not in config_db.get_table('VRF').keys():
+    vrf_table = config_db.get_table('VRF')
+    if vrfname != 'default' and vrfname not in vrf_table:
         ctx.fail("vrf {} doesn't exist".format(vrfname))
 
-    config_db.mod_entry('VRF', vrfname, {"vni": 0})
+    current_vni = vrf_table.get(vrfname, {}).get('vni')
+    if current_vni is None or str(current_vni) == '0':
+        ctx.fail("VRF {} has no VNI mapping".format(vrfname))
+
+    if vrfname == 'default':
+        # The default VRF exists independently of CONFIG_DB. Its VRF row is a
+        # logical entry used only to carry the L3VNI mapping, so remove the row
+        # when the mapping is deleted. Named VRF rows must remain present and
+        # continue to use vni=0 to remove only their mapping.
+        config_db.mod_entry('VRF', vrfname, None)
+    else:
+        config_db.mod_entry('VRF', vrfname, {"vni": 0})
 
 #
 # 'route' group ('config route ...')
@@ -11163,6 +11194,41 @@ def motd(message):
     config_db.connect()
     config_db.mod_entry(swsscommon.CFG_BANNER_MESSAGE_TABLE_NAME, 'global',
                         {'motd': message})
+
+
+#
+# 'fdb' group ('config fdb ...')
+#
+
+@config.group()
+@multi_asic_util.multi_asic_click_option_namespace(required=True)
+def fdb(namespace):
+    """FDB (MAC) configuration tasks"""
+    pass
+
+
+@fdb.command('mac-sync-mode')
+@click.argument('mode', metavar='<kernel|fpm>', required=True, type=click.Choice(['kernel', 'fpm']))
+@clicommon.pass_db
+@click.pass_context
+def mac_sync_mode(ctx, db, mode):
+    """Select how MAC (FDB) state is synchronized with FRR"""
+
+    # Each ASIC's fpmsyncd and fdbsyncd read the CONFIG_DB of their namespace.
+    namespace = multi_asic_util.get_namespace_from_ctx(default=DEFAULT_NAMESPACE)
+    cfgdb = db.cfgdb_clients[namespace]
+
+    metadata = cfgdb.get_entry('DEVICE_METADATA', 'localhost')
+    if mode == 'kernel' and metadata.get('subtype') == 'L3EvpnMH':
+        ctx.fail("An L3EvpnMH device synchronizes MACs over FPM only")
+
+    config_db = ValidatedConfigDBConnector(cfgdb)
+    try:
+        # Table name matches CFG_FDB_SYNC_TABLE_NAME in sonic-swss (fpmsyncd/macsync.h).
+        config_db.mod_entry('FDB_SYNC', 'global',
+                            {'mac_sync_mode': mode})
+    except (ValueError, JsonPatchConflict) as e:
+        ctx.fail("Failed to save to ConfigDB. Error: {}".format(e))
 
 
 #
