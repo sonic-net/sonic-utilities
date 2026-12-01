@@ -151,7 +151,7 @@ if os.environ.get("UTILITIES_UNIT_TESTING", "0") in ("1", "2"):
     SYSTEM_RELOAD_LOCK = temp_system_reload_lockfile.name
 else:
     SYSTEM_RELOAD_LOCK = "/etc/sonic/reload.lock"
-SAMPLING_CONFIG_LOCK = port_mirror.SAMPLING_CONFIG_LOCK
+SAMPLING_CONFIG_LOCK = port_mirror.get_sampling_config_lock()
 
 # Load sonic-cfggen from source since /usr/local/bin/sonic-cfggen does not have .py extension.
 sonic_cfggen = load_module_from_source('sonic_cfggen', '/usr/local/bin/sonic-cfggen')

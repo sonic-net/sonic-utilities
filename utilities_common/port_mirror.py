@@ -12,11 +12,8 @@ from utilities_common.flock import acquire_flock, release_flock
 SAMPLE_TABLE = 'PORT_MIRROR_SAMPLE'
 SFLOW_TABLE = 'SFLOW'
 SFLOW_GLOBAL = 'global'
-if os.environ.get('UTILITIES_UNIT_TESTING', '0') in ('1', '2'):
-    _temp_sampling_lockfile = tempfile.NamedTemporaryFile()
-    SAMPLING_CONFIG_LOCK = _temp_sampling_lockfile.name
-else:
-    SAMPLING_CONFIG_LOCK = '/etc/sonic/sampling.lock'
+SAMPLING_CONFIG_LOCK = '/etc/sonic/sampling.lock'
+_temp_sampling_lockfile = None
 EXCLUSION_ERROR = (
     'SFLOW global configuration and PORT_MIRROR_SAMPLE entries cannot coexist. '
     'Remove the conflicting configuration first; disabling it is not sufficient.'
@@ -73,9 +70,21 @@ def validate_sampling_config(config):
         raise ValueError(EXCLUSION_ERROR)
 
 
+def get_sampling_config_lock():
+    """Return a shared lock path, allowing test mode to be set after import."""
+    global _temp_sampling_lockfile
+    if os.environ.get('UTILITIES_UNIT_TESTING', '0') in ('1', '2'):
+        if _temp_sampling_lockfile is None:
+            _temp_sampling_lockfile = tempfile.NamedTemporaryFile()
+        return _temp_sampling_lockfile.name
+    return SAMPLING_CONFIG_LOCK
+
+
 @contextmanager
-def sampling_config_lock(lock_file=SAMPLING_CONFIG_LOCK):
+def sampling_config_lock(lock_file=None):
     """Serialize sampling validation and configuration writes."""
+    if lock_file is None:
+        lock_file = get_sampling_config_lock()
     fd = os.open(lock_file, os.O_CREAT | os.O_RDWR)
     if not acquire_flock(fd, timeout=0):
         os.close(fd)

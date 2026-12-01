@@ -56,6 +56,16 @@ def invoke(args):
     return CliRunner().invoke(config.config.commands['mirror_session'], args)
 
 
+def test_sampling_context_and_cli_share_lock(database):
+    with port_mirror.sampling_config_lock():
+        with mock.patch.object(database, 'get_keys', side_effect=AssertionError('Unexpected DB read')):
+            result = CliRunner().invoke(config.config.commands['sflow'].commands['disable'],
+                                        [], obj={'db': database})
+        assert result.exit_code != 0
+        assert 'Failed to acquire lock' in result.output
+        assert not database.writes
+
+
 @pytest.mark.parametrize('direction,expected', [('rx', ['rx']), ('tx', ['tx']), ('both', ['rx', 'tx'])])
 @pytest.mark.parametrize('disabled', [False, True])
 def test_add_binding(database, direction, expected, disabled):
