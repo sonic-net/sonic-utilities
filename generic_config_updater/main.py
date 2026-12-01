@@ -34,7 +34,6 @@ from generic_config_updater.generic_updater import (
     extract_scope,
 )
 from generic_config_updater.gu_common import (
-    ConfigWrapper,
     HOST_NAMESPACE,
     GenericConfigUpdaterError,
 )
@@ -90,52 +89,6 @@ def get_all_running_config():
 # ---------------------------------------------------------------------------
 # Patch pre-processing helpers
 # ---------------------------------------------------------------------------
-
-def convert_sonic_yang_patch_to_config_db(patch_ops, all_running_config):
-    """Translate a chassis-wide YANG patch against the running snapshot."""
-    config = (
-        json.loads(all_running_config)
-        if isinstance(all_running_config, str)
-        else all_running_config
-    )
-    is_multi_asic = multi_asic.is_multi_asic()
-    scoped_config = config if is_multi_asic else {HOST_NAMESPACE: config}
-    wrappers = {}
-    current_yang = {}
-    current_modeled_config = {}
-    for scope, scope_config in scoped_config.items():
-        wrapper = ConfigWrapper(
-            scope=multi_asic.DEFAULT_NAMESPACE if scope == HOST_NAMESPACE else scope
-        )
-        wrappers[scope] = wrapper
-        current_yang[scope] = wrapper.convert_config_db_to_sonic_yang(
-            copy.deepcopy(scope_config)
-        )
-        current_modeled_config[scope] = wrapper.convert_sonic_yang_to_config_db(
-            copy.deepcopy(current_yang[scope])
-        )
-
-    yang_config = current_yang if is_multi_asic else current_yang[HOST_NAMESPACE]
-    target_yang = jsonpatch.JsonPatch(copy.deepcopy(patch_ops)).apply(yang_config)
-    scoped_target_yang = target_yang if is_multi_asic else {HOST_NAMESPACE: target_yang}
-    if set(scoped_target_yang) != set(scoped_config):
-        raise GenericConfigUpdaterError("SONICYANG patch cannot add or remove namespaces")
-
-    target_config = {}
-    for scope, scope_config in scoped_config.items():
-        target_modeled_config = wrappers[scope].convert_sonic_yang_to_config_db(
-            scoped_target_yang[scope]
-        )
-        # Apply only modeled changes so conversion cannot drop unmodeled tables.
-        scope_patch = jsonpatch.make_patch(
-            current_modeled_config[scope], target_modeled_config
-        )
-        target_config[scope] = scope_patch.apply(scope_config)
-
-    if not is_multi_asic:
-        target_config = target_config[HOST_NAMESPACE]
-    return list(jsonpatch.make_patch(config, target_config))
-
 
 def filter_duplicate_patch_operations(patch_ops, all_running_config):
     """Remove leaf-list ``add`` ops that would create duplicate entries."""
@@ -377,11 +330,10 @@ def _apply_patch_from_file(patch_file_path, config_format_name, verbose,
     ignore_non_yang_tables : bool
     ignore_path : tuple/list of str
     preprocess : bool
-        When *True* (default), fetch running config and validate the complete
-        CONFIG_DB candidate. CONFIGDB patches also run
-        ``append_emptytables_if_required`` and ``filter_duplicate_patch_operations``.
-        SONICYANG patches are converted for validation only. Callers that already
-        performed these steps (or intentionally want to skip them) can pass *False*.
+        When *True* (default), fetch running config and run
+        ``append_emptytables_if_required``, ``filter_duplicate_patch_operations``
+        and ``validate_patch``.  Callers that already performed these steps
+        (or intentionally want to skip them) can pass *False*.
     trace_io : IO, optional
         Writable file-like object for writing the patch-sorter decision path
         trace as JSON.  ``None`` (default) disables tracing.
@@ -406,19 +358,13 @@ def _apply_patch_from_file(patch_file_path, config_format_name, verbose,
     # 2. Optional pre-processing (running-config fetch + YANG validation)
     if preprocess:
         all_running_config = get_all_running_config()
-        if config_format == ConfigFormat.SONICYANG:
-            validation_ops = convert_sonic_yang_patch_to_config_db(
-                patch_ops, all_running_config
-            )
-        else:
-            patch_ops = append_emptytables_if_required(
-                patch_ops, all_running_config
-            )
-            patch_ops = filter_duplicate_patch_operations(
-                patch_ops, all_running_config
-            )
-            validation_ops = patch_ops
-        if not validate_patch(validation_ops, all_running_config):
+        patch_ops = append_emptytables_if_required(
+            patch_ops, all_running_config
+        )
+        patch_ops = filter_duplicate_patch_operations(
+            patch_ops, all_running_config
+        )
+        if not validate_patch(patch_ops, all_running_config):
             raise GenericConfigUpdaterError(
                 f"Failed validating patch: {patch_ops}"
             )
