@@ -10451,8 +10451,9 @@ While adding sampled ERSPAN bindings, users need to configure the following fiel
 - Remove and re-add a binding to change its policy. Removing bindings retains the
   export; export deletion is rejected while sampled or ACL references remain.
 - Explicit `SFLOW|global` configuration and sampled bindings are mutually exclusive
-  within each namespace, even when disabled. Different ASIC namespaces may select
-  different sampling modes independently. Global sFlow commands (including `disable`,
+  within each namespace, even when disabled. This CLI/GCU validation checks CONFIG_DB
+  only; accepting a configuration does not guarantee that SWSS can program it.
+  Global sFlow commands (including `disable`,
   polling interval, sample direction, drop monitor limit and agent ID) reject writes
   while bindings exist in the database they update. The global sFlow CLI updates the
   host database. Disabling sFlow does not remove its global configuration; remove
@@ -10463,6 +10464,18 @@ While adding sampled ERSPAN bindings, users need to configure the following fiel
   across their conflict checks and writes in all affected namespaces. If another
   protected command holds the lock, the command fails before changing configuration
   and can be retried. GCU operations and direct Redis writes do not take this lock.
+- **SWSS limitation:** Namespace-local validation accepts `SFLOW|global` in one
+  namespace and sampled bindings in another, but current SWSS does not support
+  running these modes together across the chassis. With global DB configuration
+  loaded, `orchagent` scans all namespaces, detects this as a sampling-mode conflict,
+  and refuses to program sampled bindings. Do not deploy mixed modes across namespaces.
+- **Switching modes:** A successful GCU patch updates CONFIG_DB; even an atomic patch
+  that removes one mode and adds the other does not switch the running `orchagent`
+  to the new mode. Remove the old mode's configuration first, including disabled
+  `PORT_MIRROR_SAMPLE` bindings when leaving sampled ERSPAN, or sFlow configuration
+  including `SFLOW|global` when leaving sFlow. Wait for `orchagent` to detach the old
+  sampling resources from the affected ports and remove its SamplePacket objects,
+  restart `orchagent`, and only then configure the new mode.
 - Run GCU apply-patch, replace and rollback with exclusive access to sampling configuration.
   Concurrent sampling updates through other CLI commands, GCU operations or direct
   Redis writes are unsupported: they can invalidate the configuration snapshot
