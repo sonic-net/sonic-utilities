@@ -464,16 +464,6 @@ class SonicYangDecorator(Decorator):
         Decorator.replace(self, config_db_target_config, trace_io=trace_io)
 
 
-class SamplingConfigLockDecorator(Decorator):
-    def replace(self, target_config, trace_io: Optional[IO] = None):
-        with port_mirror.sampling_config_lock():
-            Decorator.replace(self, target_config, trace_io=trace_io)
-
-    def rollback(self, checkpoint_name):
-        with port_mirror.sampling_config_lock():
-            Decorator.rollback(self, checkpoint_name)
-
-
 class ConfigLockDecorator(Decorator):
     def __init__(self,
                  decorated_patch_applier=None,
@@ -584,10 +574,6 @@ class GenericUpdateFactory:
 
         if not dry_run:
             config_replacer = ConfigLockDecorator(decorated_config_replacer=config_replacer, scope=self.scope)
-            config_replacer = SamplingConfigLockDecorator(
-                decorated_config_replacer=config_replacer,
-                scope=self.scope,
-            )
 
         return config_replacer
 
@@ -617,10 +603,6 @@ class GenericUpdateFactory:
 
         if not dry_run:
             config_rollbacker = ConfigLockDecorator(decorated_config_rollbacker=config_rollbacker, scope=self.scope)
-            config_rollbacker = SamplingConfigLockDecorator(
-                decorated_config_rollbacker=config_rollbacker,
-                scope=self.scope,
-            )
 
         return config_rollbacker
 

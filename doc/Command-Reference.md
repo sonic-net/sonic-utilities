@@ -10462,8 +10462,12 @@ While adding sampled ERSPAN bindings, users need to configure the following fiel
   Sample add/remove/enable/disable and sFlow global writers share `/etc/sonic/sampling.lock`
   across their conflict checks and writes in all affected namespaces. If another
   protected command holds the lock, the command fails before changing configuration
-  and can be retried. GCU apply-patch, replace and rollback also take this lock;
-  direct Redis writes are not serialized.
+  and can be retried. GCU operations and direct Redis writes do not take this lock.
+- Run GCU apply-patch, replace and rollback with exclusive access to sampling configuration.
+  Concurrent sampling updates through other CLI commands, GCU operations or direct
+  Redis writes are unsupported: they can invalidate the configuration snapshot
+  after conflict validation and leave conflicting modes in the same namespace.
+  Per-namespace validation is not a concurrency guarantee for GCU operations.
 
 `show mirror_session sample` reports configuration, one row per source/direction:
 

@@ -530,15 +530,7 @@ class TestGenericUpdateFactory(unittest.TestCase):
         # Arrange
         options = [
             {"verbose": {True: None, False: None}},
-            {
-                "dry_run": {
-                    True: None,
-                    False: (
-                        gu.SamplingConfigLockDecorator,
-                        gu.ConfigLockDecorator,
-                    ),
-                }
-            },
+            {"dry_run": {True: None, False: gu.ConfigLockDecorator}},
             {
                 "config_format": {
                     gu.ConfigFormat.SONICYANG: gu.SonicYangDecorator,
@@ -556,15 +548,7 @@ class TestGenericUpdateFactory(unittest.TestCase):
         # Arrange
         options = [
             {"verbose": {True: None, False: None}},
-            {
-                "dry_run": {
-                    True: None,
-                    False: (
-                        gu.SamplingConfigLockDecorator,
-                        gu.ConfigLockDecorator,
-                    ),
-                }
-            },
+            {"dry_run": {True: None, False: gu.ConfigLockDecorator}},
             {"ignore_non_yang_tables": {True: None, False: None}},
             {"ignore_paths": {(): None, ("", "/ACL_TABLE"): None}},
         ]
@@ -581,11 +565,10 @@ class TestGenericUpdateFactory(unittest.TestCase):
         for key in options[cur_option][param]:
             params[param] = key
             decorator = options[cur_option][param][key]
-            decorators = decorator if isinstance(decorator, tuple) else (decorator,)
-            decorators = tuple(item for item in decorators if item is not None)
-            expected_decorators.extend(decorators)
+            if decorator is not None:
+                expected_decorators.append(decorator)
             self.recursively_test_create_func(options, cur_option+1, params, expected_decorators, create_func)
-            for _ in decorators:
+            if decorator is not None:
                 expected_decorators.pop()
 
     def validate_create_patch_applier(self, params, expected_decorators):
@@ -978,39 +961,6 @@ class TestSonicYangDecorator(unittest.TestCase):
                                     decorated_config_replacer=config_replacer,
                                     patch_wrapper=patch_wrapper,
                                     config_wrapper=config_wrapper)
-
-
-class TestSamplingConfigLockDecorator(unittest.TestCase):
-    def test_replace_holds_sampling_lock(self):
-        config_replacer = Mock()
-        decorator = gu.SamplingConfigLockDecorator(
-            decorated_config_replacer=config_replacer)
-        sampling_lock = MagicMock()
-
-        with patch.object(
-                gu.port_mirror, 'sampling_config_lock',
-                return_value=sampling_lock):
-            decorator.replace(Files.CONFIG_DB_AS_JSON)
-
-        sampling_lock.__enter__.assert_called_once()
-        sampling_lock.__exit__.assert_called_once()
-        config_replacer.replace.assert_called_once_with(
-            Files.CONFIG_DB_AS_JSON, trace_io=None)
-
-    def test_rollback_holds_sampling_lock(self):
-        config_rollbacker = Mock()
-        decorator = gu.SamplingConfigLockDecorator(
-            decorated_config_rollbacker=config_rollbacker)
-        sampling_lock = MagicMock()
-
-        with patch.object(
-                gu.port_mirror, 'sampling_config_lock',
-                return_value=sampling_lock):
-            decorator.rollback('checkpoint')
-
-        sampling_lock.__enter__.assert_called_once()
-        sampling_lock.__exit__.assert_called_once()
-        config_rollbacker.rollback.assert_called_once_with('checkpoint')
 
 
 class TestConfigLockDecorator(unittest.TestCase):
