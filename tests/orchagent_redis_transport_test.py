@@ -1,11 +1,53 @@
 """Check explicit local sockets and namespace initialization in task queries."""
 
+import json
 from unittest import mock
 
 import pytest
 
 from clear import orchagent as clear_orchagent
 from show import orchagent as show_orchagent
+from swsscommon.swsscommon import SonicDBConfig
+from utilities_common import general, redis_protection
+
+
+@pytest.fixture
+def endpoint_policy(tmp_path, monkeypatch):
+    path = tmp_path / 'local.json'
+    monkeypatch.setattr(redis_protection, 'REDIS_ENDPOINT_POLICY', path)
+    return path
+
+
+@pytest.mark.parametrize('policy', [None, []])
+def test_no_protected_endpoints_uses_legacy(endpoint_policy, policy):
+    if policy is not None:
+        endpoint_policy.write_text(json.dumps(policy))
+    with mock.patch.object(general, 'load_db_config') as load:
+        assert not redis_protection.redis_socket_is_protected('APPL_DB', 'asic0')
+    load.assert_not_called()
+
+
+@pytest.mark.parametrize('policy', [
+    {'unix_socket': '/run/redis/asic0.sock'},
+    [{'unix_socket': '/run/redis/asic0.sock'}],
+])
+def test_endpoint_policy_matches_configured_socket(endpoint_policy, policy):
+    endpoint_policy.write_text(json.dumps(policy))
+    with mock.patch.object(general, 'load_db_config') as load, \
+         mock.patch.object(SonicDBConfig, 'getDbSock', side_effect=[
+             '/run/redis/asic0.sock', '/run/redis/asic1.sock',
+         ]) as get_socket:
+        assert redis_protection.redis_socket_is_protected('APPL_DB', 'asic0')
+        assert not redis_protection.redis_socket_is_protected('APPL_DB', 'asic1')
+    assert load.call_count == 2
+    assert get_socket.call_args_list == [mock.call('APPL_DB', 'asic0'), mock.call('APPL_DB', 'asic1')]
+
+
+@pytest.mark.parametrize('policy', [False, [{}]])
+def test_invalid_endpoint_policy_rejects_query(endpoint_policy, policy):
+    endpoint_policy.write_text(json.dumps(policy))
+    with pytest.raises(ValueError, match='Invalid Redis endpoint policy'):
+        redis_protection.redis_socket_is_protected('APPL_DB', 'asic0')
 
 
 def native_mock(namespace, initialized):
