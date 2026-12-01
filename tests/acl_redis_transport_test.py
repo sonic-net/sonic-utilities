@@ -39,8 +39,7 @@ def test_acl_display_preserves_selected_read(acl_commands, monkeypatch, argument
     monkeypatch.setattr('os.geteuid', lambda: uid)
     result = CliRunner().invoke(command, arguments)
     assert result.exit_code == 0, result.output
-    prefix = ['acl-loader'] if uid == 0 else ['/usr/bin/sudo', '-n', '/usr/local/bin/acl-loader']
-    run.assert_called_once_with(prefix + ['show', *expected], display_cmd=False)
+    run.assert_called_once_with(['acl-loader', 'show', *expected], display_cmd=False)
 
 
 @pytest.mark.parametrize('process_namespace,option,expected', [

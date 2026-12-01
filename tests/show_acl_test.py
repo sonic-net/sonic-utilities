@@ -82,6 +82,50 @@ def test_acl_loader_show_accepts_spaces_and_rejects_extra_arguments(display, nam
     display_acl.assert_called_once_with(*names)
 
 
+@pytest.mark.parametrize('arguments,authenticate', [
+    (['show', 'table'], False),
+    (['show', 'rule'], False),
+    (['show', 'session'], False),
+    (['show', 'policer'], False),
+    (['update', '--help'], True),
+    (['delete', '--help'], True),
+])
+def test_acl_loader_dispatch_selects_credentials(monkeypatch, arguments, authenticate):
+    loader = Mock()
+    factory = Mock(return_value=loader)
+    monkeypatch.setattr(acl_loader_show, 'AclLoader', factory)
+    result = CliRunner().invoke(acl_loader_show.cli, arguments)
+    assert result.exit_code == 0, result.output
+    factory.assert_called_once_with(authenticate=authenticate)
+
+
+@pytest.mark.parametrize('protected_namespaces', [(), ('', 'asic1')])
+def test_acl_read_opens_default_account_on_each_local_transport(monkeypatch, protected_namespaces):
+    config = Mock()
+    state = Mock()
+    monkeypatch.setattr(acl_loader_show, 'ConfigDBConnector', config)
+    monkeypatch.setattr(acl_loader_show, 'SonicV2Connector', state)
+    monkeypatch.setattr(acl_loader_show, 'load_db_config', Mock())
+    monkeypatch.setattr(acl_loader_show, 'redis_socket_is_protected',
+                        lambda db_name, ns: ns in protected_namespaces)
+    monkeypatch.setattr(acl_loader_show.multi_asic, 'get_current_namespace', lambda: '')
+    monkeypatch.setattr(acl_loader_show, 'redis_front_end_namespaces', lambda: ['asic0', 'asic1'])
+    for method in ('read_tables_info', 'read_rules_info', 'read_sessions_info',
+                   'read_policers_info', 'read_acl_object_status_info'):
+        monkeypatch.setattr(AclLoader, method, Mock())
+
+    AclLoader(authenticate=False)
+
+    assert [args.kwargs for args in config.call_args_list] == [
+        {'use_unix_socket_path': ns in protected_namespaces, 'authenticate': False, 'namespace': ns}
+        for ns in ('', 'asic0', 'asic1')
+    ]
+    assert [args.kwargs.get('use_unix_socket_path') for args in state.call_args_list] == [
+        ns in protected_namespaces for ns in ('', '', 'asic0', 'asic1')
+    ]
+    assert all('authenticate' not in args.kwargs for args in state.call_args_list)
+
+
 class TestShowACLSingleASIC(object):
     def test_show_acl_table(self, setup_teardown_single_asic):
         runner = CliRunner()

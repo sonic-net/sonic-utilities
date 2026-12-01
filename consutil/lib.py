@@ -4,7 +4,7 @@
 # Helper code for CLI for interacting with switches via console device
 #
 
-from utilities_common.redis_transport import cli_uses_unix_socket
+from utilities_common.redis_transport import redis_socket_is_protected
 import json
 import os
 import re
@@ -406,7 +406,7 @@ class SysInfoProvider(object):
 
     @staticmethod
     def init_device_prefix():
-        platform_path, _ = device_info.get_paths_to_platform_and_hwsku_dirs()
+        platform_path = device_info.get_path_to_platform_dir()
         UDEV_PREFIX_CONF_FILE_PATH = os.path.join(platform_path, UDEV_PREFIX_CONF_FILENAME)
 
         if os.path.exists(UDEV_PREFIX_CONF_FILE_PATH):
@@ -483,7 +483,7 @@ class DbUtils(object):
 
     def update_state(self, line_num, state, pid="", date=""):
         key = "{}|{}".format(CONSOLE_PORT_TABLE, line_num)
-        if os.geteuid() == 0:
+        if os.geteuid() == 0 or not redis_socket_is_protected("STATE_DB"):
             self._state_db.set(self._state_db.STATE_DB, key, STATE_KEY, state)
             self._state_db.set(self._state_db.STATE_DB, key, PID_KEY, pid)
             self._state_db.set(self._state_db.STATE_DB, key, START_TIME_KEY, date)
@@ -502,9 +502,7 @@ class DbUtils(object):
         }
 
 
-def refresh_console_state(db, line):
-    """Refresh only a configured numeric line from the actual console processes."""
-    require_root()
+def _refresh_configured_line(db, line):
     if not re.fullmatch(r'[0-9]+', line) or line not in db.cfgdb.get_keys(CONSOLE_PORT_TABLE):
         raise click.BadParameter('Console line is not configured')
     active = SysInfoProvider.list_active_console_processes().get(line)
@@ -512,7 +510,23 @@ def refresh_console_state(db, line):
                                     *(active if active else ('', '')))
 
 
+def refresh_console_state(db, line):
+    """Refresh only a configured numeric line from the actual console processes."""
+    require_root()
+    return _refresh_configured_line(db, line)
+
+
+def open_console_db():
+    from utilities_common.db import Db
+
+    protected = redis_socket_is_protected("STATE_DB")
+    return Db(authenticate=protected and os.geteuid() == 0,
+              use_tcp=not protected, local_databases=("STATE_DB",))
+
+
 def _refresh_session_state(line):
+    if not redis_socket_is_protected("STATE_DB"):
+        return _refresh_configured_line(open_console_db(), line)
     command = ['/usr/local/bin/consutil', 'refresh-state', line]
     if os.geteuid() != 0:
         command = ['/usr/bin/sudo', '-n'] + command
@@ -570,8 +584,7 @@ def initialize_console_runtime(db):
 def console_connect(target, use_device=False, db=None):
     """Connect to a console port. Can be called directly without Click context."""
     if db is None:
-        from utilities_common.db import Db
-        db = Db(authenticate=True, use_tcp=False) if os.geteuid() == 0 else Db(use_tcp=not cli_uses_unix_socket())
+        db = open_console_db()
         initialize_console_runtime(db)
 
     port_provider = ConsolePortProvider(db, configured_only=False)

@@ -13,6 +13,7 @@ from natsort import natsorted
 from sonic_py_common import multi_asic
 from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector
 from utilities_common.general import load_db_config
+from utilities_common.redis_transport import redis_front_end_namespaces, redis_socket_is_protected
 
 def info(msg):
     click.echo(click.style("Info: ", fg='cyan') + click.style(str(msg), fg='green'))
@@ -116,7 +117,7 @@ class AclLoader(object):
         "IP_L2TP": 115
     }
 
-    def __init__(self):
+    def __init__(self, *, authenticate=True):
         self.yang_acl = None
         self.requested_session = None
         self.mirror_stage = None
@@ -137,12 +138,17 @@ class AclLoader(object):
 
         namespace = multi_asic.get_current_namespace() or ""
         self.configdb = ConfigDBConnector(
-            use_unix_socket_path=True, authenticate=True, namespace=namespace)
+            use_unix_socket_path=authenticate or redis_socket_is_protected("CONFIG_DB", namespace),
+            authenticate=authenticate, namespace=namespace)
         self.configdb.connect()
-        self.statedb = SonicV2Connector(use_unix_socket_path=True, host="127.0.0.1", namespace=namespace)
+        self.statedb = SonicV2Connector(
+            use_unix_socket_path=authenticate or redis_socket_is_protected("STATE_DB", namespace),
+            host="127.0.0.1", namespace=namespace)
         self.statedb.connect(self.statedb.STATE_DB)
-        self.appldb = SonicV2Connector(use_unix_socket_path=True, host="127.0.0.1", namespace=namespace)
-        self.appldb.connect(self.statedb.APPL_DB)
+        self.appldb = SonicV2Connector(
+            use_unix_socket_path=authenticate or redis_socket_is_protected("APPL_DB", namespace),
+            host="127.0.0.1", namespace=namespace)
+        self.appldb.connect(self.appldb.APPL_DB)
 
         # For multi-npu architecture we will have both global and per front asic namespace.
         # Global namespace will be used for Control plane ACL which are via IPTables.
@@ -162,13 +168,15 @@ class AclLoader(object):
 
         # Getting all front asic namespace and correspding config and state DB connector
 
-        front_namespaces = [] if namespace else multi_asic.get_all_namespaces()['front_ns']
+        front_namespaces = [] if namespace else [ns for ns in redis_front_end_namespaces() if ns]
         for front_asic_namespaces in front_namespaces:
             self.per_npu_configdb[front_asic_namespaces] = ConfigDBConnector(
-                use_unix_socket_path=True, authenticate=True, namespace=front_asic_namespaces)
+                use_unix_socket_path=authenticate or redis_socket_is_protected("CONFIG_DB", front_asic_namespaces),
+                authenticate=authenticate, namespace=front_asic_namespaces)
             self.per_npu_configdb[front_asic_namespaces].connect()
             self.per_npu_statedb[front_asic_namespaces] = SonicV2Connector(
-                use_unix_socket_path=True, namespace=front_asic_namespaces)
+                use_unix_socket_path=authenticate or redis_socket_is_protected("STATE_DB", front_asic_namespaces),
+                namespace=front_asic_namespaces)
             self.per_npu_statedb[front_asic_namespaces].connect(self.per_npu_statedb[front_asic_namespaces].STATE_DB)
 
         self.read_tables_info()
@@ -1176,7 +1184,7 @@ def cli(ctx):
     Utility entry point.
     """
     context = {
-        "acl_loader": AclLoader()
+        "acl_loader": AclLoader(authenticate=ctx.invoked_subcommand != "show")
     }
 
     ctx.obj = context

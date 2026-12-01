@@ -5,10 +5,11 @@ from pathlib import Path
 import signal
 import sys
 import types
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock, Mock, call
 
 import click
 import pytest
+from click.testing import CliRunner
 
 
 @pytest.fixture
@@ -25,16 +26,18 @@ def lib(monkeypatch):
     return module
 
 
-@pytest.mark.parametrize('uid', [0, 1000, 65534])
-def test_refresh_keeps_display_values_without_ordinary_writes(lib, monkeypatch, uid):
+@pytest.mark.parametrize('uid', [0, 65534])
+@pytest.mark.parametrize('protected', [False, True])
+def test_display_refresh_writes_only_when_allowed(lib, monkeypatch, uid, protected):
     monkeypatch.setattr(lib.os, 'geteuid', lambda: uid)
+    monkeypatch.setattr(lib, 'redis_socket_is_protected', lambda db: protected)
     db = MagicMock()
     db.db.STATE_DB = 'STATE_DB'
     db.db.get_all.return_value = {'oper_state': 'Connected', 'last_state_change': '123'}
     result = lib.DbUtils(db).update_state('1', 'busy', '1234', 'test-date')
     assert result == {'state': 'busy', 'pid': '1234', 'start_time': 'test-date',
                       'oper_state': 'Connected', 'last_state_change': '123'}
-    if uid == 0:
+    if uid == 0 or not protected:
         assert db.db.set.call_args_list == [
             call('STATE_DB', 'CONSOLE_PORT|1', field, value)
             for field, value in [('state', 'busy'), ('pid', '1234'), ('start_time', 'test-date')]
@@ -86,6 +89,7 @@ def test_process_scan_filters_executable_names(lib, monkeypatch):
 @pytest.mark.parametrize('uid', [0, 65534])
 def test_session_refresh_uses_fixed_command_no_pid_or_state(lib, monkeypatch, uid):
     monkeypatch.setattr(lib.os, 'geteuid', lambda: uid)
+    monkeypatch.setattr(lib, 'redis_socket_is_protected', lambda name: name == 'STATE_DB')
     run = MagicMock()
     monkeypatch.setattr(lib.subprocess, 'run', run)
     lib._refresh_session_state('1')
@@ -93,6 +97,67 @@ def test_session_refresh_uses_fixed_command_no_pid_or_state(lib, monkeypatch, ui
     if uid:
         expected = ['/usr/bin/sudo', '-n'] + expected
     run.assert_called_once_with(expected, check=True, close_fds=True)
+
+
+def test_legacy_session_refresh_writes_directly_as_caller(lib, monkeypatch):
+    monkeypatch.setattr(lib.os, 'geteuid', lambda: 65534)
+    monkeypatch.setattr(lib, 'redis_socket_is_protected', lambda name: False)
+    monkeypatch.setattr(lib.SysInfoProvider, 'list_active_console_processes',
+                        lambda: {'1': ('1234', 'test-date')})
+    run = MagicMock()
+    monkeypatch.setattr(lib.subprocess, 'run', run)
+    db = MagicMock()
+    db.cfgdb.get_keys.return_value = ['1']
+    db.db.STATE_DB = 'STATE_DB'
+    monkeypatch.setattr(lib, 'open_console_db', lambda: db)
+    lib._refresh_session_state('1')
+    db.db.set.assert_any_call('STATE_DB', 'CONSOLE_PORT|1', 'pid', '1234')
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize('uid', [0, 65534])
+@pytest.mark.parametrize('protected', [False, True])
+def test_console_connection_uses_writer_login_only_for_protected_root(lib, monkeypatch, uid, protected):
+    monkeypatch.setattr(lib.os, 'geteuid', lambda: uid)
+    monkeypatch.setattr(lib, 'redis_socket_is_protected', lambda name: protected)
+    db = MagicMock()
+    monkeypatch.setitem(sys.modules, 'utilities_common.db', types.SimpleNamespace(Db=db))
+    lib.open_console_db()
+    db.assert_called_once_with(authenticate=protected and uid == 0,
+                               use_tcp=not protected, local_databases=('STATE_DB',))
+
+
+@pytest.mark.parametrize('uid, protected', [(0, True), (0, False), (65534, True)])
+def test_refresh_state_cli_selects_database_before_refresh(monkeypatch, uid, protected):
+    import consutil.lib as console_lib
+    import consutil.main as console
+    from utilities_common.db import Db
+
+    db = MagicMock(spec=Db)
+    db.cfgdb = Mock()
+    db.cfgdb.get_keys.return_value = ['1']
+    db.db = Mock(STATE_DB='STATE_DB')
+    open_db = Mock(return_value=db)
+    monkeypatch.setattr('utilities_common.db.Db', open_db)
+    monkeypatch.setattr(console_lib.os, 'geteuid', lambda: uid)
+    monkeypatch.setattr(console_lib, 'redis_socket_is_protected', lambda name: protected)
+    monkeypatch.setattr(console, 'initialize_console_runtime', Mock())
+    monkeypatch.setattr(console_lib.SysInfoProvider, 'list_active_console_processes',
+                        lambda: {'1': ('1234', 'test-date')})
+
+    result = CliRunner().invoke(console.consutil, ['refresh-state', '1'])
+
+    if uid != 0:
+        assert result.exit_code == console_lib.ERR_CMD
+        open_db.assert_not_called()
+        db.db.set.assert_not_called()
+    else:
+        assert result.exit_code == 0, result.exception
+        open_db.assert_called_once_with(authenticate=protected, use_tcp=not protected, local_databases=('STATE_DB',))
+        assert db.db.set.call_args_list == [
+            call('STATE_DB', 'CONSOLE_PORT|1', field, value)
+            for field, value in [('state', 'busy'), ('pid', '1234'), ('start_time', 'test-date')]
+        ]
 
 
 @pytest.fixture

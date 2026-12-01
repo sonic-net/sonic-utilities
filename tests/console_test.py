@@ -1304,15 +1304,15 @@ class TestConsutilLib(object):
         port.refresh = mock.MagicMock(return_value=None)
         assert port.clear_session()
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs',
-                mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
+                mock.MagicMock(return_value="dummy_path"))
     @mock.patch('os.path.exists', mock.MagicMock(return_value=False))
     def test_sys_info_provider_init_device_prefix_plugin_nonexists(self):
         SysInfoProvider.init_device_prefix()
         assert SysInfoProvider.DEVICE_PREFIX == "/dev/ttyUSB"
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs',
-                mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
+                mock.MagicMock(return_value="dummy_path"))
     @mock.patch('os.path.exists', mock.MagicMock(return_value=True))
     def test_sys_info_provider_init_device_prefix_plugin(self):
         with mock.patch("builtins.open", mock.mock_open(read_data="C0-")):

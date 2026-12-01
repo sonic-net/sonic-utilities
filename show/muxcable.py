@@ -11,6 +11,8 @@ import utilities_common.cli as clicommon
 from natsort import natsorted
 from collections import OrderedDict
 from operator import itemgetter
+from utilities_common.db import Db
+from utilities_common.redis_transport import redis_front_end_namespaces, redis_socket_is_protected
 from sonic_py_common import multi_asic
 from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector
 from swsscommon import swsscommon
@@ -48,7 +50,11 @@ FIRMWARE_VERSION_SUDO_OPTION = "--preserve-download-state"
 def _run_query_as_root(callback):
     @wraps(callback)
     def invoke(*args, **kwargs):
-        if os.geteuid() == 0:
+        if os.geteuid() == 0 or not any(
+            redis_socket_is_protected(db_name, namespace)
+            for namespace in redis_front_end_namespaces()
+            for db_name in ("APPL_DB", "STATE_DB")
+        ):
             return callback(*args, **kwargs)
         context = click.get_current_context()
         parameters = context.params
@@ -92,7 +98,17 @@ def get_asic_index_for_port(port):
     return asic_index
 
 def db_connect(db_name, namespace=EMPTY_NAMESPACE):
-    return swsscommon.DBConnector(db_name, REDIS_TIMEOUT_MSECS, False, namespace, True)
+    if redis_socket_is_protected(db_name, namespace):
+        return swsscommon.DBConnector(db_name, REDIS_TIMEOUT_MSECS, False, namespace, True)
+    return swsscommon.DBConnector(db_name, REDIS_TIMEOUT_MSECS, True, namespace)
+
+
+def read_db(db_name, namespace):
+    db = SonicV2Connector(
+        use_unix_socket_path=redis_socket_is_protected(db_name, namespace), namespace=namespace,
+    )
+    db.connect(db_name)
+    return db
 
 
 def delete_all_keys_in_db_table(db_type, table_name):
@@ -101,7 +117,7 @@ def delete_all_keys_in_db_table(db_type, table_name):
     table = {}
     table_keys = {}
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
         redis_db[asic_id] = db_connect(db_type, namespace)
@@ -126,11 +142,14 @@ def check_port_in_mux_cable_table(port):
 
     # Getting all front asic namespace and correspding config and state DB connector
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
         # TO-DO replace the macros with correct swsscommon names
-        per_npu_configdb[asic_id] = ConfigDBConnector(use_unix_socket_path=False, namespace=namespace)
+        per_npu_configdb[asic_id] = ConfigDBConnector(
+            use_unix_socket_path=redis_socket_is_protected("CONFIG_DB", namespace),
+            namespace=namespace,
+        )
         per_npu_configdb[asic_id].connect()
         mux_tbl_cfg_db[asic_id] = per_npu_configdb[asic_id].get_table("MUX_CABLE")
         port_mux_tbl_keys[asic_id] = mux_tbl_cfg_db[asic_id].keys()
@@ -162,11 +181,10 @@ def get_per_port_firmware(port):
 
     # Getting all front asic namespace and correspding config and state DB connector
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
-        state_db[asic_id] = swsscommon.SonicV2Connector(use_unix_socket_path=False, namespace=namespace)
-        state_db[asic_id].connect(state_db[asic_id].STATE_DB)
+        state_db[asic_id] = read_db("STATE_DB", namespace)
 
     if platform_sfputil is not None:
         asic_index = platform_sfputil_helper.get_asic_id_for_logical_port(port)
@@ -202,7 +220,7 @@ def get_response_for_version(port, mux_info_dict):
     state_db = {}
     xcvrd_show_fw_res_tbl = {}
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
         state_db[asic_id] = db_connect("STATE_DB", namespace)
@@ -247,7 +265,7 @@ def get_event_logs(port, res_dict, mux_info_dict):
     state_db = {}
     xcvrd_show_fw_res_tbl = {}
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
         state_db[asic_id] = db_connect("STATE_DB", namespace)
@@ -286,7 +304,7 @@ def get_result(port, res_dict, cmd ,result, table_name):
     state_db = {}
     xcvrd_show_fw_res_tbl = {}
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
         state_db[asic_id] = db_connect("STATE_DB", namespace)
@@ -336,7 +354,7 @@ def update_and_get_response_for_xcvr_cmd(cmd_name, rsp_name, exp_rsp, cmd_table_
     delete_all_keys_in_db_tables_helper(cmd_table_name, rsp_table_name, cmd_arg_table_name, res_table_name)
 
     sel = swsscommon.Select()
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
         state_db[asic_id] = db_connect("STATE_DB", namespace)
@@ -474,15 +492,24 @@ def delete_all_keys_in_db_tables_helper(cmd_table_name, rsp_table_name, cmd_arg_
 
 
 @click.group(name='muxcable', cls=clicommon.AliasedGroup)
-def muxcable():
+@click.pass_context
+def muxcable(ctx):
     """SONiC command line - 'show muxcable' command"""
+
+    protected = redis_socket_is_protected("CONFIG_DB")
+    if ctx.obj is None:
+        ctx.obj = Db(use_tcp=not protected, local_databases=())
 
     global platform_sfputil
     # Load platform-specific sfputil class
     platform_sfputil_helper.load_platform_sfputil()
 
     # Load port info
-    platform_sfputil_helper.platform_sfputil_read_porttab_mappings()
+    if protected:
+        hwsku = ctx.obj.cfgdb.get_entry("DEVICE_METADATA", "localhost")["hwsku"]
+        platform_sfputil_helper.platform_sfputil_read_porttab_mappings(hwsku=hwsku)
+    else:
+        platform_sfputil_helper.platform_sfputil_read_porttab_mappings()
 
     platform_sfputil = platform_sfputil_helper.platform_sfputil
 
@@ -745,14 +772,12 @@ def status(db, port, json_output):
 
     # Getting all front asic namespace and correspding config and state DB connector
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
-        per_npu_statedb[asic_id] = SonicV2Connector(use_unix_socket_path=False, namespace=namespace)
-        per_npu_statedb[asic_id].connect(per_npu_statedb[asic_id].STATE_DB)
+        per_npu_statedb[asic_id] = read_db("STATE_DB", namespace)
 
-        per_npu_appl_db[asic_id] = swsscommon.SonicV2Connector(use_unix_socket_path=False, namespace=namespace)
-        per_npu_appl_db[asic_id].connect(per_npu_appl_db[asic_id].APPL_DB)
+        per_npu_appl_db[asic_id] = read_db("APPL_DB", namespace)
 
         appl_db_muxcable_tbl_keys[asic_id] = per_npu_appl_db[asic_id].keys(
             per_npu_appl_db[asic_id].APPL_DB, 'MUX_CABLE_TABLE:*')
@@ -887,7 +912,7 @@ def config(db, port, json_output):
 
     # Getting all front asic namespace and correspding config and state DB connector
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
         if asic_start_idx is None:
@@ -895,7 +920,10 @@ def config(db, port, json_output):
         # TO-DO replace the macros with correct swsscommon names
         #config_db[asic_id] = swsscommon.DBConnector("CONFIG_DB", REDIS_TIMEOUT_MSECS, True, namespace)
         #mux_tbl_cfg_db[asic_id] = swsscommon.Table(config_db[asic_id], swsscommon.CFG_MUX_CABLE_TABLE_NAME)
-        per_npu_configdb[asic_id] = ConfigDBConnector(use_unix_socket_path=False, namespace=namespace)
+        per_npu_configdb[asic_id] = ConfigDBConnector(
+            use_unix_socket_path=redis_socket_is_protected("CONFIG_DB", namespace),
+            namespace=namespace,
+        )
         per_npu_configdb[asic_id].connect()
         mux_tbl_cfg_db[asic_id] = per_npu_configdb[asic_id].get_table("MUX_CABLE")
         peer_switch_tbl_cfg_db[asic_id] = per_npu_configdb[asic_id].get_table("PEER_SWITCH")
@@ -1449,11 +1477,14 @@ def muxdirection(db, port, json_output):
     delete_all_keys_in_db_table("STATE_DB", "XCVRD_SHOW_HWMODE_DIR_RES")
     per_npu_configdb = {}
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
 
-        per_npu_configdb[asic_id] = ConfigDBConnector(use_unix_socket_path=False, namespace=namespace)
+        per_npu_configdb[asic_id] = ConfigDBConnector(
+            use_unix_socket_path=redis_socket_is_protected("CONFIG_DB", namespace),
+            namespace=namespace,
+        )
         per_npu_configdb[asic_id].connect()
 
     if port is not None:
@@ -1665,7 +1696,7 @@ def get_single_port_firmware_version(port, res_dict, mux_info_dict):
     xcvrd_show_fw_cmd_tbl, xcvrd_show_fw_res_tbl = {}, {}
 
     sel = swsscommon.Select()
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
         state_db[asic_id] = db_connect("STATE_DB", namespace)
@@ -1917,12 +1948,11 @@ def metrics(db, port, json_output):
 
     # Getting all front asic namespace and correspding config and state DB connector
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
         # replace these with correct macros
-        per_npu_statedb[asic_id] = swsscommon.SonicV2Connector(use_unix_socket_path=False, namespace=namespace)
-        per_npu_statedb[asic_id].connect(per_npu_statedb[asic_id].STATE_DB)
+        per_npu_statedb[asic_id] = read_db("STATE_DB", namespace)
 
         metrics_table_keys[asic_id] = per_npu_statedb[asic_id].keys(
             per_npu_statedb[asic_id].STATE_DB, 'MUX_METRICS_TABLE|*')
@@ -2072,12 +2102,11 @@ def packetloss(db, port, json_output):
     per_npu_statedb = {}
     pckloss_dict = {}
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
 
-        per_npu_statedb[asic_id] = swsscommon.SonicV2Connector(use_unix_socket_path=False, namespace=namespace)
-        per_npu_statedb[asic_id].connect(per_npu_statedb[asic_id].STATE_DB)
+        per_npu_statedb[asic_id] = read_db("STATE_DB", namespace)
 
         pckloss_table_keys[asic_id] = per_npu_statedb[asic_id].keys(
             per_npu_statedb[asic_id].STATE_DB, 'LINK_PROBE_STATS|*')
@@ -2143,18 +2172,15 @@ def tunnel_route(db, port, json_output):
     per_npu_configdb = {}
     mux_tbl_keys = {}
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
 
-        per_npu_appl_db[asic_id] = swsscommon.SonicV2Connector(use_unix_socket_path=False, namespace=namespace)
-        per_npu_appl_db[asic_id].connect(per_npu_appl_db[asic_id].APPL_DB)
+        per_npu_appl_db[asic_id] = read_db("APPL_DB", namespace)
 
-        per_npu_asic_db[asic_id] = swsscommon.SonicV2Connector(use_unix_socket_path=False, namespace=namespace)
-        per_npu_asic_db[asic_id].connect(per_npu_asic_db[asic_id].ASIC_DB)
+        per_npu_asic_db[asic_id] = read_db("ASIC_DB", namespace)
 
-        per_npu_configdb[asic_id] = swsscommon.SonicV2Connector(use_unix_socket_path=False, namespace=namespace)
-        per_npu_configdb[asic_id].connect(per_npu_configdb[asic_id].CONFIG_DB) 
+        per_npu_configdb[asic_id] = read_db("CONFIG_DB", namespace)
 
         mux_tbl_keys[asic_id] = per_npu_configdb[asic_id].keys(
             per_npu_configdb[asic_id].CONFIG_DB, "MUX_CABLE|*")
@@ -2242,11 +2268,10 @@ def get_grpc_cached_version_mux_direction_per_port(db, port):
 
     # Getting all front asic namespace and correspding config and state DB connector
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
-        state_db[asic_id] = swsscommon.SonicV2Connector(use_unix_socket_path=False, namespace=namespace)
-        state_db[asic_id].connect(state_db[asic_id].STATE_DB)
+        state_db[asic_id] = read_db("STATE_DB", namespace)
 
     if platform_sfputil is not None:
         asic_index = platform_sfputil_helper.get_asic_id_for_logical_port(port)

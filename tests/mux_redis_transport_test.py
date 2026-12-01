@@ -2,14 +2,19 @@
 
 import ast
 from pathlib import Path
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
+
+from utilities_common import redis_protection, redis_transport
 
 
 @pytest.mark.parametrize('database', ['APPL_DB', 'STATE_DB'])
 @pytest.mark.parametrize('namespace', ['', 'asic0', 'asic3'])
-def test_local_connector_preserves_database_and_namespace(database, namespace):
+@pytest.mark.parametrize('protected', [False, True])
+def test_local_connector_preserves_database_and_namespace(database, namespace, protected):
     tree = ast.parse((Path(__file__).resolve().parents[1] / 'show/muxcable.py').read_text())
     function = next(node for node in tree.body
                     if isinstance(node, ast.FunctionDef) and node.name == 'db_connect')
@@ -20,10 +25,56 @@ def test_local_connector_preserves_database_and_namespace(database, namespace):
         requests.append(arguments)
         return result
 
-    # No SonicDBConfig API is supplied: this caller must not infer transport
-    # from a port or require metadata merely to choose its local transport.
     scope = {'swsscommon': SimpleNamespace(DBConnector=connect),
+             'redis_socket_is_protected': lambda db, ns: protected and (db, ns) == (database, namespace),
              'REDIS_TIMEOUT_MSECS': 0, 'EMPTY_NAMESPACE': ''}
     exec(compile(ast.Module(body=[function], type_ignores=[]), 'muxcaller', 'exec'), scope)
     assert scope['db_connect'](database, namespace) is result
-    assert requests == [(database, 0, False, namespace, True)]
+    expected = (database, 0, False, namespace, True) if protected else (database, 0, True, namespace)
+    assert requests == [expected]
+
+
+def test_missing_runtime_policy_preserves_legacy_without_database_lookup(tmp_path, monkeypatch):
+    monkeypatch.setattr(redis_protection, 'REDIS_ENDPOINT_POLICY', tmp_path / 'missing.json')
+    assert not redis_protection.redis_socket_is_protected('APPL_DB', 'asic0')
+
+
+def test_runtime_policy_selects_only_the_matching_namespace_socket(tmp_path, monkeypatch):
+    policy = tmp_path / 'local.json'
+    policy.write_text('[{"unix_socket": "/run/redis/asic0.sock"}]')
+    monkeypatch.setattr(redis_protection, 'REDIS_ENDPOINT_POLICY', policy)
+    sockets = {'asic0': '/run/redis/asic0.sock', 'asic1': '/run/redis/asic1.sock'}
+    config = SimpleNamespace(getDbSock=Mock(side_effect=lambda db, ns: sockets[ns]))
+    load_config = Mock()
+    monkeypatch.setitem(sys.modules, 'swsscommon.swsscommon', SimpleNamespace(SonicDBConfig=config))
+    monkeypatch.setitem(sys.modules, 'utilities_common.general', SimpleNamespace(load_db_config=load_config))
+    assert redis_protection.redis_socket_is_protected('APPL_DB', 'asic0')
+    assert not redis_protection.redis_socket_is_protected('APPL_DB', 'asic1')
+    assert load_config.call_count == 2
+
+
+@pytest.mark.parametrize('payload', ['bad json', '[{}]', 'false'])
+def test_invalid_runtime_policy_is_an_error(tmp_path, monkeypatch, payload):
+    policy = tmp_path / 'local.json'
+    policy.write_text(payload)
+    monkeypatch.setattr(redis_protection, 'REDIS_ENDPOINT_POLICY', policy)
+    with pytest.raises(ValueError):
+        redis_protection.redis_socket_is_protected('APPL_DB', 'asic0')
+
+
+def test_front_end_discovery_uses_config_db_transport_per_namespace(tmp_path, monkeypatch):
+    policy = tmp_path / 'local.json'
+    policy.write_text('[]')
+    monkeypatch.setattr(redis_transport, 'REDIS_ENDPOINT_POLICY', policy)
+    monkeypatch.setattr(redis_transport, 'redis_socket_is_protected',
+                        lambda db, ns: db == 'CONFIG_DB' and ns == 'asic0')
+    connections = Mock(side_effect=[
+        SimpleNamespace(get_entry=Mock(return_value={'sub_role': role}))
+        for role in ('FrontEnd', 'BackEnd')
+    ])
+    multi_asic = SimpleNamespace(is_multi_asic=lambda: True, get_num_asics=lambda: 2,
+                                 ASIC_NAME_PREFIX='asic', FRONTEND_ASIC_SUB_ROLE='FrontEnd',
+                                 connect_config_db_for_ns=connections)
+    monkeypatch.setitem(sys.modules, 'sonic_py_common', SimpleNamespace(multi_asic=multi_asic))
+    assert redis_transport.redis_front_end_namespaces() == ['asic0']
+    assert connections.call_args_list == [call('asic0', use_tcp=False), call('asic1', use_tcp=True)]

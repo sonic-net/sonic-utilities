@@ -293,6 +293,10 @@ def cli(ctx):
 
     # Load database config files
     load_db_config()
+    if ctx.invoked_subcommand:
+        command = ctx.command.get_command(ctx, ctx.invoked_subcommand)
+        if command in (acl.acl, muxcable.muxcable):
+            return
     ctx.obj = Db(use_tcp=not cli_uses_unix_socket())
 
 # Add groups from other modules
@@ -474,7 +478,10 @@ def ndp(ip6address, iface, namespace, display, verbose):
 def is_mgmt_vrf_enabled(ctx):
     """Check if management VRF is enabled"""
     if ctx.invoked_subcommand is None:
-        cmd = ['sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []), '--var-json', "MGMT_VRF_CONFIG"]
+        cmd = [
+            'sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []),
+            '--var-json', 'MGMT_VRF_CONFIG',
+        ]
 
         p = subprocess.Popen(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try :
@@ -1953,7 +1960,10 @@ def bgp(namespace, verbose):
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def interfaces(interfacename, verbose):
     """Show interfaces running configuration"""
-    cmd = ['sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []), '--var-json', 'INTERFACE']
+    cmd = [
+        'sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []),
+        '--var-json', 'INTERFACE',
+    ]
 
     if interfacename is not None:
         cmd += ["--key", str(interfacename)]
@@ -2174,7 +2184,10 @@ def spanning_tree(verbose):
     """Show spanning_tree running configuration"""
     stp_list = ["STP", "STP_PORT", "STP_VLAN", "STP_VLAN_PORT"]
     for key in stp_list:
-        cmd = ['sudo', 'sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []), '--var-json', key]
+        cmd = [
+            'sudo', 'sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []),
+            '--var-json', key,
+        ]
         run_command(cmd, display_cmd=verbose)
 
 
@@ -2185,7 +2198,10 @@ def copp(verbose):
     """Show copp running configuration"""
     copp_list = ["COPP_GROUP", "COPP_TRAP"]
     for key in copp_list:
-        cmd = ['sudo', 'sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []), '--var-json', key]
+        cmd = [
+            'sudo', 'sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []),
+            '--var-json', key,
+        ]
         run_command(cmd, display_cmd=verbose)
 
 #

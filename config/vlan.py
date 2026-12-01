@@ -275,7 +275,10 @@ def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
 def restart_ndppd():
     verify_swss_running_cmd = ['docker', 'container', 'inspect', '-f', '{{.State.Status}}', 'swss']
     docker_exec_cmd = ['docker', 'exec', '-i', 'swss']
-    ndppd_config_gen_cmd = ['sonic-cfggen', '-d', '--redis-unix-socket', '-t', '/usr/share/sonic/templates/ndppd.conf.j2,/etc/ndppd.conf']
+    ndppd_config_gen_cmd = [
+        'sonic-cfggen', '-d', '--redis-unix-socket',
+        '-t', '/usr/share/sonic/templates/ndppd.conf.j2,/etc/ndppd.conf',
+    ]
     ndppd_restart_cmd = ['supervisorctl', 'restart', 'ndppd']
     ndppd_status_cmd = ["supervisorctl", "status", "ndppd"]
     ndppd_conf_copy_cmd = ['cp', '/usr/share/sonic/templates/ndppd.conf', '/etc/supervisor/conf.d/']

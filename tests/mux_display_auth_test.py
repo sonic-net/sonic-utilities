@@ -32,6 +32,10 @@ def mux(monkeypatch):
     for name, value in {
         'utilities_common': common,
         'utilities_common.cli': cli,
+        'utilities_common.db': types.SimpleNamespace(Db=MagicMock()),
+        'utilities_common.redis_transport': types.SimpleNamespace(
+            redis_front_end_namespaces=MagicMock(return_value=['']), redis_socket_is_protected=MagicMock(),
+        ),
         'utilities_common.general': types.SimpleNamespace(get_optional_value_for_key_in_config_tbl=MagicMock()),
         'sonic_py_common': types.SimpleNamespace(multi_asic=MagicMock()),
         'swsscommon': types.SimpleNamespace(swsscommon=MagicMock()),
@@ -41,6 +45,8 @@ def mux(monkeypatch):
     spec = importlib.util.spec_from_file_location('mux_display_auth', root / 'show/muxcable.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    module.redis_socket_is_protected.return_value = True
+    module.test_db = types.SimpleNamespace(cfgdb=MagicMock())
     monkeypatch.setattr(module.os, 'geteuid', lambda: 65534)
     monkeypatch.setattr(module.os, 'execv', MagicMock())
     return module
@@ -79,7 +85,7 @@ QUERIES += [([command, 'Ethernet0'], [command, '--', 'Ethernet0'])
 
 @pytest.mark.parametrize('arguments, expected', QUERIES)
 def test_ordinary_queries_use_fixed_canonical_argv(mux, arguments, expected):
-    result = CliRunner().invoke(mux.muxcable, arguments, obj=object())
+    result = CliRunner().invoke(mux.muxcable, arguments, obj=mux.test_db)
     assert result.exit_code == 0, result.output
     command = ['/usr/bin/sudo', '-n', '/usr/local/bin/show', 'muxcable', *expected]
     mux.os.execv.assert_called_once_with(command[0], command)
@@ -92,21 +98,21 @@ def test_ordinary_queries_use_fixed_canonical_argv(mux, arguments, expected):
     ['firmware', 'download', 'Ethernet0'], ['config', 'Ethernet0', 'extra'],
 ])
 def test_invalid_forms_never_call_sudo(mux, arguments):
-    result = CliRunner().invoke(mux.muxcable, arguments, obj=object())
+    result = CliRunner().invoke(mux.muxcable, arguments, obj=mux.test_db)
     assert result.exit_code != 0
     mux.os.execv.assert_not_called()
 
 
 @pytest.mark.parametrize('option', [[], ['set_mode,1'], ['reg_dump'], ['None']])
 def test_vendor_debug_requires_explicit_administrator(mux, option):
-    result = CliRunner().invoke(mux.muxcable, ['debugdumpregisters', 'Ethernet0', *option], obj=object())
+    result = CliRunner().invoke(mux.muxcable, ['debugdumpregisters', 'Ethernet0', *option], obj=mux.test_db)
     assert result.exit_code != 0
     assert 'require sudo show muxcable debugdumpregisters' in result.output
     mux.os.execv.assert_not_called()
 
 
 def test_option_like_port_remains_one_argument_after_delimiter(mux):
-    result = CliRunner().invoke(mux.muxcable, ['health', '--', '--help'], obj=object())
+    result = CliRunner().invoke(mux.muxcable, ['health', '--', '--help'], obj=mux.test_db)
     assert result.exit_code == 0
     assert mux.os.execv.call_args.args[1][-2:] == ['--', '--help']
 
@@ -117,6 +123,36 @@ def test_root_executes_original_callback_and_preserves_result(mux, monkeypatch):
     assert mux._run_query_as_root(callback)('db', port='Ethernet0') == 7
     callback.assert_called_once_with('db', port='Ethernet0')
     mux.os.execv.assert_not_called()
+
+
+def test_legacy_query_runs_as_caller_without_sudo(mux):
+    mux.redis_socket_is_protected.return_value = False
+    callback = MagicMock(return_value=7)
+    assert mux._run_query_as_root(callback)('db', port='Ethernet0') == 7
+    callback.assert_called_once_with('db', port='Ethernet0')
+    mux.os.execv.assert_not_called()
+
+
+@pytest.mark.parametrize('protected', [False, True])
+def test_show_bootstraps_only_the_local_config_db(mux, protected):
+    mux.redis_socket_is_protected.return_value = protected
+    mux.Db.return_value.cfgdb.get_entry.return_value = {'hwsku': 'TestHwSKU'}
+    CliRunner().invoke(mux.muxcable, ['status'])
+    mux.Db.assert_called_once_with(use_tcp=not protected, local_databases=())
+    read_mapping = mux.platform_sfputil_helper.platform_sfputil_read_porttab_mappings
+    if protected:
+        read_mapping.assert_called_once_with(hwsku='TestHwSKU')
+    else:
+        read_mapping.assert_called_once_with()
+
+
+@pytest.mark.parametrize('protected', [False, True])
+def test_status_read_uses_default_account_on_selected_transport(mux, protected):
+    mux.redis_socket_is_protected.return_value = protected
+    db = mux.read_db('STATE_DB', 'asic2')
+    mux.redis_socket_is_protected.assert_called_once_with('STATE_DB', 'asic2')
+    mux.SonicV2Connector.assert_called_once_with(use_unix_socket_path=protected, namespace='asic2')
+    db.connect.assert_called_once_with('STATE_DB')
 
 
 @pytest.mark.parametrize('port', ['Ethernet0', 'all'])
@@ -134,7 +170,7 @@ def test_firmware_version_preserves_download_state(mux, monkeypatch, port):
         entries = tables.setdefault((*connector, name), {})
         return types.SimpleNamespace(getKeys=lambda: list(entries), _del=entries.pop)
 
-    mux.multi_asic.get_front_end_namespaces.return_value = ['asic0', 'asic1']
+    mux.redis_front_end_namespaces.return_value = ['asic0', 'asic1']
     mux.multi_asic.get_asic_index_from_namespace.side_effect = {'asic0': 0, 'asic1': 1}.__getitem__
     monkeypatch.setattr(mux, 'db_connect', lambda db, namespace: (namespace, db))
     mux.swsscommon.Table.side_effect = table
@@ -153,7 +189,7 @@ def test_firmware_version_preserves_download_state(mux, monkeypatch, port):
     result = CliRunner().invoke(
         mux.muxcable,
         ['firmware', 'version', '--preserve-download-state', '--', port],
-        obj=object(),
+        obj=mux.test_db,
     )
     assert result.exit_code == 0, result.exception
     assert '"version_nic_active": "1.2"' in result.output
@@ -164,6 +200,6 @@ def test_firmware_version_preserves_download_state(mux, monkeypatch, port):
 
 def test_exec_failure_propagates_without_running_query(mux):
     mux.os.execv.side_effect = FileNotFoundError('sudo absent')
-    result = CliRunner().invoke(mux.muxcable, ['health', 'Ethernet0'], obj=object())
+    result = CliRunner().invoke(mux.muxcable, ['health', 'Ethernet0'], obj=mux.test_db)
     assert result.exit_code != 0
     assert isinstance(result.exception, FileNotFoundError)
