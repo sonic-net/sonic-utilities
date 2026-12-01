@@ -45,13 +45,16 @@ def test_clear_initializes_namespace_before_connection(namespace, initialized):
 
 
 @pytest.mark.parametrize('namespace', ['', 'asic0', 'asic3'])
-def test_show_uses_the_selected_local_namespace(namespace):
+@pytest.mark.parametrize('protected', [False, True])
+def test_show_uses_the_selected_namespace_and_transport(namespace, protected):
     native = native_mock(namespace, True)
-    with mock.patch.object(show_orchagent, 'swsscommon', native):
+    with mock.patch.object(show_orchagent, 'swsscommon', native), \
+         mock.patch.object(show_orchagent, 'redis_socket_is_protected', return_value=protected) as policy:
         assert show_orchagent._query_orchagent('show', namespace) == ('ok', '', [])
 
-    native.DBConnector.assert_called_once_with(
-        'APPL_DB', show_orchagent.REDIS_TIMEOUT_MSECS, False, namespace, True)
+    policy.assert_called_once_with('APPL_DB', namespace)
+    expected = ('APPL_DB', show_orchagent.REDIS_TIMEOUT_MSECS, not protected, namespace)
+    native.DBConnector.assert_called_once_with(*(expected + (True,) if protected else expected))
     native.SonicDBConfig.getDbPort.assert_not_called()
     native.NotificationProducer.return_value.send.assert_called_once_with('show', '', [])
 
@@ -60,7 +63,8 @@ def test_show_uses_the_selected_local_namespace(namespace):
 def test_socket_failure_propagates_without_tcp_fallback(module):
     native = native_mock('asic0', True)
     native.DBConnector.side_effect = RuntimeError('local socket unavailable')
-    with mock.patch.object(module, 'swsscommon', native):
+    with mock.patch.object(module, 'swsscommon', native), \
+         mock.patch.object(show_orchagent, 'redis_socket_is_protected', return_value=True):
         with pytest.raises(RuntimeError, match='local socket unavailable'):
             if module is show_orchagent:
                 module._query_orchagent('show', 'asic0')
