@@ -537,7 +537,6 @@ function backup_database()
                 for i, f in ipairs(redis.call('hgetall', k)) do
                     if i % 2 == 1 then
                         if not string.match(f, 'host_tx_ready') \
-                            and not string.match(f, 'NPU_SI_SETTINGS_SYNC_STATUS') \
                             and not string.match(f, 'CMIS_REINIT_REQUIRED') then
                             redis.call('hdel', k, f)
                         end
