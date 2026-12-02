@@ -239,7 +239,7 @@ class TestConfigMgmt(TestCase):
         oid_map = {port: format(index, 'x')
                    for index, port in enumerate(curConfig['PORT'], 1)}
         oid_patch = mock.patch.object(config_mgmt.port_util, 'get_interface_oid_map',
-                                     return_value=(oid_map, {}))
+                                      return_value=(oid_map, {}))
         oid_patch.start()
         self.addCleanup(oid_patch.stop)
         from .mock_tables import dbconnector
