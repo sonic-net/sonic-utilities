@@ -997,8 +997,8 @@ def get_route_db_mismatches(namespace):
 
 def check_routes_for_namespace(namespace):
     """Confirm database mismatches without repeating FRR actions."""
-    results, adds, deletes, rt_appl = get_route_db_mismatches(namespace)
     rt_frr_miss, rt_frr_failed = check_frr_pending_routes(namespace)
+    results, adds, deletes, rt_appl = get_route_db_mismatches(namespace)
     latest_db_results = results
 
     if results:

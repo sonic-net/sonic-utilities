@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from sonic_py_common import device_info
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 from tests.route_check_test_data import (
     APPL_DB, MULTI_ASIC, NAMESPACE, DEFAULTNS, ARGS, ASIC_DB, CONFIG_DB,
     DEFAULT_CONFIG_DB, APPL_STATE_DB, OP_DEL, OP_SET, PRE, RESULT, RET, TEST_DATA,
@@ -337,8 +337,45 @@ class TestRouteCheck(object):
         assert result == {"failed_FRR_routes": ["198.51.100.0/24"]}
         frr.assert_called_once_with("asic1")
         assert calls.mock_calls == [
-            call.compare("asic1"), call.frr("asic1"), call.compare("asic1"),
+            call.frr("asic1"), call.compare("asic1"), call.compare("asic1"),
         ]
+
+    @pytest.mark.parametrize("namespace", ["", "asic1"])
+    @pytest.mark.parametrize("disappears", [False, True])
+    def test_mitigation_checks_database_after_frr_polling(self, mock_dbs, namespace, disappears):
+        prefix = "192.0.2.0/24"
+        asic_key = route_check.ASIC_KEY_PREFIX + json.dumps(
+            {"dest": prefix}, separators=(",", ":"))
+        set_test_case_data({PRE: {namespace: {
+            APPL_DB: {"ROUTE_TABLE": {prefix: {"ifname": "Ethernet0"}}},
+            ASIC_DB: {"ASIC_STATE": {asic_key: {}}},
+            CONFIG_DB: {"DEVICE_METADATA": {"localhost": {"suppress-fib-pending": "enabled"}}},
+        }}})
+        init_db_conns([namespace])
+        asic_table = table_side_effect(db_conns[namespace]["ASIC_DB"], "ASIC_STATE")
+        frr_missing = [{"prefix": prefix, "protocol": "bgp"}]
+
+        def poll(ns):
+            assert ns == namespace
+            if disappears:
+                asic_table.data.pop(asic_key, None)
+            return frr_missing, []
+
+        with patch("route_check.get_frr_routes_parallel", side_effect=poll) as frr, \
+                patch("route_check.get_subscribe_updates", return_value=([], [])), \
+                patch("route_check.swsscommon.NotificationProducer") as producer, \
+                patch("route_check.time.sleep"):
+            result, adds, deletes = route_check.check_routes_for_namespace(namespace)
+
+        expected = {"missed_FRR_routes": frr_missing}
+        if disappears:
+            expected["missed_ROUTE_TABLE_routes"] = [prefix]
+            producer.assert_not_called()
+        else:
+            producer.return_value.send.assert_called_once_with("SWSS_RC_SUCCESS", prefix, ANY)
+        assert result == expected
+        assert adds == deletes == []
+        assert frr.call_args_list == [call(namespace)] * route_check.FRR_CHECK_RETRIES
 
     @pytest.mark.parametrize("latest, should_mitigate", [
         ({"missed_ROUTE_TABLE_routes": ["198.51.100.0/24"]}, False),
