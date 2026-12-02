@@ -241,6 +241,12 @@ class TestValidatePatch(unittest.TestCase):
             with self.assertRaises(GenericConfigUpdaterError):
                 gcu_main.validate_patch([], json.dumps({}))
 
+    def test_without_yang_does_not_simulate_sonic_yang_patch_as_config_db(self):
+        patch = [{"op": "replace", "path": "/sonic-port:sonic-port/PORT/PORT_LIST/0/admin_status",
+                  "value": "up"}]
+        with mock.patch.dict('sys.modules', {'sonic_yang_cfg_generator': None}):
+            self.assertTrue(gcu_main.validate_patch(patch, json.dumps({})))
+
     def test_multiasic_validates_all_asics(self):
         mock_generator = mock.Mock()
         mock_generator.validate_config_db_json.return_value = True
