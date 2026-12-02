@@ -1,0 +1,76 @@
+name: Bazel wheels
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    name: Bazel wheels (AMD64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+        with:
+          bazelisk-version: 1.29.0
+
+      - name: Build the development and runtime wheels
+        run: |
+          test "$RUNNER_ARCH" = X64
+          test "$(uname -m)" = x86_64
+          test "$(dpkg --print-architecture)" = amd64
+          test ! -e MODULE.bazel.lock
+          git check-ignore --quiet MODULE.bazel.lock
+          bazel build --lockfile_mode=update //:sonic_utilities_wheel //bazel/runtime:sonic_utilities_wheel \
+            //:sonic-utilities.runtime //:sonic-utilities.runtime_metadata
+
+      - name: Check wheel contents and run the installed CLI smoke test
+        run: |
+          bazel test --lockfile_mode=update --test_output=errors \
+            //:wheel_contract_test //:wheel_installed_test //:runtime_wheel_contract_test //:source_install_test
+
+      - name: Build and check the native data package
+        run: |
+          bazel test --lockfile_mode=update --test_output=errors \
+            --extra_toolchains=//bazel/data:ci_toolchain //bazel/data:contract_test
+
+      - name: Collect wheels and build evidence
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          out="$RUNNER_TEMP/sonic-utilities-wheels"
+          mkdir -p "$out"/{full,runtime}
+          # Both targets produce the same distribution filename.
+          for variant in full runtime; do
+            target=//:sonic_utilities_wheel
+            if [[ $variant == runtime ]]; then target=//bazel/runtime:sonic_utilities_wheel; fi
+            wheel=$(bazel cquery --lockfile_mode=update --output=files "$target")
+            [[ $wheel == *.whl && -f "$wheel" ]]
+            cp "$wheel" "$out/$variant/"
+          done
+          for target in //:sonic-utilities.runtime //:sonic-utilities.runtime_metadata; do
+            artifact=$(bazel cquery --lockfile_mode=update --output=files "$target")
+            test -f "$artifact"
+            cp "$artifact" "$out/"
+          done
+          bazel mod graph --lockfile_mode=update > "$out/module-graph.txt"
+          cp MODULE.bazel.lock "$out/"
+          printf 'source=%s\ncheckout=%s\nrunner=%s\nuserspace=%s\n' \
+            "$SOURCE_SHA" "$(git rev-parse HEAD)" "$RUNNER_ARCH" "$(dpkg --print-architecture)" > "$out/build.txt"
+          bazel --version >> "$out/build.txt"
+          git diff --exit-code HEAD --
+          cd "$out"
+          sha256sum full/*.whl runtime/*.whl *.tar *.runtime.json MODULE.bazel.lock module-graph.txt build.txt > SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sonic-utilities-wheels-amd64
+          path: ${{ runner.temp }}/sonic-utilities-wheels/
+          if-no-files-found: error
