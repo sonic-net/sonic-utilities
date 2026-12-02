@@ -384,8 +384,8 @@ class AclLoader(object):
         if self.requested_session:
             return self.requested_session
 
-        for key in self.get_sessions_db_info():
-            if key.startswith(self.SESSION_PREFIX):
+        for key, session in self.get_sessions_db_info().items():
+            if key.startswith(self.SESSION_PREFIX) and session.get("type") != "HWSFLOW":
                 return key
 
         return None
@@ -409,6 +409,9 @@ class AclLoader(object):
         """
         if session_name not in self.get_sessions_db_info():
             raise AclLoaderException("Session %s does not exist" % session_name)
+        if self.get_sessions_db_info()[session_name].get("type") == "HWSFLOW":
+            raise AclLoaderException("Session %s is an HWSFLOW session; "
+                                     "it is not supported as an ACL mirror action" % session_name)
 
         self.requested_session = session_name
 

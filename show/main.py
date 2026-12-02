@@ -2483,10 +2483,11 @@ def mirror_session(session_name, verbose, explicit_session_name):
                 source, direction = port_mirror.binding_key(key)
                 # An HWSFLOW binding shows the sample rate and truncate size of its session.
                 session = database.get_entry('MIRROR_SESSION', value.get('mirror_session', ''))
-                policy = session if session.get('type') == 'HWSFLOW' else value
+                hwsflow = session.get('type') == 'HWSFLOW'
+                policy = session if hwsflow else value
                 row = [source, direction, value.get('mirror_session', ''),
                        value.get('admin_state', 'down'), policy.get('sample_rate', ''),
-                       policy.get('truncate_size', 'Disabled')]
+                       policy.get('truncate_size', '128' if hwsflow else 'Disabled')]
                 if len(databases) > 1:
                     row.insert(0, namespace or 'host')
                 rows.append(row)

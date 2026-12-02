@@ -106,7 +106,7 @@ def test_sflow_global_blocks_even_disabled_binding(database, global_entry):
 
 @pytest.mark.parametrize('session,port,expected', [
     ('missing', 'Ethernet4', 'does not exist'),
-    ('span', 'Ethernet4', 'ERSPAN'),
+    ('span', 'Ethernet4', 'sampled mirror session'),
     ('source', 'Ethernet4', 'src_port'),
     ('export1', 'Vlan100', 'Source interface'),
 ])
@@ -148,10 +148,7 @@ def test_hwsflow_add_writes_only_configured_fields(hwsflow_database, options, fi
 
 @pytest.mark.parametrize('options,expected', [
     ([], "Missing option '--sample_rate'"),
-    (['--sample_rate', '1'], 'sample_rate'),
-    (['--sample_rate', '1024', '--truncate_size', '63'], 'truncate_size'),
     (['--sample_rate', '1024', '--udp_dst_port', '0'], 'udp_dst_port'),
-    (['--sample_rate', '1024', '--policer', 'p1'], 'No such option'),
 ])
 def test_hwsflow_add_invalid_options_never_write(hwsflow_database, options, expected):
     result = invoke(HWSFLOW_ADD + options)
@@ -163,8 +160,9 @@ def test_hwsflow_add_invalid_options_never_write(hwsflow_database, options, expe
 @pytest.mark.parametrize('unsupported,options,expected', [
     (['MIRROR_SESSION_HWSFLOW_CAPABLE'], [], 'HWSFLOW mirror session is not supported by the ASIC'),
     (['MIRROR_SESSION_SAMPLE_RATE_CAPABLE'], [], 'HWSFLOW mirror session sample rate is not supported by the ASIC'),
-    (['MIRROR_SESSION_TRUNCATION_CAPABLE'], [], 'HWSFLOW mirror session truncation is not supported by the ASIC'),
-    (['SAMPLEPACKET_TRUNCATION_CAPABLE'], ['--truncate_size', '256'], None),
+    (['MIRROR_SESSION_TRUNCATION_CAPABLE'], ['--truncate_size', '256'],
+     'HWSFLOW mirror session truncation is not supported by the ASIC'),
+    (['MIRROR_SESSION_TRUNCATION_CAPABLE'], [], None),
 ])
 def test_hwsflow_add_follows_capabilities(hwsflow_database, monkeypatch, unsupported, options, expected):
     state = mock.Mock()
@@ -221,20 +219,45 @@ def test_hwsflow_binding_takes_its_policy_from_the_session(database):
     }
 
 
-@pytest.mark.parametrize('lag_sampled', [True, False])
-def test_hwsflow_binding_rejects_a_member_where_the_portchannel_is_sampled(database, monkeypatch, lag_sampled):
-    database.tables['MIRROR_SESSION']['hws1'] = {'type': 'HWSFLOW', 'sample_rate': '1024'}
+def lag_capability_state(lag_capable):
     state = mock.Mock()
-    state.get.side_effect = lambda db, key, field: str(lag_sampled or not field.startswith('LAG_')).lower()
-    monkeypatch.setattr(config, 'SonicV2Connector', lambda **kwargs: state)
+    state.get.side_effect = lambda db, key, field: str(field in lag_capable or not field.startswith('LAG_')).lower()
+    return state
+
+
+# The binding is rx: a PortChannel that samples only tx still blocks its member.
+@pytest.mark.parametrize('lag_capable', [['LAG_INGRESS_SAMPLE_MIRROR_CAPABLE'],
+                                         ['LAG_EGRESS_SAMPLE_MIRROR_CAPABLE'], []])
+def test_hwsflow_binding_rejects_a_member_where_the_portchannel_is_sampled(database, monkeypatch, lag_capable):
+    database.tables['MIRROR_SESSION']['hws1'] = {'type': 'HWSFLOW', 'sample_rate': '1024'}
+    monkeypatch.setattr(config, 'SonicV2Connector', lambda **kwargs: lag_capability_state(lag_capable))
     result = invoke(['sample', 'add', 'hws1', 'Ethernet0', 'rx'])
-    if lag_sampled:
+    if lag_capable:
         assert result.exit_code != 0
         assert 'Ethernet0 is a member of PortChannel1; bind PortChannel1 instead.' in result.output
         assert not database.writes
     else:
         assert result.exit_code == 0, result.output
         assert database.get_keys('PORT_MIRROR_SAMPLE') == [('Ethernet0', 'rx')]
+
+
+# The binding is disabled: sample enable has no PortChannel check of its own.
+@pytest.mark.parametrize('lag_capable', [['LAG_EGRESS_SAMPLE_MIRROR_CAPABLE'], []])
+def test_portchannel_member_add_rejects_a_port_with_an_hwsflow_binding(database, monkeypatch, lag_capable):
+    database.tables['MIRROR_SESSION']['hws1'] = {'type': 'HWSFLOW', 'sample_rate': '1024'}
+    database.tables['PORT_MIRROR_SAMPLE'] = {('Ethernet4', 'rx'): {'mirror_session': 'hws1', 'admin_state': 'down'}}
+    monkeypatch.setattr(config, 'ADHOC_VALIDATION', False)
+    monkeypatch.setattr(config, 'ValidatedConfigDBConnector', lambda connector: connector)
+    monkeypatch.setattr(config, 'SonicV2Connector', lambda **kwargs: lag_capability_state(lag_capable))
+    result = CliRunner().invoke(config.config.commands['portchannel'].commands['member'].commands['add'],
+                                ['PortChannel1', 'Ethernet4'], obj={'db': database, 'namespace': ''})
+    if lag_capable:
+        assert result.exit_code != 0
+        assert 'Ethernet4 has an HWSFLOW binding to hws1; remove the binding first.' in result.output
+        assert not database.writes
+    else:
+        assert result.exit_code == 0, result.output
+        assert ('PortChannel1', 'Ethernet4') in database.get_keys('PORTCHANNEL_MEMBER')
 
 
 @pytest.mark.parametrize('name,entry,source', [

@@ -162,7 +162,7 @@ def test_show_sample_bindings(sampled_show_db, monkeypatch):
 
 def test_show_hwsflow_session_and_binding(sampled_show_db, monkeypatch):
     session = {'type': 'HWSFLOW', 'src_ip': '10.1.0.32', 'dst_ip': '10.0.0.3', 'dscp': '8', 'ttl': '64',
-               'udp_src_port': '6400', 'sample_rate': '1024', 'truncate_size': '128'}
+               'udp_src_port': '6400', 'sample_rate': '1024'}
     database = sampled_show_db({('Ethernet4', 'rx'): {'mirror_session': 'hws1', 'admin_state': 'up'}})
     database.set_entry('MIRROR_SESSION', 'hws1', session)
     monkeypatch.setattr(port_mirror, 'config_databases', lambda: {'': database})

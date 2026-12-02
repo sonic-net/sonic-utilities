@@ -10415,16 +10415,9 @@ the collector, the sample rate and the truncate size. Bind source ports with
   config mirror_session sample add hws0 Ethernet0,PortChannel1001 rx
   ```
 
-- The command fails when STATE_DB `SWITCH_CAPABILITY|switch` reports
-  `MIRROR_SESSION_HWSFLOW_CAPABLE`, `MIRROR_SESSION_SAMPLE_RATE_CAPABLE` or
-  `MIRROR_SESSION_TRUNCATION_CAPABLE` as `false`.
-- The session takes no GRE type, queue, policer, source port or direction.
 - An HWSFLOW session is not supported as an ACL mirror action.
-- An HWSFLOW session without bindings can coexist with `SFLOW|global`. Its bindings
-  follow the same exclusion with `SFLOW|global` as sampled ERSPAN bindings.
-- Where STATE_DB reports `LAG_INGRESS_SAMPLE_MIRROR_CAPABLE` or
-  `LAG_EGRESS_SAMPLE_MIRROR_CAPABLE` as `true` for a requested direction, `sample add`
-  rejects a PortChannel member port. Bind the PortChannel.
+- HWSFLOW bindings and `SFLOW|global` cannot be configured together.
+- Where the ASIC samples at the PortChannel, bind the PortChannel and not its member ports.
 - To change the sample rate or the truncate size, remove the bindings and the session,
   then add them again.
 
@@ -10454,11 +10447,11 @@ config mirror_session sample remove export1 Ethernet0 both
 
 While adding sampled bindings, users need to configure the following fields:
 
-1) Session name - An existing ERSPAN export session without source port configuration, or an existing HWSFLOW session.
+1) Session name - An existing ERSPAN/HWSFLOW export session without source port configuration.
 2) Source port list - One or more front-panel Ethernet ports or PortChannels, separated by commas.
 3) Direction - Mirror session direction for the specified source ports. (Supported rx/tx/both)
-4) Sample rate - Sampling rate shared by the specified sources. Valid range: 2..4294967295. Required for an ERSPAN session. HWSFLOW keeps sample rate at the session level.
-5) optional - Truncate size in bytes. Valid range: 64..9216. When omitted, no truncation is requested. HWSFLOW keeps truncate size at the session level.
+4) Sample rate - Sampling rate shared by the specified sources. Valid range: 2..4294967295. Required for an ERSPAN session.
+5) optional - Truncate size in bytes. Valid range: 64..9216. When omitted, no truncation is requested.
 6) optional - Disabled. Create bindings with admin_state down instead of the CLI default up.
 
 - Usage:
