@@ -151,7 +151,7 @@ class ConfigWrapper:
         # validate_config_db_config is a pure function: same config always produces
         # the same result. Caching avoids redundant loadData() calls when the DFS
         # revisits the same config state during backtracking.
-        _cache_key = hashlib.md5(
+        _cache_key = hashlib.sha256(
             json.dumps(config_db_as_json, sort_keys=True).encode()
         ).hexdigest()
         if _cache_key in self._validate_config_cache:
@@ -635,7 +635,7 @@ class PathAddressing:
         # also the cheap one: hashing a 61KB config measures ~0.5ms against ~23ms
         # for the loadData it avoids. Skipping redundant loads is what the flag
         # was trying to buy, and the hash buys it correctly.
-        _config_hash = hashlib.md5(
+        _config_hash = hashlib.sha256(
             json.dumps(config, sort_keys=True).encode()
         ).hexdigest()
         # The hash alone is not enough, and this is the load-bearing part: it
