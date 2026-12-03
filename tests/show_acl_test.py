@@ -225,3 +225,49 @@ def test_control_plane_table_in_current_namespace(monkeypatch):
     monkeypatch.setattr(acl_loader_show.multi_asic, 'get_all_namespaces', lambda: {'front_ns': ['asic0']})
     loader = AclLoader()
     assert loader.tables_db_info == asic_table
+
+
+class TestShowACLNamesLikeNumbers(object):
+    """Names that parse as floats, such as "2e3", must be printed as stored, not as "2000"."""
+
+    def invoke(self, aclloader, command, args):
+        result = CliRunner().invoke(acl_loader_show.cli.commands['show'].commands[command], args,
+                                    obj={"acl_loader": aclloader})
+        assert result.exit_code == 0, result.output
+        return result.output.splitlines()
+
+    def test_show_acl_table(self, setup_teardown_single_asic):
+        aclloader = AclLoader()
+        aclloader.configdb.set_entry("ACL_TABLE", "2e3", {"type": "L3", "policy_desc": "1e-3",
+                                                          "ports": ["Ethernet0"], "stage": "ingress"})
+        aclloader.read_tables_info()
+        lines = self.invoke(aclloader, 'table', ["2e3"])
+        assert lines[2].split() == ["2e3", "L3", "Ethernet0", "1e-3", "ingress", "N/A"]
+        assert len(lines) == 3
+
+    def test_show_acl_rule(self, setup_teardown_single_asic):
+        aclloader = AclLoader()
+        aclloader.configdb.set_entry("ACL_RULE", ("2e3", "1E3"), {"PRIORITY": "9999", "PACKET_ACTION": "DROP",
+                                                                  "IP_PROTOCOL": "6"})
+        aclloader.read_rules_info()
+        lines = self.invoke(aclloader, 'rule', ["2e3", "1E3"])
+        assert lines == [
+            "Table    Rule      Priority  Action    Match           Status",
+            "-------  ------  ----------  --------  --------------  --------",
+            "2e3      1E3           9999  DROP      IP_PROTOCOL: 6  N/A",
+        ]
+
+    def test_show_policer(self, setup_teardown_single_asic):
+        aclloader = AclLoader()
+        aclloader.configdb.set_entry("POLICER", "1e-3", {"meter_type": "packets", "mode": "sr_tcm",
+                                                         "cir": "100", "cbs": "100"})
+        aclloader.read_policers_info()
+        lines = self.invoke(aclloader, 'policer', ["1e-3"])
+        assert lines[2].split() == ["1e-3", "packets", "sr_tcm", "100", "100"]
+        assert len(lines) == 3
+
+    @pytest.mark.parametrize("command", ["table", "rule", "policer"])
+    def test_show_no_match(self, setup_teardown_single_asic, command):
+        # An empty table prints only its header
+        lines = self.invoke(AclLoader(), command, ["no_such_name"])
+        assert len(lines) == 2

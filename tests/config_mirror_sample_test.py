@@ -341,6 +341,7 @@ def test_export_delete_rejects_referenced_session(database):
 def test_namespace_and_alias_resolution(database, monkeypatch):
     host = Database()
     host.tables['PORT'] = {}
+    host.tables['SFLOW'] = {'global': {'admin_state': 'up'}}
     other = Database()
     other.tables['PORT'] = {}
     other.tables['PORTCHANNEL'] = {}
@@ -353,8 +354,33 @@ def test_namespace_and_alias_resolution(database, monkeypatch):
     assert not host.writes and not other.writes
     other.tables['SFLOW'] = {'global': {'admin_state': 'down'}}
     result = invoke(['sample', 'add', 'export1', 'Ethernet4', 'rx', '--sample_rate', '2'])
+    assert result.exit_code == 0, result.output
+    database.tables['SFLOW'] = {'global': {'admin_state': 'down'}}
+    result = invoke(['sample', 'add', 'export1', 'Ethernet4', 'tx', '--sample_rate', '2'])
     assert result.exit_code != 0
     assert 'cannot coexist' in result.output
+
+
+@pytest.mark.parametrize('command,initial,expected', [
+    ('enable', 'down', 'up'), ('disable', 'up', 'down'),
+])
+def test_binding_admin_update_ignores_sflow_in_another_namespace(
+        database, monkeypatch, command, initial, expected):
+    other = Database()
+    other.tables['PORT'] = {}
+    other.tables['PORTCHANNEL'] = {}
+    other.tables['SFLOW'] = {'global': {'admin_state': 'up'}}
+    database.tables['PORT_MIRROR_SAMPLE'] = {
+        ('Ethernet4', 'rx'): {'mirror_session': 'export1', 'admin_state': initial},
+    }
+    monkeypatch.setattr(port_mirror, 'config_databases',
+                        lambda: {'asic0': database, 'asic1': other})
+
+    result = invoke(['sample', command, 'export1', 'Ethernet4', 'rx'])
+
+    assert result.exit_code == 0, result.output
+    assert database.get_entry('PORT_MIRROR_SAMPLE', ('Ethernet4', 'rx'))['admin_state'] == expected
+    assert not other.writes
 
 
 def test_explicit_unsupported_capability_rejects_both(database, monkeypatch):
@@ -438,14 +464,16 @@ def test_yang_failure_reported_without_direct_writes(database, monkeypatch):
     assert not database.writes
 
 
-def test_global_sflow_conflict_detected_on_another_asic(database, monkeypatch):
+def test_global_sflow_allows_binding_on_another_asic(database, monkeypatch):
     other = Database()
     other.tables['PORT_MIRROR_SAMPLE'] = {('Ethernet0', 'tx'): {'admin_state': 'down'}}
+    database.tables['SFLOW'] = {'global': {'admin_state': 'up'}}
+    monkeypatch.setattr(config, 'ValidatedConfigDBConnector', lambda db: db)
     monkeypatch.setattr(port_mirror, 'config_databases', lambda host_db=None: {'': database, 'asic0': other})
     result = CliRunner().invoke(config.config.commands['sflow'].commands['disable'], [], obj={'db': database})
-    assert result.exit_code != 0
-    assert 'cannot coexist' in result.output
-    assert not database.writes and not other.writes
+    assert result.exit_code == 0, result.output
+    assert database.get_entry('SFLOW', 'global')['admin_state'] == 'down'
+    assert not other.writes
 
 
 @pytest.mark.parametrize('field', ['MIRROR_ACTION', 'MIRROR_INGRESS_ACTION', 'MIRROR_EGRESS_ACTION'])
@@ -672,7 +700,7 @@ def test_source_list_yang_one_patch_per_namespace(database, monkeypatch):
     assert not database.writes
 
 
-@pytest.mark.parametrize('problem', [None, 'missing_export', 'unsupported', 'mismatch'])
+@pytest.mark.parametrize('problem', [None, 'missing_export', 'unsupported', 'mismatch', 'sflow'])
 def test_source_list_cross_namespace_prevalidation(database, monkeypatch, problem):
     other = Database()
     database.tables['PORT'] = {'Ethernet0': {}}
@@ -687,6 +715,8 @@ def test_source_list_cross_namespace_prevalidation(database, monkeypatch, proble
             if namespace == 'asic1':
                 ctx.fail('unsupported')
         monkeypatch.setattr(config, 'validate_mirror_sample_capabilities', capability)
+    if problem == 'sflow':
+        other.tables['SFLOW'] = {'global': {'admin_state': 'down'}}
     if problem == 'mismatch':
         database.tables['PORT_MIRROR_SAMPLE'] = {('Ethernet0', 'rx'): {'mirror_session': 'export1'}}
         other.tables['PORT_MIRROR_SAMPLE'] = {('Ethernet4', 'rx'): {'mirror_session': 'export2'}}

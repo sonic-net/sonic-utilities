@@ -3617,10 +3617,9 @@ def sample():
 def sample_add(ctx, session_name, port, direction, sample_rate, truncate_size, disabled):
     """Add sampled ERSPAN bindings for one or more source ports."""
     databases = port_mirror.config_databases()
-    for database in databases.values():
-        if 'global' in database.get_keys('SFLOW'):
-            ctx.fail(port_mirror.EXCLUSION_ERROR)
     sources = resolve_mirror_sample_sources(ctx, databases, port)
+    port_mirror.reject_sample_bindings_with_sflow_global(
+        ctx, {namespace: database for namespace, database, _ in sources})
     directions = ['rx', 'tx'] if direction == 'both' else [direction]
     value = {'mirror_session': session_name, 'sample_rate': str(sample_rate),
              'admin_state': 'down' if disabled else 'up'}
@@ -3679,10 +3678,9 @@ def sample_remove(ctx, session_name, port, direction):
 def set_mirror_sample_admin_state(ctx, session_name, port, direction, admin_state):
     """Validate all selected bindings before updating only their admin_state."""
     databases = port_mirror.config_databases()
-    for database in databases.values():
-        if 'global' in database.get_keys('SFLOW'):
-            ctx.fail(port_mirror.EXCLUSION_ERROR)
     sources = resolve_mirror_sample_sources(ctx, databases, port, removing=admin_state == 'down')
+    port_mirror.reject_sample_bindings_with_sflow_global(
+        ctx, {namespace: database for namespace, database, _ in sources})
     directions = ['rx', 'tx'] if direction == 'both' else [direction]
     grouped = {}
     for namespace, database, source in sources:
