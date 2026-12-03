@@ -4314,7 +4314,7 @@ This sub-section of commands is used to add or remove the DHCP Relay Destination
 
 DHCP relay servers can be configured in two places: the legacy configuration in the `VLAN` table (`dhcp_servers`, `dhcpv6_servers`), and the SONiC relay configuration in the `DHCPV4_RELAY` and `DHCP_RELAY` tables. The DHCPv4 relay that runs is selected by `has_sonic_dhcpv4_relay` in `DEVICE_METADATA`; the DHCPv6 relay always uses `DHCP_RELAY`. By default the commands below change the configuration used by the running relay. `--relay-type legacy` or `--relay-type sonic` selects the configuration explicitly, for example to remove legacy servers left behind after enabling the SONiC DHCPv4 relay. A change to the configuration that the running relay does not use is saved without restarting the DHCP relay service, and the command says that it has no effect.
 
-Adding legacy servers requires an IP address of the same family on the VLAN, and adding SONiC relay servers requires the VLAN. Parameters of the SONiC DHCPv4 relay, such as `--source-interface` or `--server-vrf`, cannot be used with `--relay-type legacy`. IPv4 relay configuration cannot be changed while the `dhcp_server` feature is enabled.
+Adding legacy servers requires an IP address of the same family on the VLAN, and adding SONiC relay servers requires the VLAN. Parameters of the SONiC DHCPv4 relay, such as `--source-interface` or `--server-vrf`, cannot be used for the legacy configuration, that is with `--relay-type legacy`, or by default while the legacy DHCPv4 relay runs. IPv4 relay configuration cannot be changed while the `dhcp_server` feature is enabled.
 
 - Example (remove legacy DHCPv4 servers while the SONiC DHCPv4 relay runs):
   ```
@@ -4365,9 +4365,9 @@ This command is used to delete a configured DHCP Relay Destination IP address or
   Restarting DHCP relay service...
   ```
 
-**config dhcp_relay ipv4 helper add/del**
+**config dhcp_relay ipv4 helper add/update/del**
 
-This command is used to add or delete IPv4 DHCP Relay helper addresses to a VLAN. Note that more than one DHCP Relay helper addresses can be operated on a VLAN interface.
+This command is used to add or delete IPv4 DHCP Relay helper addresses to a VLAN. Note that more than one DHCP Relay helper addresses can be operated on a VLAN interface. `update` adds servers to a VLAN that already has DHCPv4 relay configuration; for the SONiC DHCPv4 relay it can also change its parameters, such as `--source-interface`.
 
 - Usage:
   ```
