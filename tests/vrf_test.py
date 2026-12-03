@@ -292,8 +292,6 @@ Vrf103  Ethernet4
                "config dhcpv4_relay del Vlan1000 --server-vrf" in result.output
         assert "Vrf100" in db.cfgdb.get_table("VRF")
 
-        db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan1000", None)
-
     def test_invalid_vrf_name(self):
         db = Db()
         runner = CliRunner()

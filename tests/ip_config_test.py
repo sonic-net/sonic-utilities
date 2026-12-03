@@ -1,4 +1,3 @@
-import ipaddress
 import os
 import traceback
 from unittest import mock
@@ -11,7 +10,6 @@ import config.main as config
 import show.main as show
 import config.validated_config_db_connector as validated_config_db_connector
 from utilities_common.db import Db
-import utilities_common.dhcp_relay_util as dhcp_relay_util
 import utilities_common.bgp_util as bgp_util
 
 ERROR_MSG = "Error: IP address is not valid"
@@ -612,12 +610,22 @@ class TestConfigIP(object):
             assert error in result.output
             assert db.cfgdb.get_entry('LOOPBACK_INTERFACE', 'Loopback1').get('vrf_name') == 'Vrf1'
 
-        # Binding a VRF adds the Loopback back, and removing the last IP of a bound Loopback keeps it
-        ctx = mock.Mock()
-        dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db.cfgdb, 'Loopback1', 'interface_vrf_bind')
-        dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db.cfgdb, 'Loopback1', 'interface_ip',
-                                                      ipaddress.ip_interface('10.10.10.10/32'))
-        ctx.fail.assert_not_called()
+        # Removing the last IP of a Loopback bound to a VRF keeps the Loopback
+        with mock.patch('utilities_common.cli.run_command'):
+            result = runner.invoke(config.config.commands["interface"].commands["ip"].commands["remove"],
+                                   ["Loopback1", "10.10.10.10/32"], obj=obj)
+        print(result.exit_code, result.output)
+        assert result.exit_code == 0
+        assert ('Loopback1', '10.10.10.10/32') not in db.cfgdb.get_table('LOOPBACK_INTERFACE')
+        assert db.cfgdb.get_entry('LOOPBACK_INTERFACE', 'Loopback1').get('vrf_name') == 'Vrf1'
+
+        # Binding a Loopback to another VRF deletes its entry and adds it back, so the Loopback stays
+        db.cfgdb.set_entry('VRF', 'Vrf2', {})
+        result = runner.invoke(config.config.commands["interface"].commands["vrf"].commands["bind"],
+                               ["Loopback1", "Vrf2"], obj=obj)
+        print(result.exit_code, result.output)
+        assert result.exit_code == 0
+        assert db.cfgdb.get_entry('LOOPBACK_INTERFACE', 'Loopback1').get('vrf_name') == 'Vrf2'
 
     def test_vnet_del_vlan_with_dhcp_servers(self):
         runner = CliRunner()
