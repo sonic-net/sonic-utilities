@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import signal
 import sys
 import types
 from unittest import mock
@@ -704,6 +705,9 @@ HARDWARE_COMMANDS = [["show", "interface", "presence"], ["show", "interface", "s
     ["write-eeprom", "interface", "-p", "Ethernet0", "--oe", "-n", "0", "-o", "0", "-d", "00"],
     ["write-eeprom", "oe", "-i", "0", "-n", "0", "-o", "0", "-d", "00"],
     ["write-eeprom", "els", "-i", "0", "-n", "0", "-o", "0", "-d", "00"],
+] + [
+    ["firmware", command, endpoint, "0"] + (["--raw", __file__] if command in ("upgrade", "download") else [])
+    for command in ("upgrade", "download", "run", "commit") for endpoint in ("oe", "els")
 ]
 
 
@@ -775,6 +779,13 @@ class TestCommandInitialization:
         ["config", "oe", "reset"],
         ["config", "oe", "lpmode", "0", "invalid"],
         ["read-eeprom", "oe", "--page", "invalid"],
+        ["firmware", "upgrade", "els", "0"],
+        ["firmware", "upgrade", "els", "0", "--raw", "/nonexistent/fw.bin"],
+        ["firmware", "upgrade", "oe", "all"],
+        ["firmware", "download", "els", "0", "--raw", "/nonexistent/fw.bin"],
+        ["firmware", "run", "els"],
+        ["firmware", "commit", "oe"],
+        ["firmware", "download", "oe", "all", "--raw", "/nonexistent/fw.bin"],
     ])
     def test_invalid_arguments_do_not_load_platform(self, monkeypatch, arguments):
         initialize = mock.Mock(side_effect=AssertionError("invalid arguments accessed hardware"))
@@ -802,6 +813,12 @@ class TestCommandInitialization:
         monkeypatch.setattr(sys, "argv", ["cpoutil", "show", "oe", "status"])
         assert cpoutil.main() == cpoutil.ERROR_INVALID_RESOURCE
         assert "Error: unavailable" in capsys.readouterr().err
+
+    def test_entry_point_reports_interrupt(self, monkeypatch, capsys):
+        monkeypatch.setattr(cpoutil, "initialize_platform", mock.Mock(side_effect=KeyboardInterrupt))
+        monkeypatch.setattr(sys, "argv", ["cpoutil", "show", "oe", "status"])
+        assert cpoutil.main() == 1
+        assert capsys.readouterr().err.strip() == "Aborted!"
 
 
 class TestCommunityMappingCoverage(object):
@@ -912,7 +929,7 @@ class TestHelperCoverage(object):
         )
         assert cpoutil.get_oe_api(public_cpo, "oe0") is oe_api
         assert cpoutil.get_els_api(public_cpo, "els0") is els_api
-        with pytest.raises(cpoutil.CpoCommandError, match="CPO presence is not implemented"):
+        with pytest.raises(NotImplementedError, match="CPO presence is not implemented"):
             cpoutil.get_cpo_presence(public_cpo, "Ethernet0")
 
     def test_normalizers_and_filters(self):
@@ -977,10 +994,8 @@ class TestHelperCoverage(object):
                 "Ethernet0": {
                     "Data Path State Indicator": {"lane00": "Active"},
                     "ELS": "ELS0",
-                    "ELS Status": {"module_state": "Ready"},
                     "ELS Lane State": {"lane00": "Active"},
                     "ELS Lasers": [0],
-                    "Shared ELS Lasers": [],
                 }
             },
             False,
@@ -1148,7 +1163,8 @@ class TestCommandCoverage(object):
 
         mem_map = ElsfpMemMap(ElsfpCodes)
         for index, page in enumerate(mem_map.pages):
-            page._page = 0xB0 + index
+            if index:
+                page._page = 0xB0 + index
         coverage_environment.api.xcvr_eeprom = mock.Mock(
             mem_map=mem_map,
             reader=coverage_environment.read_eeprom,
@@ -1156,7 +1172,7 @@ class TestCommandCoverage(object):
 
         result = invoke_coverage(["read-eeprom", "els", "-i", "0"])
         assert result.exit_code == 0, result.output
-        assert "Lower page b0h" in result.output
+        assert "Lower page 0h" in result.output
         assert "Upper page b7h" in result.output
         assert coverage_environment.reads == [
             (page.getaddr(0 if index == 0 else 128), 128)
@@ -1170,6 +1186,7 @@ class TestCommandCoverage(object):
         from sonic_platform_base.sonic_xcvr.mem_maps.public.cmis.elsfp.elsfp import (
             ElsfpMemMap,
         )
+        from sonic_platform_base.sonic_xcvr.mem_maps.public.cmis.pages.page import CmisPage
 
         mem_map = ElsfpMemMap(ElsfpCodes)
         mem_map.pages = mem_map.pages[:3]
@@ -1191,11 +1208,11 @@ class TestCommandCoverage(object):
 
         result = invoke_coverage(["read-eeprom", "els", "-i", "0"])
         assert result.exit_code == 0, result.output
-        assert "Lower page {:x}h".format(0xB0 + page_offset) in result.output
+        assert "Upper page {:x}h".format(0xB0 + page_offset) in result.output
         assert "Upper page {:x}h".format(0xB2 + page_offset) in result.output
         assert api_reads == [
-            (page.getaddr(0 if index == 0 else 128), 128)
-            for index, page in enumerate(mem_map.pages)
+            (CmisPage.linear_offset(page.page, page.bank, 0x80), 128)
+            for page in mem_map.pages
         ]
         coverage_environment.read_eeprom.assert_not_called()
 
@@ -1420,7 +1437,6 @@ class TestOptionalElsApis:
 
     @pytest.mark.parametrize("arguments", [
         ["show", "els", "status", "0"],
-        ["show", "interface", "lane-status", "-p", "Ethernet0"],
     ])
     def test_unsupported_els_reads_do_not_change_oe(
             self, coverage_environment, monkeypatch, arguments):
@@ -1437,12 +1453,22 @@ class TestOptionalElsApis:
         assert "has no attribute" not in result.output
         assert oe_api.calls == [] and els_api.calls == []
 
-    def test_els_module_state_read_failure_is_not_reported_as_success(self, coverage_environment):
-        cpo = cpoutil.cpo_object_map[EXTERNAL_LASER_SOURCE]["els0"]
-        cpo.api.get_module_state = mock.Mock(return_value=None)
-        result = invoke_coverage(["show", "els", "status", "0", "--json"])
-        assert result.exit_code != 0
-        assert "module state API returned no data" in result.output
+    @pytest.mark.parametrize("json_output", [False, True])
+    def test_els_missing_module_state_preserves_other_results(self, coverage_environment, monkeypatch, json_output):
+        missing = CoverageFakeCpo()
+        missing.api.get_module_state = mock.Mock(return_value=None)
+        present = CoverageFakeCpo()
+        present.api.get_module_state = mock.Mock(return_value="ModuleReady")
+        monkeypatch.setattr(cpoutil, "get_resource_cpo_objects", mock.Mock(
+            return_value=[("els0", missing), ("els1", present)]))
+        cmd = ["show", "els", "status"] + (["--json"] if json_output else [])
+        result = invoke_coverage(cmd)
+        assert result.exit_code == 0, result.output
+        if json_output:
+            assert json.loads(result.output) == {"els0": None, "els1": "ModuleReady"}
+        else:
+            assert any("ELS0" in line and "N/A" in line for line in result.output.splitlines())
+            assert any("ELS1" in line and "ModuleReady" in line for line in result.output.splitlines())
 
     def test_public_eeprom_uses_the_selected_endpoint(self, coverage_environment, monkeypatch):
         oe = CoverageFakeCpo()
@@ -1599,12 +1625,16 @@ class TestVmoduleControls:
     @pytest.mark.parametrize("command, method", [
         (["config", "interface", "tx-disable", "-p", "Ethernet0,Ethernet16", "true"], "tx_disable"),
     ])
-    def test_hardware_error_is_reported_with_completed_targets(self, vmodules, command, method):
-        getattr(vmodules[3], method).side_effect = OSError(5, "I2C read failed")
+    @pytest.mark.parametrize("error, message", [
+        (OSError(5, "I2C read failed"), "failed: [Errno 5] I2C read failed"),
+        (NotImplementedError(), "is not implemented for this platform"),
+    ])
+    def test_hook_error_is_reported_with_completed_targets(self, vmodules, command, method, error, message):
+        vmodules[3].tx_disable.side_effect = error
         result = invoke_coverage(command)
         assert result.exit_code != 0
-        assert not isinstance(result.exception, OSError)
-        assert "CPO {} failed: [Errno 5] I2C read failed".format(method) in result.output
+        assert isinstance(result.exception, SystemExit)
+        assert "CPO {} {}".format(method, message) in result.output
         assert "already applied to" in result.output
 
     def test_tx_disable_partial_failure_names_completed_targets(self, vmodules):
@@ -1693,8 +1723,13 @@ class TestGangedPorts:
     def ganged(self, coverage_environment, monkeypatch):
         # Ethernet0 is ganged across physical ports 1 and 2.
         monkeypatch.setattr(cpoutil, "current_port_config", {"Ethernet0": {"index": (1, 2), "lanes": (1, 2)}})
-        cpoutil.cpo_object_map[PORT][2] = coverage_environment
-        return coverage_environment
+        second = CoverageFakeCpo()
+        coverage_environment.api.get_transceiver_dom_real_value = lambda: {"temperature": 10.0}
+        coverage_environment.api.get_elsfp_dom_real_value = lambda: {"temperature": 30.0}
+        second.api.get_transceiver_dom_real_value = lambda: {"temperature": 20.0}
+        second.api.get_elsfp_dom_real_value = lambda: {"temperature": 40.0}
+        cpoutil.cpo_object_map[PORT][2] = second
+        return coverage_environment, second
 
     @pytest.mark.parametrize("command", ["tx-disable", "speed", "lane-status"])
     def test_all_port_commands_use_the_logical_port(self, ganged, command):
@@ -1705,6 +1740,15 @@ class TestGangedPorts:
         assert result.exit_code == 0, result.output
         assert set(json.loads(result.output)) == {"Ethernet0:1 (ganged)", "Ethernet0:2 (ganged)"}
 
+    def test_dom_uses_each_physical_member(self, ganged):
+        result = invoke_coverage(["show", "interface", "dom", "--json"])
+        assert result.exit_code == 0, result.output
+        values = json.loads(result.output)
+        first = values["Ethernet0:1 (ganged)"]
+        second = values["Ethernet0:2 (ganged)"]
+        assert (first["oe"]["dom"]["temperature"], second["oe"]["dom"]["temperature"]) == (10.0, 20.0)
+        assert (first["els"]["dom"]["temperature"], second["els"]["dom"]["temperature"]) == (30.0, 40.0)
+
     def test_entries_keep_the_logical_port(self, ganged):
         entries = cpoutil.get_port_cpo_entries()
         assert [(name, physical, logical) for name, physical, _, logical in entries] == [
@@ -1712,6 +1756,32 @@ class TestGangedPorts:
             ("Ethernet0:2 (ganged)", 2, "Ethernet0"),
         ]
         assert [entry[:3] for entry in entries] == cpoutil.get_port_cpo_objects()
+
+    def test_dom_reads_unresolved_port_separately(
+            self, coverage_environment, monkeypatch):
+        monkeypatch.setattr(cpoutil, "current_port_config", {
+            "Ethernet0": {"index": (1,), "lanes": (1,)},
+            "Ethernet1": {"index": (1,), "lanes": (2,)},
+        })
+        resolve = cpoutil.cpo_mapping.resolve_interface
+
+        def fail_ethernet1(logical_port, port_config):
+            if logical_port == "Ethernet1":
+                raise CpoMappingError("Unable to resolve Ethernet1")
+            return resolve(logical_port, port_config)
+
+        monkeypatch.setattr(cpoutil.cpo_mapping, "resolve_interface", fail_ethernet1)
+        coverage_environment.api.get_transceiver_dom_real_value = mock.Mock(
+            side_effect=[{"temperature": 10.0}, {"temperature": 20.0}])
+        coverage_environment.api.get_elsfp_dom_real_value = mock.Mock(
+            side_effect=[{"temperature": 30.0}, {"temperature": 40.0}])
+
+        result = invoke_coverage(["show", "interface", "dom", "--json"])
+        assert result.exit_code == 0, result.output
+        records = json.loads(result.output)
+        ports = ("Ethernet0", "Ethernet1")
+        assert tuple(records[p]["oe"]["dom"]["temperature"] for p in ports) == (10.0, 20.0)
+        assert tuple(records[p]["els"]["dom"]["temperature"] for p in ports) == (30.0, 40.0)
 
 
 class TestInterfaceElsEepromBank:
@@ -1736,7 +1806,7 @@ class TestInterfaceElsEepromBank:
 
 
 class TestLaneStatusLaserAssociation:
-    """Each displayed OE lane must show the laser the topology associates with it."""
+    """Display OE lanes and selected ELS lasers in separate tables."""
 
     # Laser states chosen so that any wrong pairing changes the displayed state.
     LASER_STATES = {"LaneState1": "Active", "LaneState2": "Inactive", "LaneState3": "Disabled"}
@@ -1765,16 +1835,46 @@ class TestLaneStatusLaserAssociation:
             "lane{:02d}".format(position): laser for position, laser, _ in self.EXPECTED
         }
 
-    def test_table_shows_the_correct_laser_and_state_in_every_row(self, nonuniform):
+    def test_tables_show_oe_lanes_and_each_selected_laser_once(self, nonuniform):
         result = invoke_coverage(["show", "interface", "lane-status", "-p", "Ethernet0"])
         assert result.exit_code == 0, result.output
         rows = [line.split() for line in result.output.splitlines() if line.startswith("Ethernet0")]
         lane_rows = [row for row in rows if "DataPathActivated" in row]
         assert len(lane_rows) == len(self.EXPECTED)
-        for row, (_, laser, state) in zip(lane_rows, self.EXPECTED):
-            # Columns end with: ELS, Laser, ELS Lane State, Shared
-            assert row[-4:] == ["ELS0", str(laser), state, "No"], row
-        assert "per-lane association unavailable" not in result.output
+        assert all(len(row) == 4 for row in lane_rows)  # Interface, Lane N, state
+        laser_rows = [row for row in rows if row[1] == "ELS0"]
+        assert laser_rows == [
+            ["Ethernet0", "ELS0", "0", "Active"],
+            ["Ethernet0", "ELS0", "1", "Inactive"],
+            ["Ethernet0", "ELS0", "2", "Disabled"],
+        ]
+        assert result.output.count("OE datapath state:") == 1
+        assert result.output.count("ELS lane state:") == 1
+        assert "Shared" not in result.output
+        assert "ELS status:" not in result.output
+
+    @pytest.mark.parametrize("json_output", [False, True])
+    @pytest.mark.parametrize("module_status", ["absent", "raises"])
+    def test_module_status_api_is_not_required(self, nonuniform, monkeypatch, json_output, module_status):
+        # A platform can implement lane-state reads without the module aggregate.
+        api = nonuniform.api
+        if module_status == "absent":
+            monkeypatch.delattr(type(api), "get_elsfp_status")
+        else:
+            monkeypatch.setattr(api, "get_elsfp_status", mock.Mock(
+                side_effect=AssertionError("Unexpected ELS module status read")))
+        arguments = ["show", "interface", "lane-status", "-p", "Ethernet0"]
+        if json_output:
+            arguments.append("--json")
+        result = invoke_coverage(arguments)
+        assert result.exit_code == 0, result.output
+        if json_output:
+            record = json.loads(result.output)["Ethernet0"]
+            assert "ELS Status" not in record
+            assert record["ELS Lane State"] == {"lane00": "Active", "lane01": "Inactive", "lane02": "Disabled"}
+        else:
+            assert "ELS lane state:" in result.output
+            assert "Status field" not in result.output
 
     def test_asic_lane_ids_differ_from_lane_positions(self, monkeypatch, coverage_environment):
         data = TestExplicitLaserMapping.nonuniform_topology()
@@ -1799,9 +1899,14 @@ class TestLaneStatusLaserAssociation:
         assert table.exit_code == 0, table.output
         lane_rows = [line.split() for line in table.output.splitlines()
                      if line.startswith("Ethernet0") and "DataPathActivated" in line]
-        assert lane_rows and all(row[-3:] == ["N/A", "N/A", "N/A"] for row in lane_rows)
-        assert "per-lane association unavailable" in table.output
-        assert "0: Active, 1: Inactive" in table.output
+        assert len(lane_rows) == 2
+        assert all(len(row) == 4 for row in lane_rows)
+        laser_rows = [line.split() for line in table.output.splitlines()
+                      if line.startswith("Ethernet0") and "ELS0" in line]
+        assert laser_rows == [
+            ["Ethernet0", "ELS0", "0", "Active"],
+            ["Ethernet0", "ELS0", "1", "Inactive"],
+        ]
 
 
 class TestBreakoutWithoutLaneMapping:
@@ -1848,7 +1953,7 @@ class TestBreakoutWithoutLaneMapping:
         lane_rows = [line.split() for line in table.output.splitlines()
                      if line.startswith("Ethernet") and "DataPathActivated" in line]
         assert [row[0] for row in lane_rows] == ["Ethernet0", "Ethernet1"]
-        assert all(row[-3:] == ["N/A", "N/A", "N/A"] for row in lane_rows)
+        assert all(len(row) == 4 for row in lane_rows)
         assert table.output.count(cpoutil.UNRESOLVED_LASERS) == 2
 
     def test_full_port_on_same_topology_still_resolves_lasers(self, coverage_environment, monkeypatch):
@@ -2373,6 +2478,7 @@ def test_endpoint_lpmode_query_uses_platform_hook(
         coverage_environment, monkeypatch, resource, selected_name, label, low_power):
     endpoints = {name: mock.Mock() for name in ("oe", "elsfp")}
     for name, endpoint in endpoints.items():
+        endpoint.get_presence.return_value = True
         endpoint.get_lpmode.return_value = low_power if name == selected_name else not low_power
         endpoint.get_api.side_effect = AssertionError("CLI must not bypass the endpoint hook")
     cpo = cpoutil.CpoBase(None, endpoints["oe"], endpoints["elsfp"])
@@ -2389,24 +2495,27 @@ def test_endpoint_lpmode_query_uses_platform_hook(
 @pytest.mark.parametrize("resource, selected_name, label", [
     ("oe", "oe", "OE"), ("els", "elsfp", "ELS"),
 ])
-@pytest.mark.parametrize("failure", ["missing", "unimplemented", "hardware", "invalid"])
+@pytest.mark.parametrize("failure", ["missing", "unimplemented", "hardware"])
+@pytest.mark.parametrize("selection", [[], ["0"]])
 def test_endpoint_lpmode_failures_do_not_fall_back_to_api(
-        coverage_environment, monkeypatch, resource, selected_name, label, failure):
-    endpoint = mock.Mock()
+        coverage_environment, monkeypatch, resource, selected_name, label, failure, selection):
+    endpoint = mock.Mock(get_presence=mock.Mock(return_value=True))
     if failure == "missing":
         del endpoint.get_lpmode
     elif failure == "unimplemented":
         endpoint.get_lpmode.side_effect = NotImplementedError()
-    elif failure == "hardware":
-        endpoint.get_lpmode.side_effect = OSError("read failed")
     else:
-        endpoint.get_lpmode.return_value = None
+        endpoint.get_lpmode.side_effect = OSError("read failed")
     endpoint.get_api.side_effect = AssertionError("No API fallback")
     cpo = cpoutil.CpoBase(None, endpoint if selected_name == "oe" else mock.Mock(),
                           endpoint if selected_name == "elsfp" else mock.Mock())
     monkeypatch.setitem(cpoutil.cpo_object_map[resource], resource + "0", cpo)
-    result = invoke_coverage(["show", resource, "lpmode", "0", "--json"])
-    assert result.exit_code != 0
+    result = invoke_coverage(["show", resource, "lpmode", "--json"] + selection)
+    if failure == "hardware" and not selection:
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output)[resource + "0"] is None
+    else:
+        assert result.exit_code == 1, result.output
     assert "Traceback" not in result.output
     if failure in ("missing", "unimplemented"):
         assert label + " get_lpmode is not implemented" in result.output
@@ -2415,17 +2524,600 @@ def test_endpoint_lpmode_failures_do_not_fall_back_to_api(
 
 @pytest.mark.parametrize("resource, endpoint_name", [("oe", "oe"), ("els", "elsfp")])
 @pytest.mark.parametrize("value", [None, 0, 1, "Low Power Mode", "High Power Mode", "False"])
-def test_endpoint_lpmode_rejects_non_boolean_values(
+def test_endpoint_lpmode_handles_non_boolean_values(
         coverage_environment, monkeypatch, resource, endpoint_name, value):
-    endpoint = mock.Mock()
+    endpoint = mock.Mock(get_presence=mock.Mock(return_value=True))
     endpoint.get_lpmode.return_value = value
     endpoint.get_api.side_effect = AssertionError("No API fallback")
     cpo = cpoutil.CpoBase(None, endpoint if endpoint_name == "oe" else mock.Mock(),
                           endpoint if endpoint_name == "elsfp" else mock.Mock())
     monkeypatch.setitem(cpoutil.cpo_object_map[resource], resource + "0", cpo)
     result = invoke_coverage(["show", resource, "lpmode", "0", "--json"])
-    assert result.exit_code != 0
-    assert "get_lpmode returned invalid data" in result.output
-    assert "Traceback" not in result.output
+    if resource == "els":
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output) == {"els0": value}
+    else:
+        assert result.exit_code != 0
+        assert "get_lpmode returned invalid data" in result.output
+        assert "Traceback" not in result.output
     endpoint.get_lpmode.assert_called_once_with()
     endpoint.get_api.assert_not_called()
+
+
+FIRMWARE_INFO = {
+    "Image A Version": "1.2.0",
+    "Image B Version": "1.1.0",
+    "Factory Image Version": "1.0.0",
+    "Running Image": "A",
+    "Committed Image": "A",
+    "Active Firmware": "1.2.0",
+    "Inactive Firmware": "1.1.0",
+}
+
+# FIRMWARE_INFO as `show fwversion --json` reports it, with the images added.
+FIRMWARE_INFO_JSON = {
+    "Image A Version": "1.2.0",
+    "Image B Version": "1.1.0",
+    "Factory Image Version": "1.0.0",
+    "Running Image": "A",
+    "Committed Image": "A",
+    "Active Firmware": "1.2.0",
+    "Active Image": "A",
+    "Inactive Firmware": "1.1.0",
+    "Inactive Image": "B",
+}
+
+
+class FirmwareEndpoint(object):
+    """OE or ELS endpoint double with firmware hooks that record their calls."""
+
+    def __init__(self, blocks=(100, 28)):
+        self.blocks = blocks
+        self.calls = []
+        self.run_firmware = mock.Mock(return_value=True)
+        self.commit_firmware = mock.Mock(return_value=True)
+        self.get_firmware_info = mock.Mock(return_value=dict(FIRMWARE_INFO))
+
+    def _transfer(self, method, file_path):
+        self.calls.append((method, file_path))
+        for block in self.blocks:
+            yield block
+
+    def download_firmware(self, file_path):
+        return self._transfer("download_firmware", file_path)
+
+    def upgrade_firmware(self, file_path):
+        return self._transfer("upgrade_firmware", file_path)
+
+
+TRANSFER_COMMANDS = [
+    ("upgrade", "upgrade_firmware", "Upgrading"),
+    ("download", "download_firmware", "Downloading"),
+]
+ACTION_COMMANDS = [
+    ("run", "run_firmware", "Running"),
+    ("commit", "commit_firmware", "Committing"),
+]
+ENDPOINTS = [("oe", "OE"), ("els", "ELS")]
+
+
+class TestFirmwareCommands:
+    @pytest.fixture
+    def endpoints(self, monkeypatch):
+        """Two OEs and two ELSs, each with its own firmware endpoint double."""
+        endpoints = {
+            name: FirmwareEndpoint() for name in ("oe0", "oe1", "els0", "els1")
+        }
+        monkeypatch.setattr(cpoutil, "cpo_mapping", CpoMapping(CPO_DATA))
+        monkeypatch.setattr(cpoutil, "cpo_object_map", {
+            OPTICAL_ENGINE: {
+                "oe0": cpoutil.CpoBase(None, endpoints["oe0"], endpoints["els0"]),
+                "oe1": cpoutil.CpoBase(None, endpoints["oe1"], endpoints["els1"]),
+            },
+            EXTERNAL_LASER_SOURCE: {
+                "els0": cpoutil.CpoBase(None, endpoints["oe0"], endpoints["els0"]),
+                "els1": cpoutil.CpoBase(None, endpoints["oe1"], endpoints["els1"]),
+            },
+            PORT: {},
+        })
+        monkeypatch.setattr(cpoutil, "initialize_platform", lambda: None)
+        return endpoints
+
+    @pytest.fixture
+    def image(self, tmp_path):
+        path = tmp_path / "fw.bin"
+        path.write_bytes(b"\0" * 128)
+        return str(path)
+
+    @staticmethod
+    def untouched(endpoint):
+        return (endpoint.calls == []
+                and not endpoint.run_firmware.called
+                and not endpoint.commit_firmware.called)
+
+    @pytest.mark.parametrize("command, method, verb", TRANSFER_COMMANDS)
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    @pytest.mark.parametrize("style", ["number", "lower", "upper"])
+    def test_transfer_one(self, endpoints, image, command, method, verb, endpoint, kind, style):
+        selector = {"number": "1", "lower": f"{endpoint}1", "upper": f"{kind}1"}[style]
+        result = invoke_coverage(["firmware", command, endpoint, selector, "--raw", image])
+        assert result.exit_code == 0, result.output
+        assert endpoints[endpoint + "1"].calls == [(method, image)]
+        assert endpoints[endpoint + "0"].calls == []
+        other = "els" if endpoint == "oe" else "oe"
+        assert self.untouched(endpoints[other + "0"]) and self.untouched(endpoints[other + "1"])
+        assert f"{verb} {kind}1 firmware ... OK (128 bytes)" in result.output
+
+    @pytest.mark.parametrize("command, method, verb", TRANSFER_COMMANDS)
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    @pytest.mark.parametrize("selector", ["all", "ALL"])
+    def test_transfer_all(self, endpoints, image, command, method, verb, endpoint, kind, selector):
+        result = invoke_coverage(["firmware", command, endpoint, selector, "--raw", image])
+        assert result.exit_code == 0, result.output
+        assert endpoints[endpoint + "0"].calls == [(method, image)]
+        assert endpoints[endpoint + "1"].calls == [(method, image)]
+        assert result.output.index(kind + "0") < result.output.index(kind + "1")
+
+    @pytest.mark.parametrize("command, method, verb", ACTION_COMMANDS)
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_run_and_commit(self, endpoints, command, method, verb, endpoint, kind):
+        result = invoke_coverage(["firmware", command, endpoint, "0"])
+        assert result.exit_code == 0, result.output
+        getattr(endpoints[endpoint + "0"], method).assert_called_once_with()
+        getattr(endpoints[endpoint + "1"], method).assert_not_called()
+        assert f"{verb} {kind}0 firmware ... OK" in result.output
+
+        result = invoke_coverage(["firmware", command, endpoint, "all"])
+        assert result.exit_code == 0, result.output
+        assert getattr(endpoints[endpoint + "0"], method).call_count == 2
+        getattr(endpoints[endpoint + "1"], method).assert_called_once_with()
+
+    @pytest.mark.parametrize("arguments", [
+        ["upgrade", "els", "7", "--raw"],
+        ["download", "els", "oe0", "--raw"],
+        ["run", "els", "7"],
+        ["commit", "els", "x"],
+        ["upgrade", "oe", "7", "--raw"],
+        ["download", "oe", "els0", "--raw"],
+        ["run", "oe", "7"],
+        ["commit", "oe", "x"],
+    ])
+    def test_invalid_index(self, endpoints, image, arguments):
+        if arguments[-1] == "--raw":
+            arguments = arguments + [image]
+        result = invoke_coverage(["firmware"] + arguments)
+        assert result.exit_code != 0
+        assert f"Invalid {arguments[1]} index" in result.output
+        assert all(self.untouched(endpoint) for endpoint in endpoints.values())
+
+    @pytest.mark.parametrize("command, method", [
+        ("upgrade", "upgrade_firmware"),
+        ("download", "download_firmware"),
+        ("run", "run_firmware"),
+        ("commit", "commit_firmware"),
+    ])
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    @pytest.mark.parametrize("unsupported", ["missing", "not_implemented"])
+    def test_unsupported_platform(self, endpoints, image, monkeypatch, command, method,
+                                  endpoint, kind, unsupported):
+        def not_implemented(*args):
+            raise NotImplementedError()
+
+        def not_implemented_transfer(*args):
+            raise NotImplementedError()
+            yield  # pragma: no cover - a generator hook fails on its first block
+
+        target = endpoints[endpoint + "0"]
+        if unsupported == "missing":
+            monkeypatch.setattr(target, method, None)
+        else:
+            transfer = method in ("download_firmware", "upgrade_firmware")
+            monkeypatch.setattr(target, method, not_implemented_transfer if transfer else not_implemented)
+        arguments = ["firmware", command, endpoint, "0"]
+        if command in ("upgrade", "download"):
+            arguments += ["--raw", image]
+        result = invoke_coverage(arguments)
+        assert result.exit_code != 0
+        assert f"{kind} {method} is not implemented for this platform" in result.output
+        assert "OK" not in result.output
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_transfer_failure_continues_with_remaining_targets(self, endpoints, image, monkeypatch, endpoint, kind):
+        def broken(file_path):
+            yield 64
+            raise RuntimeError("CDB status 0x45")
+
+        monkeypatch.setattr(endpoints[endpoint + "0"], "upgrade_firmware", broken)
+        result = invoke_coverage(["firmware", "upgrade", endpoint, "all", "--raw", image])
+        assert result.exit_code != 0
+        assert f"Upgrading {kind}0 firmware failed: CDB status 0x45" in result.output
+        assert endpoints[endpoint + "1"].calls == [("upgrade_firmware", image)]
+        assert f"{kind} firmware upgrade failed for {kind}0; completed for {kind}1" in result.output
+
+    @pytest.mark.parametrize("command, method, verb", TRANSFER_COMMANDS)
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_interrupted_transfer_is_closed(self, endpoints, image, monkeypatch, command, method, verb,
+                                            endpoint, kind):
+        finished = []
+        transfers = []
+
+        def blocks(file_path):
+            try:
+                yield 64
+                # Not a byte count, so cpoutil fails before the transfer ends.
+                yield "garbage"
+                yield 64
+            finally:
+                finished.append(file_path)
+
+        def transfer(file_path):
+            # Keep the generator alive, as a retained traceback would.
+            transfers.append(blocks(file_path))
+            return transfers[-1]
+
+        monkeypatch.setattr(endpoints[endpoint + "0"], method, transfer)
+        result = invoke_coverage(["firmware", command, endpoint, "0", "--raw", image])
+        assert result.exit_code != 0
+        assert f"{verb} {kind}0 firmware failed" in result.output
+        assert finished == [image]
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    @pytest.mark.parametrize("returned", [False, None])
+    def test_transfer_hook_without_progress_is_a_failure(self, endpoints, image, monkeypatch,
+                                                         endpoint, kind, returned):
+        monkeypatch.setattr(endpoints[endpoint + "0"], "download_firmware", mock.Mock(return_value=returned))
+        result = invoke_coverage(["firmware", "download", endpoint, "0", "--raw", image])
+        assert result.exit_code != 0
+        assert f"Downloading {kind}0 firmware failed" in result.output
+
+    @pytest.mark.parametrize("command, method, verb", ACTION_COMMANDS)
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    @pytest.mark.parametrize("failure", [False, OSError("I2C error"), RuntimeError("CDB status 0x45")])
+    def test_run_and_commit_failures(self, endpoints, command, method, verb, endpoint, kind, failure):
+        hook = getattr(endpoints[endpoint + "0"], method)
+        if isinstance(failure, Exception):
+            hook.side_effect = failure
+        else:
+            hook.return_value = failure
+        result = invoke_coverage(["firmware", command, endpoint, "all"])
+        assert result.exit_code != 0
+        assert not isinstance(result.exception, (OSError, RuntimeError))
+        if isinstance(failure, Exception):
+            assert str(failure) in result.output
+        assert f"failed for {kind}0; completed for {kind}1" in result.output
+        getattr(endpoints[endpoint + "1"], method).assert_called_once_with()
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_operations_are_logged(self, endpoints, image, monkeypatch, endpoint, kind):
+        log = mock.Mock()
+        monkeypatch.setattr(cpoutil, "log", log)
+        result = invoke_coverage(["firmware", "upgrade", endpoint, "0", "--raw", image])
+        assert result.exit_code == 0, result.output
+        log.log_notice.assert_any_call(f"{kind} firmware upgrade started on {kind}0 with fw.bin (128 bytes)")
+        log.log_notice.assert_any_call(f"{kind} firmware upgrade completed on {kind}0")
+
+    @pytest.mark.parametrize("command, method, verb", ACTION_COMMANDS)
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_actions_log_no_image(self, endpoints, monkeypatch, command, method, verb, endpoint, kind):
+        log = mock.Mock()
+        monkeypatch.setattr(cpoutil, "log", log)
+        result = invoke_coverage(["firmware", command, endpoint, "0"])
+        assert result.exit_code == 0, result.output
+        log.log_notice.assert_any_call(f"{kind} firmware {command} started on {kind}0")
+
+    @pytest.mark.parametrize("command, method, verb", TRANSFER_COMMANDS)
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    @pytest.mark.parametrize("interruption", [KeyboardInterrupt, click.Abort])
+    def test_interrupted_operation_is_logged(self, endpoints, image, monkeypatch, command, method, verb,
+                                             endpoint, kind, interruption):
+        log = mock.Mock()
+        monkeypatch.setattr(cpoutil, "log", log)
+        closed = []
+
+        def blocks(file_path):
+            try:
+                yield 64
+                raise interruption()
+            finally:
+                closed.append(file_path)
+
+        monkeypatch.setattr(endpoints[endpoint + "1"], method, blocks)
+        result = invoke_coverage(["firmware", command, endpoint, "all", "--raw", image])
+        assert result.exit_code != 0
+        assert closed == [image]
+        log.log_error.assert_called_once_with(
+            f"{kind} firmware {command} aborted on {kind}1; completed for {kind}0")
+        assert mock.call(f"{kind} firmware {command} completed on {kind}1") not in log.log_notice.call_args_list
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_interrupted_first_target_has_no_completed_list(self, endpoints, monkeypatch, endpoint, kind):
+        log = mock.Mock()
+        monkeypatch.setattr(cpoutil, "log", log)
+        endpoints[endpoint + "0"].run_firmware.side_effect = KeyboardInterrupt
+        result = invoke_coverage(["firmware", "run", endpoint, "all"])
+        assert result.exit_code != 0
+        log.log_error.assert_called_once_with(f"{kind} firmware run aborted on {kind}0")
+        assert not endpoints[endpoint + "1"].run_firmware.called
+
+    @pytest.mark.parametrize("command, method, verb", TRANSFER_COMMANDS + ACTION_COMMANDS)
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_unavailable_target_does_not_stop_the_others(self, endpoints, image, monkeypatch, command, method,
+                                                         verb, endpoint, kind):
+        resource = OPTICAL_ENGINE if endpoint == "oe" else EXTERNAL_LASER_SOURCE
+        monkeypatch.delitem(cpoutil.cpo_object_map[resource], f"{endpoint}0")
+        arguments = ["firmware", command, endpoint, "all"]
+        if command in ("upgrade", "download"):
+            arguments += ["--raw", image]
+        result = invoke_coverage(arguments)
+        assert result.exit_code != 0
+        assert f"Error: No CPO object is available for {kind}0" in result.output
+        assert f"{verb} {kind}1 firmware ... OK" in result.output
+        assert f"{kind} firmware {command} failed for {kind}0; completed for {kind}1" in result.output
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_not_implemented_after_progress_is_a_failure(self, endpoints, image, monkeypatch, endpoint, kind):
+        def blocks(file_path):
+            yield 128
+            raise NotImplementedError("CDB is not supported")
+
+        monkeypatch.setattr(endpoints[endpoint + "0"], "upgrade_firmware", blocks)
+        result = invoke_coverage(["firmware", "upgrade", endpoint, "0", "--raw", image])
+        assert result.exit_code != 0
+        assert f"Upgrading {kind}0 firmware failed after 128 bytes: CDB is not supported" in result.output
+        assert "not implemented for this platform" not in result.output
+
+    @pytest.mark.parametrize("command, method, verb", TRANSFER_COMMANDS + ACTION_COMMANDS)
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_error_text_is_one_line(self, endpoints, image, monkeypatch, command, method, verb, endpoint, kind):
+        log = mock.Mock()
+        monkeypatch.setattr(cpoutil, "log", log)
+
+        error = RuntimeError("CDB download failed. CDB Status: 69\n")
+
+        def blocks(file_path):
+            raise error
+            yield  # pragma: no cover - fails on its first block
+
+        if command in ("upgrade", "download"):
+            monkeypatch.setattr(endpoints[endpoint + "0"], method, blocks)
+            arguments = ["firmware", command, endpoint, "0", "--raw", image]
+        else:
+            getattr(endpoints[endpoint + "0"], method).side_effect = error
+            arguments = ["firmware", command, endpoint, "0"]
+        result = invoke_coverage(arguments)
+        assert result.exit_code != 0
+        assert f"{verb} {kind}0 firmware failed: CDB download failed. CDB Status: 69\nError:" in result.output
+        log.log_error.assert_called_once_with(
+            f"{kind} firmware {command} failed on {kind}0: {verb} {kind}0 firmware failed: "
+            "CDB download failed. CDB Status: 69")
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+    def test_termination_aborts_the_transfer(self, endpoints, image, monkeypatch, endpoint, kind, signum):
+        log = mock.Mock()
+        monkeypatch.setattr(cpoutil, "log", log)
+        dup2 = mock.Mock()
+        monkeypatch.setattr(cpoutil.os, "dup2", dup2)
+        handler = signal.getsignal(signum)
+        closed = []
+
+        def blocks(file_path):
+            try:
+                yield 64
+                # Deliver the signal as the handler cpoutil installed receives it.
+                signal.getsignal(signum)(signum, None)
+                yield 64  # pragma: no cover - the signal stops the transfer
+            finally:
+                closed.append(file_path)
+
+        monkeypatch.setattr(endpoints[endpoint + "0"], "download_firmware", blocks)
+        result = invoke_coverage(["firmware", "download", endpoint, "all", "--raw", image])
+        assert result.exit_code != 0
+        assert closed == [image]
+        log.log_error.assert_called_once_with(f"{kind} firmware download aborted on {kind}0")
+        assert endpoints[endpoint + "1"].calls == []
+        assert signal.getsignal(signum) == handler
+        # The terminal of a lost session is gone: SIGHUP sends the output to /dev/null.
+        if signum == signal.SIGHUP:
+            assert [args[1] for args, _ in dup2.call_args_list] == [1, 2]
+        else:
+            dup2.assert_not_called()
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_later_signals_do_not_interrupt_the_abort(self, endpoints, image, monkeypatch, endpoint, kind):
+        monkeypatch.setattr(cpoutil.os, "dup2", mock.Mock())
+        log = mock.Mock()
+        monkeypatch.setattr(cpoutil, "log", log)
+        aborted = []
+
+        def blocks(file_path):
+            try:
+                yield 64
+                signal.getsignal(signal.SIGHUP)(signal.SIGHUP, None)
+                yield 64  # pragma: no cover - the signal stops the transfer
+            finally:
+                # A lost session sends SIGHUP again, and SIGTERM may follow: both are ignored now.
+                assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+                assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+                aborted.append(file_path)
+
+        monkeypatch.setattr(endpoints[endpoint + "0"], "download_firmware", blocks)
+        result = invoke_coverage(["firmware", "download", endpoint, "0", "--raw", image])
+        assert result.exit_code != 0
+        assert aborted == [image]
+        log.log_error.assert_called_once_with(f"{kind} firmware download aborted on {kind}0")
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+    def test_ignored_signal_stays_ignored(self, endpoints, image, monkeypatch, endpoint, kind, signum):
+        handlers = []
+
+        def blocks(file_path):
+            handlers.append(signal.getsignal(signum))
+            yield 128
+
+        monkeypatch.setattr(endpoints[endpoint + "0"], "download_firmware", blocks)
+        previous = signal.signal(signum, signal.SIG_IGN)
+        try:
+            result = invoke_coverage(["firmware", "download", endpoint, "0", "--raw", image])
+            assert signal.getsignal(signum) == signal.SIG_IGN
+        finally:
+            signal.signal(signum, previous)
+        assert result.exit_code == 0, result.output
+        assert handlers == [signal.SIG_IGN]
+        assert f"Downloading {kind}0 firmware ... OK (128 bytes)" in result.output
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_progress_output_error_does_not_stop_the_transfer(self, endpoints, image, monkeypatch, endpoint, kind):
+        monkeypatch.setattr(click._termui_impl.ProgressBar, "update",
+                            mock.Mock(side_effect=OSError(5, "Input/output error")))
+        result = invoke_coverage(["firmware", "download", endpoint, "0", "--raw", image])
+        assert result.exit_code == 0, result.output
+        assert endpoints[endpoint + "0"].calls == [("download_firmware", image)]
+        assert f"Downloading {kind}0 firmware ... OK (128 bytes)" in result.output
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_upgrade_reports_the_run_and_commit(self, endpoints, image, monkeypatch, endpoint, kind):
+        steps = []
+
+        def upgrade(file_path):
+            yield 100
+            yield 28
+            steps.append("run and commit")
+
+        monkeypatch.setattr(endpoints[endpoint + "0"], "upgrade_firmware", upgrade)
+        result = invoke_coverage(["firmware", "upgrade", endpoint, "0", "--raw", image])
+        assert result.exit_code == 0, result.output
+        assert steps == ["run and commit"]
+        line = f"Upgrading {kind}0 firmware: running and committing the new image ..."
+        assert result.output.index(line) < result.output.index(f"Upgrading {kind}0 firmware ... OK (128 bytes)")
+        result = invoke_coverage(["firmware", "download", endpoint, "0", "--raw", image])
+        assert "running and committing" not in result.output
+
+
+class TestFirmwareVersionCommands:
+    endpoints = TestFirmwareCommands.endpoints
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_show_one(self, endpoints, endpoint, kind):
+        result = invoke_coverage(["show", endpoint, "fwversion", "1"])
+        assert result.exit_code == 0, result.output
+        assert result.output.splitlines() == [
+            f"{kind}1:",
+            "  Image A Version: 1.2.0",
+            "  Image B Version: 1.1.0",
+            "  Factory Image Version: 1.0.0",
+            "  Running Image: A",
+            "  Committed Image: A",
+            "  Active Firmware: 1.2.0 (Image A)",
+            "  Inactive Firmware: 1.1.0 (Image B)",
+        ]
+        endpoints[endpoint + "1"].get_firmware_info.assert_called_once_with()
+        endpoints[endpoint + "0"].get_firmware_info.assert_not_called()
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_show_running_image_b(self, endpoints, endpoint, kind):
+        endpoints[endpoint + "1"].get_firmware_info.return_value = dict(
+            FIRMWARE_INFO, **{"Running Image": "B", "Active Firmware": "1.1.0", "Inactive Firmware": "1.2.0"})
+        result = invoke_coverage(["show", endpoint, "fwversion", "1"])
+        assert result.exit_code == 0, result.output
+        assert "  Active Firmware: 1.1.0 (Image B)\n  Inactive Firmware: 1.2.0 (Image A)\n" in result.output
+        result = invoke_coverage(["show", endpoint, "fwversion", "1", "--json"])
+        info = json.loads(result.output)[f"{endpoint}1"]
+        assert (info["Active Image"], info["Inactive Image"]) == ("B", "A")
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_show_no_running_image(self, endpoints, endpoint, kind):
+        endpoints[endpoint + "1"].get_firmware_info.return_value = dict(
+            FIRMWARE_INFO, **{"Running Image": "N/A", "Active Firmware": "N/A", "Inactive Firmware": "N/A"})
+        result = invoke_coverage(["show", endpoint, "fwversion", "1"])
+        assert result.exit_code == 0, result.output
+        assert "  Active Firmware: N/A\n  Inactive Firmware: N/A\n" in result.output
+        assert "(Image" not in result.output
+        result = invoke_coverage(["show", endpoint, "fwversion", "1", "--json"])
+        info = json.loads(result.output)[f"{endpoint}1"]
+        assert (info["Active Image"], info["Inactive Image"]) == ("N/A", "N/A")
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_show_all(self, endpoints, endpoint, kind):
+        endpoints[endpoint + "1"].get_firmware_info.return_value = {
+            "Active Firmware": "2.1", "Inactive Firmware": "N/A",
+        }
+        result = invoke_coverage(["show", endpoint, "fwversion"])
+        assert result.exit_code == 0, result.output
+        assert result.output.index(f"{kind}0:") < result.output.index(f"{kind}1:")
+        assert result.output.endswith(f"{kind}1:\n  Active Firmware: 2.1\n  Inactive Firmware: N/A\n")
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_show_json(self, endpoints, endpoint, kind):
+        result = invoke_coverage(["show", endpoint, "fwversion", "--json"])
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output) == {f"{endpoint}0": FIRMWARE_INFO_JSON, f"{endpoint}1": FIRMWARE_INFO_JSON}
+        assert list(json.loads(result.output)[f"{endpoint}0"]) == list(FIRMWARE_INFO_JSON)
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    @pytest.mark.parametrize("failure, message", [
+        (RuntimeError("Another firmware operation is in progress"),
+         "Failed to get {kind}0 firmware info: Another firmware operation is in progress"),
+        (OSError("I2C error"), "Failed to get {kind}0 firmware info: {kind} get_firmware_info failed: I2C error"),
+        (NotImplementedError(),
+         "Failed to get {kind}0 firmware info: {kind} get_firmware_info is not implemented for this platform"),
+    ])
+    def test_failure_continues_with_remaining_targets(self, endpoints, endpoint, kind, failure, message):
+        endpoints[endpoint + "0"].get_firmware_info.side_effect = failure
+        result = invoke_coverage(["show", endpoint, "fwversion"])
+        assert result.exit_code != 0
+        assert not isinstance(result.exception, (OSError, RuntimeError, NotImplementedError))
+        assert f"Error: {message.format(kind=kind)}" in result.output
+        assert f"{kind}1:" in result.output
+        assert f"Failed to get {kind} firmware version for {kind}0" in result.output
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_json_with_a_failed_target(self, endpoints, endpoint, kind):
+        endpoints[endpoint + "0"].get_firmware_info.side_effect = RuntimeError("busy")
+        result = invoke_coverage(["show", endpoint, "fwversion", "--json"])
+        assert result.exit_code != 0
+        assert f"Error: Failed to get {kind}0 firmware info: busy" in result.output
+        assert json.loads(result.output[result.output.index("{"):result.output.rindex("}") + 1]) == {
+            f"{endpoint}1": FIRMWARE_INFO_JSON}
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    @pytest.mark.parametrize("returned", [None, "1.0", {}])
+    def test_no_data_is_a_failure(self, endpoints, endpoint, kind, returned):
+        endpoints[endpoint + "0"].get_firmware_info.return_value = returned
+        result = invoke_coverage(["show", endpoint, "fwversion", "0"])
+        assert result.exit_code != 0
+        assert f"{kind} get_firmware_info returned no data" in result.output
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_missing_endpoint(self, endpoints, monkeypatch, endpoint, kind):
+        attribute = "oe" if endpoint == "oe" else "elsfp"
+        cpo = cpoutil.cpo_object_map[OPTICAL_ENGINE if endpoint == "oe" else EXTERNAL_LASER_SOURCE][f"{endpoint}0"]
+        monkeypatch.setattr(cpo, attribute, None)
+        result = invoke_coverage(["show", endpoint, "fwversion", "0"])
+        assert result.exit_code != 0
+        assert f"{kind}0 endpoint is unavailable" in result.output
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_unavailable_target_does_not_stop_the_others(self, endpoints, monkeypatch, endpoint, kind):
+        resource = OPTICAL_ENGINE if endpoint == "oe" else EXTERNAL_LASER_SOURCE
+        monkeypatch.delitem(cpoutil.cpo_object_map[resource], f"{endpoint}0")
+        result = invoke_coverage(["show", endpoint, "fwversion", "--json"])
+        assert result.exit_code != 0
+        assert f"Error: Failed to get {kind}0 firmware info: No CPO object is available for {kind}0" in result.output
+        assert json.loads(result.output[result.output.index("{"):result.output.rindex("}") + 1]) == {
+            f"{endpoint}1": FIRMWARE_INFO_JSON}
+
+    @pytest.mark.parametrize("endpoint, kind", ENDPOINTS)
+    def test_error_text_is_one_line(self, endpoints, endpoint, kind):
+        endpoints[endpoint + "0"].get_firmware_info.side_effect = RuntimeError("CDB status 0x45\n")
+        result = invoke_coverage(["show", endpoint, "fwversion", "0"])
+        assert result.exit_code != 0
+        assert f"Error: Failed to get {kind}0 firmware info: CDB status 0x45\nError:" in result.output
+
+    @pytest.mark.parametrize("endpoint", ["oe", "els"])
+    @pytest.mark.parametrize("index", ["7", "all"])
+    def test_invalid_index(self, endpoints, endpoint, index):
+        result = invoke_coverage(["show", endpoint, "fwversion", index])
+        assert result.exit_code != 0
+        assert f"Invalid {endpoint} index" in result.output
