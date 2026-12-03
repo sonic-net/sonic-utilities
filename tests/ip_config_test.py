@@ -550,6 +550,7 @@ class TestConfigIP(object):
             print(result.exit_code, result.output)
             assert result.exit_code != 0
             assert error in result.output
+            assert db.cfgdb.get_entry('VLAN_INTERFACE', 'Vlan1000').get('vrf_name') == 'Vrf1'
             assert ('Vlan1000', '192.168.0.1/21') in db.cfgdb.get_table('VLAN_INTERFACE')
 
     def test_vrf_del_reports_all_dhcp_relay_problems(self):
@@ -579,8 +580,6 @@ class TestConfigIP(object):
                 "config dhcpv4_relay del Vlan2000 --server-vrf\n") in result.output
         assert 'Vrf1' in db.cfgdb.get_table('VRF')
         assert ('Vlan1000', '192.168.0.1/21') in db.cfgdb.get_table('VLAN_INTERFACE')
-
-        db.cfgdb.set_entry('DHCPV4_RELAY', 'Vlan2000', None)
 
     def test_remove_loopback_used_as_dhcpv4_relay_source_interface(self):
         db = Db()
@@ -619,8 +618,6 @@ class TestConfigIP(object):
         dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db.cfgdb, 'Loopback1', 'interface_ip',
                                                       ipaddress.ip_interface('10.10.10.10/32'))
         ctx.fail.assert_not_called()
-
-        db.cfgdb.set_entry('DHCPV4_RELAY', 'Vlan1000', None)
 
     def test_vnet_del_vlan_with_dhcp_servers(self):
         runner = CliRunner()
