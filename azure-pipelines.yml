@@ -1,10 +1,10 @@
-# Starter pipeline
-# Start with a minimal pipeline that you can customize to build and deploy your code.
-# Add steps that build, run tests, deploy, and more:
-# https://aka.ms/yaml
-
-trigger:
-- master
+# One-off dependency validation for sonic-utilities #4938.
+trigger: none
+pr:
+  branches:
+    include:
+      - master
+  drafts: true
 
 resources:
   repositories:
@@ -15,10 +15,7 @@ resources:
 
 variables:
   - name: BUILD_BRANCH
-    ${{ if eq(variables['Build.Reason'], 'PullRequest') }}:
-      value: $(System.PullRequest.TargetBranch)
-    ${{ else }}:
-      value: $(Build.SourceBranchName)
+    value: master
 
 stages:
 - stage: Pretest
@@ -58,22 +55,14 @@ stages:
         sudo apt-get install -y python3-protobuf
       displayName: "Install dependencies"
 
-    - script: |
-        sourceBranch=$(Build.SourceBranchName)
-        if [[ "$(Build.Reason)" == "PullRequest" ]];then
-          sourceBranch=$(System.PullRequest.TargetBranch)
-        fi
-        echo "Download artifact branch: $sourceBranch"
-        echo "##vso[task.setvariable variable=sourceBranch]$sourceBranch"
-      displayName: "Get correct artifact downloading branch"
     - task: DownloadPipelineArtifact@2
       inputs:
         source: specific
         project: build
-        pipeline: 142
+        pipeline: 1
         artifact: sonic-buildimage.vs
-        runVersion: 'latestFromBranch'
-        runBranch: 'refs/heads/$(sourceBranch)'
+        runVersion: specific
+        runId: '1289963'
         patterns: |
           target/debs/trixie/libnl-3-200_*.deb
           target/debs/trixie/libnl-genl-3-200_*.deb
@@ -81,13 +70,15 @@ stages:
           target/debs/trixie/libnl-nf-3-200_*.deb
           target/debs/trixie/libyang3_*.deb
           target/debs/trixie/python3-libyang_*.deb
+          target/debs/trixie/libswsscommon_1.0.0_amd64.deb
+          target/debs/trixie/python3-swsscommon_1.0.0_amd64.deb
           target/python-wheels/trixie/swsssdk-2.0.1-py3-none-any.whl
           target/python-wheels/trixie/sonic_py_common-1.0-py3-none-any.whl
           target/python-wheels/trixie/sonic_yang_mgmt-1.0-py3-none-any.whl
           target/python-wheels/trixie/sonic_yang_models-1.0-py3-none-any.whl
           target/python-wheels/trixie/sonic_config_engine-1.0-py3-none-any.whl
           target/python-wheels/trixie/sonic_platform_common-1.0-py3-none-any.whl
-      displayName: "Download artifacts from latest sonic-buildimage build"
+      displayName: "Download VS packages from #30803 build 1289963"
 
     - script: |
         set -xe
@@ -101,21 +92,11 @@ stages:
       workingDirectory: $(Pipeline.Workspace)/target/debs/trixie/
       displayName: 'Install Debian dependencies'
 
-    - task: DownloadPipelineArtifact@2
-      inputs:
-        source: specific
-        project: build
-        pipeline: 9
-        artifact: sonic-swss-common-trixie
-        runVersion: 'latestFromBranch'
-        runBranch: 'refs/heads/$(sourceBranch)'
-      displayName: "Download sonic swss common deb packages"
-
     - script: |
         set -xe
         sudo dpkg -i libswsscommon_1.0.0_amd64.deb
         sudo dpkg -i python3-swsscommon_1.0.0_amd64.deb
-      workingDirectory: $(Pipeline.Workspace)/
+      workingDirectory: $(Pipeline.Workspace)/target/debs/trixie/
       displayName: 'Install swss-common dependencies'
 
 
@@ -241,23 +222,14 @@ stages:
         sudo apt-get install -y python3-protobuf
       displayName: "Install dependencies"
 
-    - script: |
-        sourceBranch=$(Build.SourceBranchName)
-        if [[ "$(Build.Reason)" == "PullRequest" ]];then
-          sourceBranch=$(System.PullRequest.TargetBranch)
-        fi
-        echo "Download artifact branch: $sourceBranch"
-        echo "##vso[task.setvariable variable=sourceBranch]$sourceBranch"
-      displayName: "Get correct artifact downloading branch"
-
     - task: DownloadPipelineArtifact@2
       inputs:
         source: specific
         project: build
-        pipeline: 142
+        pipeline: 1
         artifact: sonic-buildimage.vs
-        runVersion: 'latestFromBranch'
-        runBranch: 'refs/heads/$(sourceBranch)'
+        runVersion: specific
+        runId: '1289963'
         patterns: |
           target/debs/trixie/libnl-3-200_*.deb
           target/debs/trixie/libnl-genl-3-200_*.deb
@@ -265,13 +237,15 @@ stages:
           target/debs/trixie/libnl-nf-3-200_*.deb
           target/debs/trixie/libyang3_*.deb
           target/debs/trixie/python3-libyang_*.deb
+          target/debs/trixie/libswsscommon_1.0.0_amd64.deb
+          target/debs/trixie/python3-swsscommon_1.0.0_amd64.deb
           target/python-wheels/trixie/swsssdk-2.0.1-py3-none-any.whl
           target/python-wheels/trixie/sonic_py_common-1.0-py3-none-any.whl
           target/python-wheels/trixie/sonic_yang_mgmt-1.0-py3-none-any.whl
           target/python-wheels/trixie/sonic_yang_models-1.0-py3-none-any.whl
           target/python-wheels/trixie/sonic_config_engine-1.0-py3-none-any.whl
           target/python-wheels/trixie/sonic_platform_common-1.0-py3-none-any.whl
-      displayName: "Download artifacts from latest sonic-buildimage build"
+      displayName: "Download VS packages from #30803 build 1289963"
 
     - script: |
         set -xe
@@ -285,21 +259,11 @@ stages:
       workingDirectory: $(Pipeline.Workspace)/target/debs/trixie/
       displayName: 'Install Debian dependencies'
 
-    - task: DownloadPipelineArtifact@2
-      inputs:
-        source: specific
-        project: build
-        pipeline: 9
-        artifact: sonic-swss-common-trixie
-        runVersion: 'latestFromBranch'
-        runBranch: 'refs/heads/$(sourceBranch)'
-      displayName: "Download sonic swss common deb packages"
-
     - script: |
         set -xe
         sudo dpkg -i libswsscommon_1.0.0_amd64.deb
         sudo dpkg -i python3-swsscommon_1.0.0_amd64.deb
-      workingDirectory: $(Pipeline.Workspace)/
+      workingDirectory: $(Pipeline.Workspace)/target/debs/trixie/
       displayName: 'Install swss-common dependencies'
 
     - task: DownloadPipelineArtifact@2
