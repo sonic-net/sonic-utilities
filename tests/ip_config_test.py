@@ -502,7 +502,7 @@ class TestConfigIP(object):
             assert mock_run_command.call_count == 0
             assert ('Vlan1000', ip) in db.cfgdb.get_table('VLAN_INTERFACE')
 
-        # DHCP_RELAY servers do not need the IP
+        # SONiC DHCPv6 relay servers (DHCP_RELAY) do not need an IPv6 address
         vlan.pop('dhcpv6_servers')
         db.cfgdb.set_entry('VLAN', 'Vlan1000', vlan)
         assert db.cfgdb.get_entry('DHCP_RELAY', 'Vlan1000')
@@ -512,13 +512,23 @@ class TestConfigIP(object):
         assert result.exit_code == 0
         assert ('Vlan1000', 'fc02:1000::1/64') not in db.cfgdb.get_table('VLAN_INTERFACE')
 
-        # Another IPv4 address keeps the DHCPv4 servers valid
+        # Another IPv4 address keeps the legacy DHCPv4 servers valid
         db.cfgdb.set_entry('VLAN_INTERFACE', ('Vlan1000', '10.0.0.1/24'), {"NULL": "NULL"})
         with mock.patch('utilities_common.cli.run_command'):
             result = runner.invoke(remove, ["Vlan1000", "192.168.0.1/21"], obj=obj)
         print(result.exit_code, result.output)
         assert result.exit_code == 0
         assert ('Vlan1000', '192.168.0.1/21') not in db.cfgdb.get_table('VLAN_INTERFACE')
+
+        # SONiC DHCPv4 relay servers (DHCPV4_RELAY) do not need an IPv4 address
+        vlan.pop('dhcp_servers')
+        db.cfgdb.set_entry('VLAN', 'Vlan1000', vlan)
+        db.cfgdb.set_entry('DHCPV4_RELAY', 'Vlan1000', {'dhcpv4_servers': ['192.0.2.1']})
+        with mock.patch('utilities_common.cli.run_command'):
+            result = runner.invoke(remove, ["Vlan1000", "10.0.0.1/24"], obj=obj)
+        print(result.exit_code, result.output)
+        assert result.exit_code == 0
+        assert ('Vlan1000', '10.0.0.1/24') not in db.cfgdb.get_table('VLAN_INTERFACE')
 
     def test_vrf_bind_unbind_del_vlan_with_dhcp_servers(self):
         runner = CliRunner()
