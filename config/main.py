@@ -7514,9 +7514,9 @@ def bind(ctx, interface_name, vrf_name):
             if (config_db.get_entry(table_name, interface_name).get('vrf_name') == vrf_name):
                 return
 
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_vrf_bind')
     # Clean ip addresses if interface configured
     interface_addresses = get_interface_ipaddresses(config_db, interface_name)
-    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_vrf_bind')
     for ip_address in interface_addresses:
         remove_router_interface_ip_address(config_db, interface_name, ip_address)
     if table_name == "VLAN_SUB_INTERFACE":
