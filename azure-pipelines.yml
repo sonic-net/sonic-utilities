@@ -162,8 +162,10 @@ stages:
     - script: |
         pip3 install ".[testing]"
         pip3 uninstall --yes sonic-utilities
-        pytest
+        mkdir -p "$GCOV_PREFIX" && pytest
       displayName: 'Test Python 3'
+      env:
+        GCOV_PREFIX: /tmp/sonic-utilities-gcov-$(Build.BuildId)
 
     - task: PublishTestResults@2
       inputs:
