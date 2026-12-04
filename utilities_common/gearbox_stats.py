@@ -41,10 +41,14 @@ def load_gearbox_baseline(namespace):
         baseline = saved.get(GEARBOX_CACHE_KEY, {}).get(namespace or '', {})
         if not isinstance(baseline, dict) or any(not isinstance(v, dict) for v in baseline.values()):
             raise ValueError('Expected gearbox counter dictionaries')
+        for counters in baseline.values():
+            for name in FEC_COUNTERS:
+                if name in counters:
+                    int(counters[name])
         return baseline
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError, AttributeError) as e:
+    except (OSError, ValueError, AttributeError, TypeError) as e:
         print('Warning: failed to read gearbox counter baseline: {}'.format(e), file=sys.stderr)
         return {}
 
@@ -55,8 +59,13 @@ def subtract_gearbox_baseline(counters, baseline):
     for name in FEC_COUNTERS:
         if name not in counters or name not in baseline:
             continue
-        current, previous = int(counters[name]), int(baseline[name])
-        result[name] = str(current - previous if current >= previous else current)
+        try:
+            current, previous = int(counters[name]), int(baseline[name])
+        except (ValueError, TypeError):
+            continue
+        if current < previous:
+            baseline[name] = '0'
+        result[name] = str(current - int(baseline[name]))
     return result
 
 

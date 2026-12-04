@@ -478,18 +478,49 @@ class InterfaceFecStats(object):
             traceback.print_exc()
 
 def main(args):
-    """Display gearbox status and FEC counters in the selected ASIC namespace."""
+    """Display gearbox PHY status, interface status, and FEC counters.
+
+    On multi-ASIC platforms the -n/--namespace option selects a single ASIC.
+    When omitted on a multi-ASIC system, the command runs against every ASIC.
+    On single-ASIC systems it may be omitted.
+
+    Usage:
+        gearboxutil [-n NAMESPACE] {phys|interfaces} {status|fec-stats|fec-histogram} [PORT]
+
+    Examples:
+        # Show PHY status for asic0
+        gearboxutil -n asic0 phys status
+
+        # Show gearbox interface status for asic0
+        gearboxutil -n asic0 interfaces status
+
+        # Show FEC statistics for a specific port on asic1
+        gearboxutil -n asic1 interfaces fec-stats Ethernet996
+
+        # Show FEC histogram for a specific port on asic1
+        gearboxutil -n asic1 interfaces fec-histogram Ethernet996
+
+        # All ASICs (namespace omitted on multi-ASIC system)
+        gearboxutil phys status
+        gearboxutil interfaces fec-stats Ethernet0
+
+        # Single-ASIC system (namespace not required)
+        gearboxutil phys status
+        gearboxutil interfaces fec-stats Ethernet0
+    """
     parser = argparse.ArgumentParser(
         description=main.__doc__,
         epilog=("Examples:\n"
                 "  gearboxutil -n asic1 interfaces fec-stats Ethernet996\n"
                 "  gearboxutil interfaces fec-histogram Ethernet996 -n asic1\n"
                 "  gearboxutil -n asic0 interfaces status\n"
-                "  gearboxutil -n asic0 phys status"),
+                "  gearboxutil -n asic0 phys status\n"
+                "  gearboxutil phys status          (all ASICs when no -n given)\n"
+                "  gearboxutil interfaces fec-stats Ethernet0"),
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
         "-n", "--namespace",
-        help="ASIC namespace, e.g. asic0 or asic1; required on multi-ASIC systems")
+        help="ASIC namespace, e.g. asic0 or asic1; when omitted on multi-ASIC systems, runs against all ASICs")
     parser.add_argument("group", choices=("phys", "interfaces"))
     parser.add_argument("command", choices=("status", "fec-stats", "fec-histogram"))
     parser.add_argument("port_name", nargs="?", help="Optional Ethernet port for FEC commands")
@@ -502,25 +533,27 @@ def main(args):
 
     if options.namespace is None:
         if multi_asic.is_multi_asic():
-            parser.error("-n/--namespace is required on multi-ASIC systems")
-        namespace = ""
+            target_namespaces = [ns for ns in multi_asic.get_namespace_list() if ns]
+        else:
+            target_namespaces = [""]
     else:
         namespaces = multi_asic.get_namespace_list()
         if options.namespace not in namespaces:
             available = ", ".join(ns for ns in namespaces if ns) or "default"
             parser.error(f"Unknown namespace '{options.namespace}'; available: {available}")
-        namespace = options.namespace
+        target_namespaces = [options.namespace]
 
     # Named ASIC connections require database_global.json to be initialized.
     load_db_config()
 
-    if options.group == "phys":
-        PhyStatus(namespace=namespace)
-    elif options.command == "status":
-        InterfaceStatus(namespace=namespace)
-    else:
-        display_type = "stats" if options.command == "fec-stats" else "histogram"
-        InterfaceFecStats(options.port_name, display_type=display_type, namespace=namespace)
+    for namespace in target_namespaces:
+        if options.group == "phys":
+            PhyStatus(namespace=namespace)
+        elif options.command == "status":
+            InterfaceStatus(namespace=namespace)
+        else:
+            display_type = "stats" if options.command == "fec-stats" else "histogram"
+            InterfaceFecStats(options.port_name, display_type=display_type, namespace=namespace)
     return 0
 
 
