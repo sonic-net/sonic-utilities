@@ -7,21 +7,33 @@ from pathlib import Path
 REDIS_ENDPOINT_POLICY = Path("/run/redis-auth/local.json")
 
 
-def redis_socket_is_protected(db_name, namespace=""):
+def redis_socket_is_protected(db_name, namespace="", *, strict_policy=False):
     """Select the transport using the nonsecret policy published at startup.
 
-    A missing or malformed policy leaves callers on their legacy TCP path.
+    With strict policy, reject malformed data and treat unreadable policy as absent.
     """
     try:
         policy = json.loads(REDIS_ENDPOINT_POLICY.read_text(encoding="utf-8"))
-    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+    except FileNotFoundError:
+        return False
+    except OSError:
+        if strict_policy:
+            return False
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        if strict_policy:
+            raise
         return False
     if isinstance(policy, dict):
         policy = [policy]
-    if not isinstance(policy, list) or not policy or any(
+    if not isinstance(policy, list) or any(
         not isinstance(entry, dict) or not isinstance(entry.get("unix_socket"), str)
         or not entry["unix_socket"] for entry in policy
     ):
+        if strict_policy:
+            raise ValueError("Invalid Redis endpoint policy")
+        return False
+    if not policy:
         return False
 
     from swsscommon.swsscommon import SonicDBConfig

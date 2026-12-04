@@ -23,7 +23,9 @@ try:
         console_connect,
         get_target_line,
         initialize_console_runtime,
+        open_console_db,
         require_root,
+        refresh_console_state,
         send_mirror_message,
         validate_mirror_timeout_duration,
     )
@@ -32,10 +34,22 @@ except ImportError as e:
 
 
 @click.group()
-@clicommon.pass_db
-def consutil(db):
+@click.pass_context
+def consutil(ctx):
     """consutil - Command-line utility for interacting with switches via console device"""
-    initialize_console_runtime(db)
+    if ctx.invoked_subcommand == 'refresh-state':
+        require_root()
+    if ctx.obj is None:
+        ctx.obj = open_console_db()
+    initialize_console_runtime(ctx.obj)
+
+
+@consutil.command('refresh-state', hidden=True)
+@clicommon.pass_db
+@click.argument('line')
+def refresh_state(db, line):
+    """Refresh the ownership cache of one configured console line."""
+    refresh_console_state(db, line)
 
 
 # 'show' subcommand
