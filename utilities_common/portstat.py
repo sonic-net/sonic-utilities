@@ -212,7 +212,8 @@ def is_non_zero(value):
 
 
 class Portstat(object):
-    # Set by get_cnstat() when COUNTERS_PORT_NAME_MAP has entries, so a port
+    # Set when the port list read from the DB (COUNTERS_PORT_NAME_MAP, or
+    # LINECARD_PORT_STAT_TABLE on a supervisor) has entries, so a port
     # skipped by intf_list is not reported as an empty map.
     port_name_map_found = False
 
@@ -280,6 +281,7 @@ class Portstat(object):
         if len(linecard_names) != lc_count:
             print("Not all linecards have published their counter values.")
             return
+        self.port_name_map_found = True
 
         # Create the dictornaries to store the counter values
         cnstat_dict = OrderedDict()
@@ -288,6 +290,9 @@ class Portstat(object):
 
         # Get the counter values from CHASSIS_STATE_DB
         for key in linecard_port_aliases:
+            port_alias = key.split("|")[-1]
+            if self.intf_list and port_alias not in self.intf_list:
+                continue
             rx_ok = self.db.get(self.db.CHASSIS_STATE_DB, key, "rx_ok")
             rx_bps = self.db.get(self.db.CHASSIS_STATE_DB, key, "rx_bps")
             rx_pps = self.db.get(self.db.CHASSIS_STATE_DB, key, "rx_pps")
@@ -309,7 +314,6 @@ class Portstat(object):
             fec_flr_predicted = self.db.get(self.db.CHASSIS_STATE_DB, key, "fec_flr_predicted")
             fec_flr_r_squared = self.db.get(self.db.CHASSIS_STATE_DB, key, "fec_flr_r_squared")
             fec_max_t = self.db.get(self.db.CHASSIS_STATE_DB, key, "fec_max_t")
-            port_alias = key.split("|")[-1]
             cnstat_dict[port_alias] = NStats._make([rx_ok, rx_err, rx_drop, rx_ovr, tx_ok, tx_err, tx_drop, tx_ovr] +
                                                    [STATUS_NA] * (len(NStats._fields) - 8))._asdict()
             ratestat_dict[port_alias] = RateStats._make([rx_bps, rx_pps, rx_util, tx_bps,

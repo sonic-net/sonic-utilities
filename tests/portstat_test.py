@@ -1113,6 +1113,30 @@ class TestPortStat(object):
         assert set(cnstat_cached) - {'time'} >= self.MOCK_PORTS
         remove_tmp_cnstat_file()
 
+    @pytest.mark.parametrize('argv, expected_ports', [
+        (['portstat', '-i', 'Ethernet1/1'], {'Ethernet1/1'}),
+        (['portstat'], {'Ethernet1/1', 'Ethernet2/1', 'Ethernet11/1', 'Ethernet12/1'}),
+    ])
+    def test_portstat_on_sup_reads_only_requested_linecard_ports(self, argv, expected_ports):
+        # On a chassis supervisor the counters come from LINECARD_PORT_STAT_TABLE
+        # in CHASSIS_STATE_DB, so -i must narrow those reads too.
+        remove_tmp_cnstat_file()
+        import utilities_common.portstat as portstat_lib
+        portstat_script = self._load_portstat_script()
+        real_get = portstat_lib.SonicV2Connector.get
+        with mock.patch('sonic_py_common.device_info.is_supervisor', return_value=True), \
+                mock.patch('sonic_py_common.device_info.is_voq_chassis', return_value=True), \
+                mock.patch.object(portstat_lib.SonicV2Connector, 'delete_all_by_pattern'), \
+                mock.patch.object(portstat_lib.SonicV2Connector, 'get', autospec=True,
+                                  side_effect=real_get) as db_get, \
+                mock.patch.object(portstat_script.time, 'sleep'), \
+                mock.patch('sys.argv', argv):
+            portstat_script.main()
+        prefix = 'LINECARD_PORT_STAT_TABLE|'
+        ports_read = {call.args[2][len(prefix):] for call in db_get.call_args_list
+                      if call.args[2].startswith(prefix) and call.args[3] == 'rx_ok'}
+        assert ports_read == expected_ports
+
     def test_show_intf_counters_fec_histogram_port_not_in_counters_map(self):
         # COUNTERS_PORT_NAME_MAP is populated but has no entry for the port:
         # report the port as not found, not the map as empty.
