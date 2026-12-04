@@ -5,6 +5,7 @@ from swsscommon import swsscommon
 
 from sonic_py_common import multi_asic
 from utilities_common.multi_asic import multi_asic_click_option_namespace
+from utilities_common.redis_protection import redis_socket_is_protected
 
 
 TASK_STATS_QUERY_CHANNEL = "ORCH_TASK_STATS_QUERY"
@@ -20,9 +21,10 @@ def _send_clear(namespace):
     # namespace's APPL_DB ('' for the default/single-ASIC DB).
     if namespace and not swsscommon.SonicDBConfig.isGlobalInit():
         swsscommon.SonicDBConfig.initializeGlobalConfig()
-    db = swsscommon.DBConnector(
-        "APPL_DB", REDIS_TIMEOUT_MSECS,
-        False, namespace, True)
+    if redis_socket_is_protected("APPL_DB", namespace):
+        db = swsscommon.DBConnector("APPL_DB", REDIS_TIMEOUT_MSECS, False, namespace, True)
+    else:
+        db = swsscommon.DBConnector("APPL_DB", REDIS_TIMEOUT_MSECS, True, namespace)
     producer = swsscommon.NotificationProducer(db, TASK_STATS_QUERY_CHANNEL)
     consumer = swsscommon.NotificationConsumer(db, TASK_STATS_REPLY_CHANNEL)
 

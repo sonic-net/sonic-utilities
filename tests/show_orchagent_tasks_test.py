@@ -12,6 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 from show import orchagent as show_orchagent
+from utilities_common import redis_protection
 
 
 SAMPLE_REPLY_FVS = [
@@ -89,6 +90,16 @@ def test_ordinary_protected_tasks_runs_only_the_named_display(fake_swsscommon, n
     fake_swsscommon.DBConnector.assert_not_called()
 
 
+def test_root_protected_tasks_connects_directly_without_sudo(fake_swsscommon):
+    with mock.patch.object(show_orchagent, "redis_socket_is_protected", return_value=True), \
+         mock.patch.object(show_orchagent.subprocess, "call", return_value=0) as run:
+        result = CliRunner().invoke(show_orchagent.orchagent, ["tasks"])
+    assert result.exit_code == 0, result.output
+    run.assert_not_called()
+    assert "RouteOrch" in result.output
+    fake_swsscommon.DBConnector.assert_called_once_with("APPL_DB", 0, False, "", True)
+
+
 def test_ordinary_tasks_does_not_connect_if_sudo_cannot_start(fake_swsscommon):
     with mock.patch.object(show_orchagent.os, "geteuid", return_value=65534), \
          mock.patch.object(show_orchagent, "redis_socket_is_protected", return_value=True), \
@@ -99,7 +110,16 @@ def test_ordinary_tasks_does_not_connect_if_sudo_cannot_start(fake_swsscommon):
 
 
 @pytest.mark.parametrize("namespace", [None, "asic0"])
-def test_ordinary_legacy_tasks_connects_directly_without_sudo(fake_swsscommon, namespace):
+@pytest.mark.parametrize("policy", [None, '{"unix_socket":'], ids=["missing-policy", "malformed-policy"])
+def test_ordinary_legacy_tasks_connects_directly_without_sudo(
+    fake_swsscommon, namespace, policy, tmp_path, monkeypatch
+):
+    policy_path = tmp_path / "local.json"
+    if policy is not None:
+        policy_path.write_text(policy, encoding="utf-8")
+    monkeypatch.setattr(redis_protection, "REDIS_ENDPOINT_POLICY", policy_path)
+    monkeypatch.setattr(show_orchagent, "redis_socket_is_protected", redis_protection.redis_socket_is_protected)
+
     args = ["tasks"] + (["--namespace", namespace] if namespace else [])
     with mock.patch.object(show_orchagent.os, "geteuid", return_value=65534), \
          mock.patch.object(show_orchagent.multi_asic, "is_multi_asic", return_value=bool(namespace)), \
