@@ -301,6 +301,7 @@ def cli(ctx):
             return
     ctx.obj = Db(use_tcp=not cli_uses_unix_socket())
 
+
 # Add groups from other modules
 cli.add_command(show_acl.acl)
 cli.add_command(chassis_modules.chassis)
