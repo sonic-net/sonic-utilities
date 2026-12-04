@@ -296,10 +296,10 @@ def cli(ctx):
     load_db_config()
     if ctx.invoked_subcommand:
         command = ctx.command.get_command(ctx, ctx.invoked_subcommand)
-        if command in (show_acl.acl, muxcable.muxcable):
+        # These groups open their own connections after selecting the endpoint.
+        if command in (show_acl.acl, muxcable.muxcable, orchagent.orchagent):
             return
     ctx.obj = Db(use_tcp=not cli_uses_unix_socket())
-
 
 # Add groups from other modules
 cli.add_command(show_acl.acl)

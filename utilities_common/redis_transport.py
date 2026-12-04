@@ -2,7 +2,13 @@
 
 import os
 
-from utilities_common.redis_protection import REDIS_ENDPOINT_POLICY, redis_socket_is_protected
+from utilities_common.redis_protection import REDIS_ENDPOINT_POLICY
+from utilities_common.redis_protection import redis_socket_is_protected as _redis_socket_is_protected
+
+
+def redis_socket_is_protected(db_name, namespace=""):
+    """Select a protected endpoint, surfacing malformed startup policy."""
+    return _redis_socket_is_protected(db_name, namespace, strict_policy=True)
 
 
 def redis_front_end_namespaces():
