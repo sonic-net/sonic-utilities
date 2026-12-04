@@ -1302,9 +1302,9 @@ def reset_mgmt_interface_if_usb_not_running():
 
     click.echo("Reset USB-based mgmt interface for re-negotiation")
     try:
-        subprocess.run(["ip", "link", "set", iface, "down"], check=True)
+        subprocess.run(["ifdown", "--force", iface], check=True)
         time.sleep(1.0)
-        subprocess.run(["ip", "link", "set", iface, "up"], check=True)
+        subprocess.run(["ifup", iface], check=True)
     except (subprocess.CalledProcessError, OSError) as err:
         log.log_warning("USB mgmt interface reset failed for {}: {}".format(iface, err))
 
