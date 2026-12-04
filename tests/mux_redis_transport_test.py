@@ -39,6 +39,13 @@ def test_missing_runtime_policy_preserves_legacy_without_database_lookup(tmp_pat
     assert not redis_protection.redis_socket_is_protected('APPL_DB', 'asic0')
 
 
+@pytest.mark.parametrize('error', [PermissionError, OSError])
+def test_runtime_policy_read_error_preserves_legacy(monkeypatch, error):
+    policy = SimpleNamespace(read_text=Mock(side_effect=error))
+    monkeypatch.setattr(redis_protection, 'REDIS_ENDPOINT_POLICY', policy)
+    assert not redis_protection.redis_socket_is_protected('APPL_DB', 'asic0')
+
+
 def test_runtime_policy_selects_only_the_matching_namespace_socket(tmp_path, monkeypatch):
     policy = tmp_path / 'local.json'
     policy.write_text('[{"unix_socket": "/run/redis/asic0.sock"}]')

@@ -10,9 +10,10 @@ REDIS_ENDPOINT_POLICY = Path("/run/redis-auth/local.json")
 def redis_socket_is_protected(db_name, namespace=""):
     """Select the transport using the nonsecret policy published at startup."""
     try:
-        policy = json.loads(REDIS_ENDPOINT_POLICY.read_text())
-    except FileNotFoundError:
+        policy_text = REDIS_ENDPOINT_POLICY.read_text()
+    except OSError:
         return False
+    policy = json.loads(policy_text)
     if isinstance(policy, dict):
         policy = [policy]
     if not isinstance(policy, list) or any(
