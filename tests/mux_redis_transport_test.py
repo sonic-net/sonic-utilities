@@ -11,6 +11,25 @@ import pytest
 from utilities_common import redis_protection, redis_transport
 
 
+@pytest.mark.parametrize("protected, override, expected", [
+    (False, None, False),
+    (True, None, True),
+    (False, "unix", True),
+    (True, "tcp", False),
+])
+def test_cli_transport_uses_runtime_policy_unless_explicitly_selected(
+        tmp_path, monkeypatch, protected, override, expected):
+    policy = tmp_path / "local.json"
+    if protected:
+        policy.write_text('[{"unix_socket": "/run/redis/redis.sock"}]')
+    monkeypatch.setattr(redis_transport, "REDIS_ENDPOINT_POLICY", policy)
+    if override is None:
+        monkeypatch.delenv("SONIC_REDIS_TRANSPORT", raising=False)
+    else:
+        monkeypatch.setenv("SONIC_REDIS_TRANSPORT", override)
+    assert redis_transport.cli_uses_unix_socket() is expected
+
+
 @pytest.mark.parametrize('database', ['APPL_DB', 'STATE_DB'])
 @pytest.mark.parametrize('namespace', ['', 'asic0', 'asic3'])
 @pytest.mark.parametrize('protected', [False, True])

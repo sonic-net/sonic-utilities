@@ -33,8 +33,10 @@ def redis_front_end_namespaces():
 
 
 def cli_uses_unix_socket():
-    """Read the transport supplied by the CLI environment, defaulting to TCP."""
-    transport = os.environ.get("SONIC_REDIS_TRANSPORT", "tcp")
+    """Honor explicit transport and use local sockets when protection is active."""
+    transport = os.environ.get("SONIC_REDIS_TRANSPORT")
+    if transport is None:
+        return REDIS_ENDPOINT_POLICY.is_file()
     if transport not in ("tcp", "unix"):
         raise ValueError("SONIC_REDIS_TRANSPORT must be tcp or unix")
     return transport == "unix"
