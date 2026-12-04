@@ -56,6 +56,7 @@ from . import gearbox
 from . import interfaces
 from . import kdump
 from . import kube
+from . import lldp
 from . import muxcable
 from . import nat
 from . import platform
@@ -314,6 +315,7 @@ cli.add_command(kdump.kdump)
 cli.add_command(interfaces.interfaces)
 cli.add_command(kdump.kdump)
 cli.add_command(kube.kubernetes)
+cli.add_command(lldp.lldp)
 cli.add_command(muxcable.muxcable)
 cli.add_command(nat.nat)
 cli.add_command(platform.platform)
@@ -1702,86 +1704,6 @@ def fib(ipaddress, verbose):
     if ipaddress is not None:
         cmd += ['-ip', str(ipaddress)]
     run_command(cmd, display_cmd=verbose)
-
-#
-# 'lldp' group ("show lldp ...")
-#
-
-@cli.group(cls=clicommon.AliasedGroup)
-def lldp():
-    """Show LLDP information"""
-    pass
-
-# Default 'lldp' command (called if no subcommands or their aliases were passed)
-@lldp.command()
-@click.argument('interfacename', required=False)
-@click.option('--verbose', is_flag=True, help="Enable verbose output")
-def neighbors(interfacename, verbose):
-    """Show LLDP neighbors"""
-    cmd = ['sudo', 'lldpshow', '-d']
-
-    if interfacename is not None:
-        if clicommon.get_interface_naming_mode() == "alias":
-            interfacename = iface_alias_converter.alias_to_name(interfacename)
-
-        cmd += ['-p', str(interfacename)]
-
-    run_command(cmd, display_cmd=verbose)
-
-# 'table' subcommand ("show lldp table")
-@lldp.command()
-@click.option('--verbose', is_flag=True, help="Enable verbose output")
-def table(verbose):
-    """Show LLDP neighbors in tabular format"""
-    cmd = ['sudo', 'lldpshow']
-    run_command(cmd, display_cmd=verbose)
-
-
-# 'global' subcommand ("show lldp global")
-@lldp.command('global')
-def lldp_global():
-    """Show global LLDP configuration (LLDP|GLOBAL)"""
-    config_db = ConfigDBConnector()
-    config_db.connect()
-    entry = config_db.get_entry('LLDP', 'GLOBAL')
-
-    header = ['Field', 'Value']
-    fields = [
-        ('hello_time', 'Hello Time'),
-        ('multiplier', 'Multiplier'),
-        ('system_name', 'System Name'),
-        ('system_description', 'System Description'),
-        ('mgmt_addr_interface', 'Mgmt Address Interface'),
-        ('supp_mgmt_address_tlv', 'Suppress Mgmt Address TLV'),
-        ('supp_system_capabilities_tlv', 'Suppress System Capabilities TLV'),
-        ('enabled', 'Enabled'),
-        ('mode', 'Mode'),
-    ]
-    body = [[label, entry.get(key, 'N/A')] for key, label in fields]
-    click.echo(tabulate(body, header))
-
-
-# 'port' subcommand ("show lldp port")
-@lldp.command('port')
-@click.argument('interfacename', required=False)
-def lldp_port(interfacename):
-    """Show per-port LLDP configuration (LLDP_PORT)"""
-    config_db = ConfigDBConnector()
-    config_db.connect()
-    table = config_db.get_table('LLDP_PORT')
-
-    if interfacename is not None:
-        if clicommon.get_interface_naming_mode() == "alias":
-            interfacename = iface_alias_converter.alias_to_name(interfacename)
-        table = {k: v for k, v in table.items() if k == interfacename}
-
-    header = ['Interface', 'Enabled', 'Mode']
-    body = []
-    for key in natsorted(table):
-        entry = table[key]
-        body.append([key, entry.get('enabled', 'N/A'), entry.get('mode', 'N/A')])
-    click.echo(tabulate(body, header))
-
 
 #
 # 'logging' command ("show logging")

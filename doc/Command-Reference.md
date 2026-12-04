@@ -133,6 +133,7 @@
   * [LLR clear commands](#llr-clear-commands)
 * [LLDP](#lldp)
   * [LLDP show commands](#lldp-show-commands)
+  * [LLDP config commands](#lldp-config-commands)
 * [Loading, Reloading And Saving Configuration](#loading-reloading-and-saving-configuration)
   * [Loading configuration from JSON file](#loading-configuration-from-json-file)
   * [Loading configuration from minigraph (XML) file](#loading-configuration-from-minigraph-xml-file)
@@ -9340,6 +9341,252 @@ Optionally, you can specify an interface name in order to display only that part
       PortDescr:    T0-2:hundredGigE1/29
   -------------------------------------------------------------------------------
   ```
+
+**show lldp global**
+
+This command displays the raw global LLDP configuration stored in `CONFIG_DB` (`LLDP|GLOBAL`). A field that is not configured is displayed as `N/A` and uses its default (see `show lldp config` for the effective values).
+
+- Usage:
+  ```
+  show lldp global
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ show lldp global
+  Field                             Value
+  --------------------------------  ----------
+  Hello Time                        20
+  Multiplier                        3
+  System Name                       sonic-lldp
+  System Description                N/A
+  Mgmt Address Interface            Loopback0
+  Suppress Mgmt Address TLV         N/A
+  Suppress System Capabilities TLV  false
+  Enabled                           true
+  Mode                              N/A
+  ```
+
+**show lldp port**
+
+This command displays the per-port LLDP configuration stored in `CONFIG_DB` (`LLDP_PORT`). Only ports that have an `LLDP_PORT` entry are listed. A field that is not set is displayed as `N/A` and the port follows the global value. Optionally, an interface name can be specified to display only that port. In the alias naming mode the interface alias can be used.
+
+- Usage:
+  ```
+  show lldp port [<interface_name>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ show lldp port
+  Interface    Enabled    Mode
+  -----------  ---------  -------
+  Ethernet0    false      N/A
+  Ethernet4    N/A        RECEIVE
+  ```
+
+**show lldp statistics**
+
+This command displays LLDP frame and TLV counters from `COUNTERS_DB` (`LLDP_STATISTICS`), populated by `lldp_syncd` from `lldpcli show statistics`. Column names and order match `lldpcli`. Per-interface rows are listed first; the `GLOBAL` row is the sum of those interfaces. Optionally, an interface name can be specified to display only that interface.
+
+- Usage:
+  ```
+  show lldp statistics [<interface_name>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ show lldp statistics
+  Interface    Transmitted    Received    Discarded    Unrecognized    Ageout    Inserted
+  -----------  -------------  ----------  -----------  --------------  --------  ----------
+  Ethernet0    100            200         6            7               8         9
+  eth0         10             20          1            2               3         4
+  GLOBAL       110            220         7            9               11        13
+  ```
+
+**show lldp config**
+
+This command displays the effective LLDP configuration: the `LLDP|GLOBAL` settings merged with their defaults, followed by the effective `enabled` and `mode` of the ports that have an `LLDP_PORT` entry (a port without its own value follows the global one). The raw configuration is displayed by `show lldp global` and `show lldp port`.
+
+- Usage:
+  ```
+  show lldp config
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ show lldp config
+  Parameter                Value
+  -----------------------  ---------
+  Enabled                  true
+  Mode                     -
+  Hello-time (sec)         30
+  Multiplier               4
+  System-name              -
+  System-description       -
+  Mgmt-addr-interface      Loopback0
+  Mgmt-address-TLV         advertise
+  System-capabilities-TLV  advertise
+
+  Interface    Enabled    Mode
+  -----------  ---------  ------
+  Ethernet0    false      -
+  ```
+
+**show lldp custom-tlv**
+
+This command displays the globally advertised organizationally specific TLVs from `CONFIG_DB` (`LLDP_CUSTOM_TLV`).
+
+- Usage:
+  ```
+  show lldp custom-tlv
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ show lldp custom-tlv
+  Name           Type  OUI         Subtype  Value
+  -------------  ----  --------  ---------  ------------------------
+  vendor-serial  127   00:90:69          1  435530323133353130363530
+  ```
+
+### LLDP config commands
+
+The `config lldp` commands write the `LLDP|GLOBAL`, `LLDP_PORT` and `LLDP_CUSTOM_TLV` tables of `CONFIG_DB`. Every command validates the resulting configuration against the `sonic-lldp` YANG model before it is written, and `lldpmgrd` applies the change to lldpd immediately. Use `show lldp config` to display the effective configuration. The configuration is not persisted until `config save` is run.
+
+**config lldp global**
+
+This command sets one field of the global LLDP configuration (`LLDP|GLOBAL`). The `LLDP|GLOBAL` entry is created when it does not exist.
+
+| Subcommand | Value | Default | Description |
+|---|---|---|---|
+| `hello-time` | 5-254 | 30 | Interval in seconds at which LLDP frames are sent |
+| `multiplier` | 1-10 | 4 | The neighbor entry is removed after `hello-time` x `multiplier` seconds |
+| `system-name` | string | the device hostname | System name advertised to neighbors |
+| `system-description` | string | the SONiC system description | System description advertised to neighbors |
+| `supp-mgmt-address-tlv` | `true` or `false` | `false` | `true` suppresses the Management Address TLV |
+| `mgmt-addr-interface` | interface name | the management IP | Interface whose IP addresses are advertised in the Management Address TLV. It can be a Loopback, Port, VLAN, PortChannel or Management port. It cannot be set while `supp-mgmt-address-tlv` is `true` |
+| `supp-system-capabilities-tlv` | `true` or `false` | `false` | `true` suppresses the System Capabilities TLV |
+| `enabled` | `true` or `false` | `true` | Enables or disables LLDP globally |
+| `mode` | `RECEIVE` or `TRANSMIT` | send and receive | Restricts LLDP to receiving or to transmitting |
+
+- Usage:
+  ```
+  config lldp global hello-time <seconds>
+  config lldp global multiplier <value>
+  config lldp global system-name <name>
+  config lldp global system-description <description>
+  config lldp global supp-mgmt-address-tlv <true|false>
+  config lldp global mgmt-addr-interface <interface_name>
+  config lldp global supp-system-capabilities-tlv <true|false>
+  config lldp global enabled <true|false>
+  config lldp global mode <RECEIVE|TRANSMIT>
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config lldp global hello-time 20
+  admin@sonic:~$ sudo config lldp global system-name sonic-lldp
+  admin@sonic:~$ sudo config lldp global mgmt-addr-interface Loopback0
+  admin@sonic:~$ sudo config lldp global supp-system-capabilities-tlv true
+  ```
+
+**config lldp port**
+
+This command adds, updates or deletes the LLDP configuration of a port (`LLDP_PORT`). A field that is not set follows the global value. The port must exist in `CONFIG_DB`.
+
+- `add` creates the entry and fails if it already exists.
+- `update` changes the given fields of an existing entry and fails if it does not exist.
+- `delete` removes the entry, so that the port follows the global configuration.
+
+The options are `--enabled <true|false>` and `--mode <RECEIVE|TRANSMIT>`. Use `config lldp port unset` to remove a single field.
+
+- Usage:
+  ```
+  config lldp port add <interface_name> [--enabled <true|false>] [--mode <RECEIVE|TRANSMIT>]
+  config lldp port update <interface_name> [--enabled <true|false>] [--mode <RECEIVE|TRANSMIT>]
+  config lldp port delete <interface_name>
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config lldp port add Ethernet0 --enabled false
+  admin@sonic:~$ sudo config lldp port update Ethernet0 --enabled true --mode RECEIVE
+  admin@sonic:~$ sudo config lldp port delete Ethernet0
+  ```
+
+**config lldp custom-tlv**
+
+This command advertises or removes a global organizationally specific TLV (`lldpcli configure lldp custom-tlv`). The OUI is three hex bytes. The subtype is 0-255. The value is optional hex. Adding an existing name replaces it. The configuration is validated against the `sonic-lldp` YANG model before it is written.
+
+- Usage:
+  ```
+  config lldp custom-tlv add <name> <oui> <subtype> [<hex-value>]
+  config lldp custom-tlv delete <name>
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config lldp custom-tlv add vendor-serial 00:90:69 1 435530323133353130363530
+  admin@sonic:~$ sudo config lldp custom-tlv delete vendor-serial
+  ```
+
+**config lldp reset**
+
+This command reverts all LLDP configuration to the defaults. It deletes `LLDP|GLOBAL` and every `LLDP_PORT` and `LLDP_CUSTOM_TLV` entry, after validating the result against the `sonic-lldp` YANG model. It does nothing when none of them exist.
+
+- Usage:
+  ```
+  config lldp reset
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config lldp reset
+  ```
+
+**config lldp global unset | reset**
+
+These commands revert global LLDP settings to their defaults. `unset` removes one or more fields of `LLDP|GLOBAL` and `reset` removes all of them. `lldpmgrd` applies the default of each removed field to lldpd immediately. A field that is not set is ignored.
+
+| Field | Default after unset |
+|---|---|
+| `hello-time` | 30 seconds |
+| `multiplier` | 4 |
+| `system-name` | the device hostname |
+| `system-description` | the SONiC default system description |
+| `supp-mgmt-address-tlv` | false (the TLV is advertised) |
+| `mgmt-addr-interface` | the management IP |
+| `supp-system-capabilities-tlv` | false (the TLV is advertised) |
+| `enabled` | true |
+| `mode` | rx-and-tx |
+
+- Usage:
+  ```
+  config lldp global unset <field>...
+  config lldp global reset
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config lldp global unset system-name mgmt-addr-interface
+  admin@sonic:~$ sudo config lldp global reset
+  ```
+
+**config lldp port unset**
+
+This command removes the `enabled` and/or `mode` field of an `LLDP_PORT` entry, so that the port follows the global value again. The entry is deleted when no field is left. At least one option is required. `config lldp port delete <ifname>` removes the whole entry.
+
+- Usage:
+  ```
+  config lldp port unset <ifname> [--enabled] [--mode]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config lldp port unset Ethernet0 --mode
+  ```
+
 Go Back To [Beginning of the document](#) or [Beginning of this section](#lldp)
 
 
