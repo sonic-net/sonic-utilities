@@ -760,6 +760,63 @@ class TestSflowSampleDirectionMigrator(object):
             diff = DeepDiff(resulting_keys, expected_keys, ignore_order=True)
             assert not diff
 
+
+class TestConfigSourceSelection(object):
+    @staticmethod
+    def _write_json(filename, data):
+        with open(filename, 'w') as config_file:
+            json.dump(data, config_file)
+
+    def test_golden_source_ignores_existing_corrupt_minigraph(self, tmp_path):
+        import db_migrator
+
+        golden_config = {
+            "DEVICE_METADATA": {
+                "localhost": {
+                    "hostname": "golden-only"
+                }
+            }
+        }
+        golden_path = tmp_path / "custom-golden.json"
+        minigraph_path = tmp_path / "minigraph.xml"
+        self._write_json(str(golden_path), golden_config)
+        minigraph_path.write_text("<broken")
+
+        with mock.patch.object(db_migrator, 'MINIGRAPH_FILE', str(minigraph_path)), \
+                mock.patch.object(db_migrator, 'parse_xml') as mock_parse_xml:
+            dbmgtr = db_migrator.DBMigrator(
+                None,
+                config_source=db_migrator.CONFIG_SOURCE_GOLDEN,
+                config_source_file=str(golden_path)
+            )
+
+        assert dbmgtr.config_src_data == golden_config
+        mock_parse_xml.assert_not_called()
+
+    def test_golden_source_requires_source_file(self, tmp_path):
+        import db_migrator
+
+        missing_path = tmp_path / "missing-golden.json"
+        with pytest.raises(RuntimeError, match="Required golden config file"):
+            db_migrator.DBMigrator(
+                None,
+                config_source=db_migrator.CONFIG_SOURCE_GOLDEN,
+                config_source_file=str(missing_path)
+            )
+
+    def test_golden_source_rejects_malformed_source_file(self, tmp_path):
+        import db_migrator
+
+        malformed_path = tmp_path / "malformed-golden.json"
+        malformed_path.write_text("{")
+        with pytest.raises(RuntimeError, match="Failed to load golden config"):
+            db_migrator.DBMigrator(
+                None,
+                config_source=db_migrator.CONFIG_SOURCE_GOLDEN,
+                config_source_file=str(malformed_path)
+            )
+
+
 class TestGoldenConfig(object):
     @classmethod
     def setup_class(cls):
@@ -837,6 +894,29 @@ class TestMain(object):
         import db_migrator
         db_migrator.main()
 
+    def test_golden_source_arguments_are_forwarded(self):
+        import db_migrator
+
+        args = argparse.Namespace(
+            namespace=None,
+            operation='migrate',
+            socket=None,
+            config_source=db_migrator.CONFIG_SOURCE_GOLDEN,
+            config_source_file='/tmp/custom-golden.json',
+            init_config_file='/tmp/custom-init.json'
+        )
+        with mock.patch('argparse.ArgumentParser.parse_args', return_value=args), \
+                mock.patch.object(db_migrator, 'DBMigrator') as mock_db_migrator:
+            db_migrator.main()
+
+        mock_db_migrator.assert_called_once_with(
+            None,
+            config_source=db_migrator.CONFIG_SOURCE_GOLDEN,
+            config_source_file='/tmp/custom-golden.json',
+            init_config_file='/tmp/custom-init.json'
+        )
+        mock_db_migrator.return_value.migrate.assert_called_once_with()
+
 
 class TestGNMIMigrator(object):
 
@@ -897,17 +977,47 @@ class TestGNMIMigrator(object):
     def test_telemetry_kept_when_image_has_telemetry(self):
         dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'gnmi-input')
         import db_migrator
-        dbmgtr = db_migrator.DBMigrator(None)
-        dbmgtr.config_src_data = {}
-        telemetry_before = dbmgtr.configDB.get_table("TELEMETRY")
         init_cfg = os.path.join(mock_db_path, 'init_cfg_telemetry.json')
         with mock.patch.object(db_migrator, 'INIT_CFG_FILE', init_cfg):
+            dbmgtr = db_migrator.DBMigrator(None)
+            dbmgtr.config_src_data = {}
+            telemetry_before = dbmgtr.configDB.get_table("TELEMETRY")
             dbmgtr.migrate()
 
         assert telemetry_before
         assert dbmgtr.configDB.get_table("TELEMETRY") == telemetry_before
         assert dbmgtr.configDB.get_entry("FEATURE", "telemetry").get("state") == "enabled"
         assert not dbmgtr.configDB.get_table("GNMI")
+
+    @pytest.mark.parametrize('keep_telemetry', [True, False])
+    def test_explicit_init_config_controls_telemetry_migration(self, keep_telemetry):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'gnmi-input')
+        import db_migrator
+        init_name, default_name = 'init_cfg_telemetry.json', 'init_cfg.json'
+        if not keep_telemetry:
+            init_name, default_name = default_name, init_name
+        with mock.patch.object(db_migrator, 'INIT_CFG_FILE', os.path.join(mock_db_path, default_name)):
+            dbmgtr = db_migrator.DBMigrator(
+                None, init_config_file=os.path.join(mock_db_path, init_name)
+            )
+            dbmgtr.config_src_data = {}
+            telemetry_before = dbmgtr.configDB.get_table("TELEMETRY")
+            dbmgtr.migrate()
+
+        assert telemetry_before
+        if keep_telemetry:
+            assert dbmgtr.configDB.get_table("TELEMETRY") == telemetry_before
+            assert dbmgtr.configDB.get_entry("FEATURE", "telemetry").get("state") == "enabled"
+            assert not dbmgtr.configDB.get_table("GNMI")
+        else:
+            dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+                mock_db_path, 'config_db', 'gnmi-configdb-expected'
+            )
+            expected_db = Db()
+            assert dbmgtr.configDB.get_table("GNMI") == expected_db.cfgdb.get_table("GNMI")
+            assert not dbmgtr.configDB.get_table("TELEMETRY")
+            assert not dbmgtr.configDB.get_entry("FEATURE", "telemetry")
+
 
 class TestAAAMigrator(object):
 
