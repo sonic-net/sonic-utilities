@@ -876,10 +876,12 @@ def _change_bgp_session_status(config_db, ipaddr_or_hostname, status, verbose):
     return True
 
 def _validate_bgp_neighbor(config_db, neighbor_ip_or_hostname):
-    """validates whether the given ip or host name is a BGP neighbor
+    """validates whether the given ip, interface name or host name is a BGP neighbor
     """
     ip_addrs = []
-    if _is_neighbor_ipaddress(config_db, neighbor_ip_or_hostname.lower()):
+    if _is_neighbor_interface(config_db, neighbor_ip_or_hostname):
+        ip_addrs.append(neighbor_ip_or_hostname)
+    elif _is_neighbor_ipaddress(config_db, neighbor_ip_or_hostname.lower()):
         ip_addrs.append(neighbor_ip_or_hostname.lower())
     else:
         ip_addrs = _get_neighbor_ipaddress_list_by_hostname(config_db, neighbor_ip_or_hostname.upper())
@@ -5696,7 +5698,7 @@ def remove():
 @remove.command('neighbor')
 @click.argument('neighbor_ip_or_hostname', metavar='<neighbor_ip_or_hostname>', required=True)
 def remove_neighbor(neighbor_ip_or_hostname):
-    """Deletes BGP neighbor configuration of given hostname or ip from devices
+    """Deletes BGP neighbor configuration of given hostname, interface name or ip from devices
        User can specify either internal or external BGP neighbor to remove
     """
     namespaces = [DEFAULT_NAMESPACE]

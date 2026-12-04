@@ -3288,7 +3288,7 @@ This command starts up a BGP session by the neighbor's IP address, interface nam
 
 **config bgp remove neighbor**
 
-This command is used to remove particular IPv4 or IPv6 BGP neighbor configuration using either the IP address or hostname.
+This command is used to remove particular BGP neighbor configuration using the IP address, interface name (for an unnumbered neighbor), or hostname.
 
 - Usage:
   ```
@@ -3304,6 +3304,9 @@ This command is used to remove particular IPv4 or IPv6 BGP neighbor configuratio
   ```
   ```
   admin@sonic:~$ sudo config bgp remove neighbor SONIC02SPINE
+  ```
+  ```
+  admin@sonic:~$ sudo config bgp remove neighbor Ethernet16
   ```
 
 **config suppress-fib-pending**

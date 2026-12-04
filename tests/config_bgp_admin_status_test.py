@@ -240,3 +240,30 @@ def test_legacy_lowercase_key_lookup_is_unchanged(config_db, action):
     config_db.mod_entry.assert_called_once_with(
         "bgp_neighbor", "ethernet16", {"admin_status": action[1]}
     )
+
+
+def invoke_remove_neighbor(config_db, neighbor):
+    with mock.patch.object(config, "ConfigDBConnector", return_value=config_db), \
+            mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False):
+        return CliRunner().invoke(config.bgp, ["remove", "neighbor", neighbor])
+
+
+def test_remove_interface_neighbor(config_db):
+    config_db.tables = {
+        "BGP_NEIGHBOR": {"Ethernet16": {"name": "peer1", "asn": "65200"}},
+        "INTERFACE": {"Ethernet16": {}},
+    }
+
+    result = invoke_remove_neighbor(config_db, "Ethernet16")
+
+    assert result.exit_code == 0, result.output
+    config_db.mod_entry.assert_called_once_with("bgp_neighbor", "Ethernet16", None)
+
+
+def test_remove_numbered_neighbor_lookup_is_unchanged(config_db):
+    config_db.tables["BGP_NEIGHBOR"] = {"192.0.2.1": {"name": "PEER1"}}
+
+    result = invoke_remove_neighbor(config_db, "192.0.2.1")
+
+    assert result.exit_code == 0, result.output
+    config_db.mod_entry.assert_called_once_with("bgp_neighbor", "192.0.2.1", None)
