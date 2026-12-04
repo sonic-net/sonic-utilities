@@ -57,7 +57,7 @@ def _print_switch_capabilities_namespace(ctx, state_db, ns, namespace_option, js
     else:
         header = ["Capability", "Value"]
         body = _format_switch_capabilities_body(entry)
-        click.echo(tabulate.tabulate(body, header, tablefmt="grid"))
+        click.echo(tabulate.tabulate(body, header, tablefmt="simple"))
 
     return True
 

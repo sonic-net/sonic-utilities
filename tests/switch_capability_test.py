@@ -42,7 +42,11 @@ class TestSwitchCapabilities:
             obj=Db(),
         )
         assert result.exit_code == SUCCESS
-        assert "Capability" in result.output
+        lines = result.output.splitlines()
+        assert lines[0].split() == ["Capability", "Value"]
+        assert set(lines[1]) <= {"-", " "}
+        assert "+-" not in result.output
+        assert not any(line.startswith("|") for line in lines)
         assert "ECMP_HASH_CAPABLE" in result.output
         assert "MIRROR" in result.output
 
@@ -85,6 +89,10 @@ class TestSwitchCapabilitiesMultiAsic:
             obj=Db(),
         )
         assert result.exit_code == SUCCESS
+        lines = result.output.splitlines()
+        assert lines[0].split() == ["Capability", "Value"]
+        assert set(lines[1]) <= {"-", " "}
+        assert "+-" not in result.output
         assert "ECMP_HASH_CAPABLE" in result.output
 
     def test_show_switch_capabilities_all_namespaces(self):
