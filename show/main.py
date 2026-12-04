@@ -79,6 +79,7 @@ from . import switch
 from . import icmp
 from . import copp
 from . import orchagent
+from . import bridge_port_protection
 
 # Global Variables
 PLATFORM_JSON = 'platform.json'
@@ -292,7 +293,10 @@ def cli(ctx):
 
     # Load database config files
     load_db_config()
-    ctx.obj = Db()
+    # Orchagent commands open their own namespace-specific connection after
+    # the authorized display relay. Do not connect as the invoking reader.
+    if ctx.command.get_command(ctx, ctx.invoked_subcommand) is not orchagent.orchagent:
+        ctx.obj = Db()
 
 # Add groups from other modules
 cli.add_command(acl.acl)
@@ -330,6 +334,7 @@ cli.add_command(switch.switch)
 cli.add_command(icmp.icmp)
 cli.add_command(copp.copp)
 cli.add_command(orchagent.orchagent)
+cli.add_command(bridge_port_protection.bridge_port_protection)
 
 # syslog module
 cli.add_command(syslog.syslog)

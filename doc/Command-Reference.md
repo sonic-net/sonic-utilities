@@ -184,6 +184,7 @@
 * [PortChannels](#portchannels)
   * [PortChannel Show commands](#portchannel-show-commands)
   * [PortChannel Config commands](#portchannel-config-commands)
+  * [Bridge-port protection](#bridge-port-protection)
 * [Packet Trimming](#packet-trimming)
   * [Packet Trimming Show commands](#packet-trimming-show-commands)
   * [Packet Trimming Config commands](#packet-trimming-config-commands)
@@ -10435,7 +10436,8 @@ While adding sampled ERSPAN bindings, users need to configure the following fiel
   Every selected binding must exist and reference the specified session; `both`
   requires both directional entries. All targets are checked before any writes.
   Policy changes still require removing and recreating the binding. Disabled
-  bindings remain mutually exclusive with explicit `SFLOW|global` configuration.
+  bindings remain mutually exclusive with explicit `SFLOW|global` configuration
+  in the same namespace.
 - `both` creates separate `rx` and `tx` entries. Both are checked before writes;
   duplicate keys and overlapping PortChannel/member ownership are rejected.
 - PortChannels are stored as logical bindings, not expanded into member entries.
@@ -10451,15 +10453,36 @@ While adding sampled ERSPAN bindings, users need to configure the following fiel
 - Remove and re-add a binding to change its policy. Removing bindings retains the
   export; export deletion is rejected while sampled or ACL references remain.
 - Explicit `SFLOW|global` configuration and sampled bindings are mutually exclusive
-  system-wide, even when disabled. Global sFlow commands (including `disable`,
+  within each namespace, even when disabled. This CLI/GCU validation checks CONFIG_DB
+  only; accepting a configuration does not guarantee that SWSS can program it.
+  Global sFlow commands (including `disable`,
   polling interval, sample direction, drop monitor limit and agent ID) reject writes
-  while bindings exist. Disabling sFlow does not remove its global configuration;
-  remove that configuration, for example with a valid GCU patch, before adding bindings.
+  while bindings exist in the database they update. The global sFlow CLI updates the
+  host database. Disabling sFlow does not remove its global configuration; remove
+  that configuration, for example with a valid GCU patch, before adding bindings
+  in the same namespace.
   SFLOW_SESSION and collector configuration alone do not trigger this exclusion.
   Sample add/remove/enable/disable and sFlow global writers share `/etc/sonic/sampling.lock`
   across their conflict checks and writes in all affected namespaces. If another
   protected command holds the lock, the command fails before changing configuration
-  and can be retried. This lock does not serialize standalone GCU or direct Redis writes.
+  and can be retried. GCU operations and direct Redis writes do not take this lock.
+- **SWSS limitation:** Namespace-local validation accepts `SFLOW|global` in one
+  namespace and sampled bindings in another, but current SWSS does not support
+  running these modes together across the chassis. With global DB configuration
+  loaded, `orchagent` scans all namespaces, detects this as a sampling-mode conflict,
+  and refuses to program sampled bindings. Do not deploy mixed modes across namespaces.
+- **Switching modes:** A successful GCU patch updates CONFIG_DB; even an atomic patch
+  that removes one mode and adds the other does not switch the running `orchagent`
+  to the new mode. Remove the old mode's configuration first, including disabled
+  `PORT_MIRROR_SAMPLE` bindings when leaving sampled ERSPAN, or sFlow configuration
+  including `SFLOW|global` when leaving sFlow. Wait for `orchagent` to detach the old
+  sampling resources from the affected ports and remove its SamplePacket objects,
+  restart `orchagent`, and only then configure the new mode.
+- Run GCU apply-patch, replace and rollback with exclusive access to sampling configuration.
+  Concurrent sampling updates through other CLI commands, GCU operations or direct
+  Redis writes are unsupported: they can invalidate the configuration snapshot
+  after conflict validation and leave conflicting modes in the same namespace.
+  Per-namespace validation is not a concurrency guarantee for GCU operations.
 
 `show mirror_session sample` reports configuration, one row per source/direction:
 
@@ -11055,6 +11078,8 @@ This section explains the orchagent runtime introspection commands.
 
 This command displays the per-Executor execution-time statistics that orchagent maintains internally. Each row corresponds to one orchagent task (an `Orch` subclass or named periodic). Rows are sorted by total run time descending; ties break by task name.
 
+Ordinary users can run this command without changing its syntax or output.
+
 Columns:
 
 - `TASK` — Executor name.
@@ -11619,6 +11644,50 @@ This command adds or deletes a member port to/from the already created portchann
   ```
   admin@sonic:~$ sudo config portchannel member add PortChannel0011 Ethernet4
   ```
+
+### Bridge-port protection
+
+**config portchannel protection**
+
+Configure software bridge-port protection on an existing PortChannel. Physical interfaces and subinterfaces are not supported. Remove protection configuration before deleting the PortChannel.
+
+- Usage:
+  ```bash
+  config portchannel [-n <namespace>] protection <PortChannel> <setting> <value>
+  config portchannel [-n <namespace>] protection <PortChannel> delete
+  ```
+
+| Setting | Accepted values | Effective default in this software implementation |
+| --- | --- | --- |
+| `protection_mode` | `software` | `SOFTWARE` |
+| `admin_mode` | `auto`, `primary`, `protection` | `AUTO` |
+| `revertive` | `true`, `false` | `false` |
+| `wait_to_restore_time_ms` | Integer `0..4294967295`, milliseconds | `0` |
+
+Each command stores the selected field and preserves previously configured fields. Unspecified fields are left absent from CONFIG_DB; the model and SWSS supply their effective defaults. Hardware protection configuration is not supported by this CLI implementation.
+
+`auto` follows aggregate PortChannel operational state. `primary` pins the local path; `protection` requests the backup path. With `auto` and `revertive=true`, restoration waits for a continuous link-up interval of `wait_to_restore_time_ms`; zero means no delay. Updates are accepted while the existing PortChannel is down.
+
+- Example:
+  ```bash
+  sudo config portchannel protection PortChannel0 protection_mode software
+  sudo config portchannel protection PortChannel0 admin_mode auto
+  sudo config portchannel protection PortChannel0 revertive true
+  sudo config portchannel protection PortChannel0 wait_to_restore_time_ms 5000
+  sudo config portchannel protection PortChannel0 delete
+  ```
+
+**show bridge-port-protection**
+
+Display protection state from STATE_DB for all protected interfaces or one interface:
+
+```bash
+show bridge-port-protection [<PortChannel>] [-n <namespace>] [--verbose]
+```
+
+`STATE` is the last confirmed SAI-observed `PRIMARY`/`PROTECTION` path, distinct from configured `ADMIN_MODE`. Before the first valid observation it is shown as an em dash. For software protection, `RECONCILIATION` is `STEADY` only after matching successful readback; otherwise it is `INCONSISTENT`. `LAST_RESYNC` is the latest successful SAI readback time. `--verbose` adds reconciliation timing, arbitration-source and cache diagnostics; hardware-only fields display `n/a` in software mode.
+
+On multi-ASIC systems use the existing PortChannel `-n` option to select the configuration namespace. Show defaults to all front-end namespaces and adds a NAMESPACE column. These options do not establish multi-ASIC feature qualification.
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#portchannels)
 
