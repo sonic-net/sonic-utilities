@@ -685,7 +685,10 @@ def level(db, identifier, level, container, program, pid, namespace):
         cfg_db = db.cfgdb
     else:
         asic_id = multi_asic.get_asic_id_from_name(namespace)
-        container = f'{container}{asic_id}'
+        # Only a container name gets the ASIC suffix (e.g. swss -> swss0).
+        # Without --container, appending the ID would turn None into "None0".
+        if container:
+            container = f'{container}{asic_id}'
         cfg_db = db.cfgdb_clients[namespace]
 
     cfg_db.mod_entry('LOGGER', identifier, {'LOGLEVEL': level})
