@@ -1,4 +1,6 @@
 import click
+import os
+import subprocess
 import sys
 
 from swsscommon import swsscommon
@@ -6,6 +8,7 @@ from tabulate import tabulate
 
 from sonic_py_common import multi_asic
 from utilities_common.multi_asic import multi_asic_click_option_namespace
+from utilities_common.redis_protection import redis_socket_is_protected
 
 
 TASK_STATS_QUERY_CHANNEL = "ORCH_TASK_STATS_QUERY"
@@ -39,7 +42,10 @@ def _query_orchagent(op, namespace):
 
     Raises RuntimeError on timeout or transport error.
     """
-    db = swsscommon.DBConnector("APPL_DB", REDIS_TIMEOUT_MSECS, True, namespace)
+    if redis_socket_is_protected("APPL_DB", namespace):
+        db = swsscommon.DBConnector("APPL_DB", REDIS_TIMEOUT_MSECS, False, namespace, True)
+    else:
+        db = swsscommon.DBConnector("APPL_DB", REDIS_TIMEOUT_MSECS, True, namespace)
     producer = swsscommon.NotificationProducer(db, TASK_STATS_QUERY_CHANNEL)
     consumer = swsscommon.NotificationConsumer(db, TASK_STATS_REPLY_CHANNEL)
 
@@ -197,6 +203,12 @@ def tasks(namespace):
     # On a supervisor (fabric-only) it is empty, so this becomes a graceful
     # no-op instead of a blind timeout.
     namespaces = multi_asic.get_namespace_list(namespace)
+    if os.geteuid() != 0 and any(redis_socket_is_protected("APPL_DB", ns) for ns in namespaces):
+        command = ["/usr/bin/sudo", "-n", "/usr/local/bin/show", "orchagent", "tasks"]
+        if namespace:
+            command.extend(["--namespace", namespace])
+        sys.exit(subprocess.call(command, close_fds=True))
+
     # Show the ASIC column on any multi-ASIC platform (including when a single
     # namespace is selected with -n) so the row's owning ASIC stays explicit;
     # single-ASIC boxes keep the original column set.
