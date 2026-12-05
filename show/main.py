@@ -56,6 +56,7 @@ from . import gearbox
 from . import interfaces
 from . import kdump
 from . import kube
+from . import lldp
 from . import muxcable
 from . import nat
 from . import platform
@@ -314,6 +315,7 @@ cli.add_command(kdump.kdump)
 cli.add_command(interfaces.interfaces)
 cli.add_command(kdump.kdump)
 cli.add_command(kube.kubernetes)
+cli.add_command(lldp.lldp)
 cli.add_command(muxcable.muxcable)
 cli.add_command(nat.nat)
 cli.add_command(platform.platform)
@@ -1702,40 +1704,6 @@ def fib(ipaddress, verbose):
     if ipaddress is not None:
         cmd += ['-ip', str(ipaddress)]
     run_command(cmd, display_cmd=verbose)
-
-#
-# 'lldp' group ("show lldp ...")
-#
-
-@cli.group(cls=clicommon.AliasedGroup)
-def lldp():
-    """Show LLDP information"""
-    pass
-
-# Default 'lldp' command (called if no subcommands or their aliases were passed)
-@lldp.command()
-@click.argument('interfacename', required=False)
-@click.option('--verbose', is_flag=True, help="Enable verbose output")
-def neighbors(interfacename, verbose):
-    """Show LLDP neighbors"""
-    cmd = ['sudo', 'lldpshow', '-d']
-
-    if interfacename is not None:
-        if clicommon.get_interface_naming_mode() == "alias":
-            interfacename = iface_alias_converter.alias_to_name(interfacename)
-
-        cmd += ['-p', str(interfacename)]
-
-    run_command(cmd, display_cmd=verbose)
-
-# 'table' subcommand ("show lldp table")
-@lldp.command()
-@click.option('--verbose', is_flag=True, help="Enable verbose output")
-def table(verbose):
-    """Show LLDP neighbors in tabular format"""
-    cmd = ['sudo', 'lldpshow']
-    run_command(cmd, display_cmd=verbose)
-
 
 #
 # 'logging' command ("show logging")
