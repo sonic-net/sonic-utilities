@@ -2457,6 +2457,52 @@ trigger_bmc_debug_log_dump() {
 }
 
 ###############################################################################
+# Collect the dumps that the BMC created on its own, for example after one of
+# its processes crashed, into bmc/auto_generated_dumps. This stage must run
+# before the BMC debug log dump is triggered, because that dump makes the BMC
+# rotate its older dumps away. The stage never fails the techsupport.
+# The names of the stage do not contain the word "crash": the Redfish client
+# logs its cURL commands with the --output path, and the sonic-mgmt loganalyzer
+# treats that word in any syslog line as an error.
+# Globals:
+#  NOOP, MKDIR, V, TARDIR, TECHSUPPORT_TIME_INFO, TIMEOUT_EXIT_CODE
+# Arguments:
+#  None
+# Returns:
+#  None
+###############################################################################
+collect_bmc_auto_generated_dumps() {
+    trap 'handle_error $? $LINENO' ERR
+    if ! is_bmc_supported; then
+        return
+    fi
+    local start_t=$(date +%s%3N)
+    local end_t=0
+    local rc=0
+    local dump_dir=$TARDIR/bmc/auto_generated_dumps
+    # The helper can start downloads for this many seconds and normally ends soon after them,
+    # so the timeout is only a safety limit. This is the only place that sets the budget.
+    local budget=30
+    local -a cmd=(timeout --foreground --kill-after=5s "$((budget + 10))s"
+                  python3 /usr/local/bin/bmc_techsupport.py -m auto-generated-dumps
+                  -p "$dump_dir" -b "$budget")
+    if $NOOP; then
+        echo "${cmd[*]}"
+        return
+    fi
+    $MKDIR $V -p "$dump_dir"
+    "${cmd[@]}" || rc=$?
+    # A helper that timeout stopped, or that failed, did not record its own result
+    if [ $rc -eq $TIMEOUT_EXIT_CODE ] || [ $rc -eq 137 ]; then
+        echo "stage_result=killed" >> "$dump_dir/summary.txt"
+    elif [ $rc -ne 0 ]; then
+        echo "stage_result=helper-failed:$rc" >> "$dump_dir/summary.txt"
+    fi
+    end_t=$(date +%s%3N)
+    echo "[ collect_bmc_auto_generated_dumps ] : $(($end_t-$start_t)) msec" >> $TECHSUPPORT_TIME_INFO
+}
+
+###############################################################################
 # Save BMC debug log dump files
 # Globals:
 #  MKDIR, CP, TARDIR, TECHSUPPORT_TIME_INFO
@@ -2881,6 +2927,10 @@ main() {
 
     # Start populating timing data
     echo $BASE > $TECHSUPPORT_TIME_INFO
+
+    # Collect the BMC's auto-generated dumps. Only this stage runs before the trigger below,
+    # because the trigger makes the BMC rotate these dumps away
+    collect_bmc_auto_generated_dumps
     start_t=$(date +%s%3N)
 
     # Trigger BMC debug log dump task - Must be the first task to run
@@ -3148,6 +3198,10 @@ main() {
     fi
 
     wait
+
+    # A cURL child of the BMC auto-generated dump stage can outlive a helper that timeout stopped.
+    # Remove its partial download before the directory goes into the archive.
+    [ -d "$TARDIR/bmc/auto_generated_dumps" ] && $RM $V -f "$TARDIR"/bmc/auto_generated_dumps/*.part
 
     save_to_tar
 
