@@ -843,7 +843,8 @@ class TestPortStat(object):
         loader.exec_module(module)
         return module
 
-    def test_reset_fec_rate_fields(self):
+    @pytest.mark.parametrize('namespace', ['', 'asic0'])
+    def test_reset_fec_rate_fields(self, namespace):
         # Verify _reset_fec_rate_fields issues an HDEL for every port OID
         # in COUNTERS_PORT_NAME_MAP, targeting exactly the FEC running-max
         # fields declared in scripts/portstat.
@@ -861,14 +862,22 @@ class TestPortStat(object):
         mock_db.COUNTERS_DB = 'COUNTERS_DB'
         mock_db.get_all.return_value = port_name_map
         mock_redis = mock.MagicMock()
-        mock_db.get_redis_client.return_value = mock_redis
 
         mock_portstat = mock.MagicMock()
-        mock_portstat.multi_asic.get_ns_list_based_on_options.return_value = ['']
+        mock_portstat.multi_asic.get_ns_list_based_on_options.return_value = [namespace]
         mock_portstat.get_db_client.return_value = mock_db
 
-        portstat_script._reset_fec_rate_fields(mock_portstat)
+        with mock.patch.object(portstat_script, 'SonicV2Connector') as mock_connector:
+            mock_writer = mock_connector.return_value
+            mock_writer.get_redis_client.return_value = mock_redis
+            portstat_script._reset_fec_rate_fields(mock_portstat)
 
+        mock_portstat.get_db_client.assert_called_once_with(namespace)
+        mock_db.get_all.assert_called_once_with('COUNTERS_DB', portstat_script.COUNTERS_PORT_NAME_MAP)
+        mock_db.get_redis_client.assert_not_called()
+        mock_connector.assert_called_once_with(use_unix_socket_path=True, namespace=namespace, authenticate=True)
+        mock_writer.connect.assert_called_once_with('COUNTERS_DB', retry_on=False)
+        mock_writer.get_redis_client.assert_called_once_with('COUNTERS_DB')
         assert mock_redis.hdel.call_count == len(port_name_map)
         called_keys = set()
         for call in mock_redis.hdel.call_args_list:
@@ -903,11 +912,12 @@ class TestPortStat(object):
         mock_portstat.multi_asic.get_ns_list_based_on_options.return_value = ['']
         mock_portstat.get_db_client.return_value = mock_db
 
-        portstat_script._reset_fec_rate_fields(mock_portstat)
+        with mock.patch.object(portstat_script, 'SonicV2Connector') as mock_connector:
+            portstat_script._reset_fec_rate_fields(mock_portstat)
 
-        mock_db.get_redis_client.assert_not_called()
+        mock_connector.assert_not_called()
 
-    def test_reset_fec_rate_fields_redis_exception(self):
+    def test_reset_fec_rate_fields_redis_exception(self, capsys):
         # A per-namespace redis failure must be warned about and must not
         # prevent other namespaces from being processed.
         portstat_script = self._load_portstat_script()
@@ -915,14 +925,25 @@ class TestPortStat(object):
         mock_db = mock.MagicMock()
         mock_db.COUNTERS_DB = 'COUNTERS_DB'
         mock_db.get_all.return_value = {'Ethernet0': 'oid:0x1000000000001'}
-        mock_db.get_redis_client.side_effect = Exception("redis down")
 
         mock_portstat = mock.MagicMock()
-        mock_portstat.multi_asic.get_ns_list_based_on_options.return_value = ['asic0']
+        mock_portstat.multi_asic.get_ns_list_based_on_options.return_value = ['asic0', 'asic1']
         mock_portstat.get_db_client.return_value = mock_db
 
-        # Should not raise despite the redis failure.
-        portstat_script._reset_fec_rate_fields(mock_portstat)
+        failed_writer = mock.MagicMock()
+        failed_writer.connect.side_effect = RuntimeError("redis down")
+        mock_writer = mock.MagicMock()
+        with mock.patch.object(portstat_script, 'SonicV2Connector',
+                               side_effect=[failed_writer, mock_writer]) as mock_connector:
+            portstat_script._reset_fec_rate_fields(mock_portstat)
+
+        assert mock_connector.call_args_list == [
+            mock.call(use_unix_socket_path=True, namespace='asic0', authenticate=True),
+            mock.call(use_unix_socket_path=True, namespace='asic1', authenticate=True),
+        ]
+        assert 'redis down' in capsys.readouterr().err
+        mock_writer.get_redis_client.return_value.hdel.assert_called_once_with(
+            'RATES:oid:0x1000000000001', portstat_script.FEC_RATE_RESET_FIELDS)
 
     def _run_portstat_clear_main(self, argv):
         # Run scripts/portstat main() in-process for a clear, with the DB
