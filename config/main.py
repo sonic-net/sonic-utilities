@@ -41,6 +41,7 @@ from utilities_common.db import Db
 from utilities_common.intf_filter import expand_single_intf_filter
 from utilities_common import bgp_util
 import utilities_common.cli as clicommon
+import utilities_common.dhcp_relay_util as dhcp_relay_util
 from utilities_common.helper import get_port_pbh_binding, get_port_acl_binding, update_config
 from utilities_common.general import load_db_config, load_module_from_source
 from .validated_config_db_connector import ValidatedConfigDBConnector
@@ -1919,28 +1920,6 @@ def config_file_yang_validation(filename):
     return True
 
 
-def check_dhcpv4_relay_dependencies(db, object_name, object_type):
-    """Checks if to be deleted interface/VRF is used in DHCPV4_RELAY table."""
-    # Check if has_sonic_dhcpv4_relay flag is enabled
-    feature_table = db.get_table("DEVICE_METADATA")
-    dhcp_relay_feature = feature_table.get("localhost", {})
-    if dhcp_relay_feature.get("has_sonic_dhcpv4_relay") != "True":
-        return
-
-    for relay_vlan, data in db.get_table('DHCPV4_RELAY').items():
-        if object_type == 'interface':
-            source_intf = data.get('source_interface')
-            if source_intf == object_name:
-                raise ValueError(f"Interface '{object_name}' is in use by {relay_vlan}")
-
-        elif object_type == 'vrf':
-            server_vrf = data.get('server_vrf')
-            if server_vrf == object_name:
-                raise ValueError(f"VRF '{object_name}' is in use for dhcp_relay configurations for {relay_vlan}")
-        else:
-            raise ValueError("Unsupported object_type: {}".format(object_type))
-
-
 # This is our main entrypoint - the main 'config' command
 @click.group(cls=clicommon.AbbreviationGroup, context_settings=CONTEXT_SETTINGS)
 @click.pass_context
@@ -3207,11 +3186,8 @@ def remove_portchannel(ctx, portchannel_name):
             ctx.fail("Portchannel {} contains members. Remove members before deleting Portchannel!"
                      .format(portchannel_name))
 
-        # Dont proceed if the port channel is used in dhcpv4_relay
-        try:
-            check_dhcpv4_relay_dependencies(db, portchannel_name, 'interface')
-        except ValueError as e:
-            ctx.fail(str(e))
+        # Dont proceed if the port channel is used in dhcp_relay
+        dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db, portchannel_name, 'interface')
 
     try:
         db.set_entry('PORTCHANNEL', portchannel_name, None)
@@ -6777,6 +6753,7 @@ def remove(ctx, interface_name, ip_addr):
     table_name = get_interface_table_name(interface_name)
     if table_name == "":
         ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan/Loopback]")
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_ip', ip_address)
     interface_addresses = get_interface_ipaddresses(config_db, interface_name)
     # If we deleting the last IP entry of the interface, check whether a static route present for the RIF
     # before deleting the entry and also the RIF.
@@ -7549,6 +7526,7 @@ def bind(ctx, interface_name, vrf_name):
             if (config_db.get_entry(table_name, interface_name).get('vrf_name') == vrf_name):
                 return
 
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_vrf_bind')
     # Clean ip addresses if interface configured
     interface_addresses = get_interface_ipaddresses(config_db, interface_name)
     for ip_address in interface_addresses:
@@ -7611,6 +7589,7 @@ def unbind(ctx, interface_name):
 
     if is_interface_bind_to_vrf(config_db, interface_name) is False:
         return
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_vrf_unbind')
     if table_name == "VLAN_SUB_INTERFACE":
         subintf_entry = config_db.get_entry(table_name, interface_name)
         if 'vrf_name' in subintf_entry:
@@ -8681,11 +8660,8 @@ def del_vrf(ctx, vrf_name):
         syslog_vrf = syslog_data.get("vrf")
         if syslog_vrf == syslog_vrf_dev:
             ctx.fail("Failed to remove VRF device: {} is in use by SYSLOG_SERVER|{}".format(syslog_vrf, syslog_entry))
-    # Dont proceed if the vrf is used in dhcpv4_relay
-    try:
-        check_dhcpv4_relay_dependencies(config_db, vrf_name, 'vrf')
-    except ValueError as e:
-        ctx.fail(str(e))
+    # Dont proceed if the vrf is used in dhcp_relay
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, vrf_name, 'vrf')
 
     if not is_vrf_exists(config_db, vrf_name):
         ctx.fail("VRF {} does not exist!".format(vrf_name))
@@ -9924,11 +9900,8 @@ def del_loopback(ctx, loopback_name):
         if loopback_name not in lo_intfs:
             ctx.fail("{} does not exist".format(loopback_name))
 
-    # Dont proceed if the loopback is used in dhcpv4_relay
-    try:
-        check_dhcpv4_relay_dependencies(config_db, loopback_name, 'interface')
-    except ValueError as e:
-        ctx.fail(str(e))
+    # Dont proceed if the loopback is used in dhcp_relay
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, loopback_name, 'interface')
 
     ips = [ k[1] for k in lo_config_db if type(k) == tuple and k[0] == loopback_name ]
     for ip in ips:
@@ -11324,6 +11297,7 @@ def del_vnet(db, vnet_name):
     if not is_vnet_exists(config_db, vnet_name):
         ctx.fail("VNET {} does not exist!".format(vnet_name))
     else:
+        dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, vnet_name, 'vnet')
         del_interface_bind_to_vnet(config_db, vnet_name)
         del_route_bind_to_vnet(config_db, vnet_name)
 
