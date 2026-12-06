@@ -5,6 +5,7 @@
 
 trigger:
 - master
+- gh-readonly-queue/master/*
 
 resources:
   repositories:
@@ -32,6 +33,7 @@ stages:
     - template: .azure-pipelines/pre-commit-check.yml
 
 - stage: Build
+  condition: and(succeeded(), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/')))
 
   jobs:
   - job:
@@ -214,6 +216,7 @@ stages:
       displayName: "Publish Python wheels for GCU"
 
 - stage: BuildData
+  condition: and(succeeded(), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/')))
 
   jobs:
   - job:
