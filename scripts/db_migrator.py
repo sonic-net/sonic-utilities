@@ -2,12 +2,13 @@
 
 import os
 import argparse
+import copy
 import json
 import sys
 import traceback
 import re
 
-from sonic_py_common import device_info, logger
+from sonic_py_common import device_info, logger, multi_asic
 from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector, SonicDBConfig
 from minigraph import parse_xml
 from utilities_common.helper import update_config
@@ -15,6 +16,7 @@ from utilities_common.helper import update_config
 INIT_CFG_FILE = '/etc/sonic/init_cfg.json'
 MINIGRAPH_FILE = '/etc/sonic/minigraph.xml'
 GOLDEN_CFG_FILE = '/etc/sonic/golden_config_db.json'
+GOLDEN_NATIVE_MARKER = '/etc/sonic/golden_config_native_enabled'
 
 # mock the redis for unit test purposes #
 try:
@@ -34,7 +36,8 @@ SYSLOG_IDENTIFIER = 'db_migrator'
 DEFAULT_NAMESPACE = ''
 CONFIG_SOURCE_AUTO = 'auto'
 CONFIG_SOURCE_GOLDEN = 'golden'
-CONFIG_SOURCES = (CONFIG_SOURCE_AUTO, CONFIG_SOURCE_GOLDEN)
+CONFIG_SOURCE_CONFIG_DB = 'config-db'
+CONFIG_SOURCES = (CONFIG_SOURCE_AUTO, CONFIG_SOURCE_GOLDEN, CONFIG_SOURCE_CONFIG_DB)
 
 
 # Global logger instance
@@ -71,13 +74,23 @@ class DBMigrator():
         if config_source not in CONFIG_SOURCES:
             raise ValueError("Unsupported config source '{}'".format(config_source))
 
+        golden_native = os.path.exists(GOLDEN_NATIVE_MARKER)
+        if golden_native and config_source == CONFIG_SOURCE_AUTO:
+            config_source = CONFIG_SOURCE_CONFIG_DB
+        if golden_native or config_source == CONFIG_SOURCE_CONFIG_DB:
+            if namespace not in (None, DEFAULT_NAMESPACE) or multi_asic.is_multi_asic():
+                raise RuntimeError("Golden-native migration is supported only on single-ASIC devices")
+        if config_source == CONFIG_SOURCE_CONFIG_DB and config_source_file is not None:
+            raise ValueError("The config-db source uses loaded CONFIG_DB, not a source file")
+
         self.config_source = config_source
         self.config_source_file = config_source_file or GOLDEN_CFG_FILE
         self.init_config_file = init_config_file or INIT_CFG_FILE
         self.platform = device_info.get_platform_info().get('platform')
 
-        # Generate config_src_data from the selected configuration source.
-        self.generate_config_src(namespace)
+        # File-based admission must still fail before connecting to CONFIG_DB.
+        if self.config_source != CONFIG_SOURCE_CONFIG_DB:
+            self.generate_config_src(namespace)
 
         db_kwargs = {}
         if socket:
@@ -88,6 +101,9 @@ class DBMigrator():
         else:
             self.configDB = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace, **db_kwargs)
         self.configDB.db_connect('CONFIG_DB')
+
+        if self.config_source == CONFIG_SOURCE_CONFIG_DB:
+            self.generate_config_src(namespace)
 
         if namespace is None:
             self.appDB = ConfigDBConnector(**db_kwargs)
@@ -158,6 +174,11 @@ class DBMigrator():
 
     def generate_config_src(self, ns):
         """Generate config source data for database migration."""
+        if self.config_source == CONFIG_SOURCE_CONFIG_DB:
+            # Keep tuple keys and detach nested values before migration writes.
+            self.config_src_data = copy.deepcopy(self.configDB.get_config())
+            return
+
         golden_config_data = self._load_golden_config(
             ns, required=self.config_source == CONFIG_SOURCE_GOLDEN
         )
@@ -1481,12 +1502,26 @@ class DBMigrator():
         entry = { self.TABLE_FIELD : version }
         self.configDB.set_entry(self.TABLE_NAME, self.TABLE_KEY, entry)
 
-    def common_migration_ops(self):
+    def _load_init_config(self):
         try:
             with open(self.init_config_file) as f:
                 init_db = json.load(f)
         except Exception as e:
             raise Exception(str(e))
+
+        if not isinstance(init_db, dict):
+            raise ValueError("Init configuration must be a JSON object")
+        for table, entries in init_db.items():
+            if not isinstance(entries, dict):
+                raise ValueError("Init configuration table '{}' must be a JSON object".format(table))
+            for key, fields in entries.items():
+                if not isinstance(fields, dict):
+                    raise ValueError("Init configuration entry '{}.{}' must be a JSON object".format(table, key))
+        return init_db
+
+    def common_migration_ops(self, init_db=None):
+        if init_db is None:
+            init_db = self._load_init_config()
 
         for init_cfg_table, table_val in init_db.items():
             log.log_info("Migrating table {} from INIT_CFG to config_db".format(init_cfg_table))
@@ -1524,6 +1559,10 @@ class DBMigrator():
         self.migrate_aaa()
 
     def migrate(self):
+        if self.config_source == CONFIG_SOURCE_CONFIG_DB and (
+                not isinstance(self.config_src_data, dict) or not self.config_src_data):
+            raise ValueError("Selected CONFIG_DB must be a non-empty object")
+        init_db = self._load_init_config()
         version = self.get_version()
         log.log_info('Upgrading from version ' + version)
         while version:
@@ -1532,7 +1571,7 @@ class DBMigrator():
                 raise Exception('Version migrate from %s stuck in same version' % version)
             version = next_version
         # Perform common migration ops
-        self.common_migration_ops()
+        self.common_migration_ops(init_db)
 
 def main():
     try:

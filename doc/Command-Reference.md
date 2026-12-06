@@ -9385,9 +9385,45 @@ The golden file must contain all persistent desired configuration, including the
 `DEVICE_METADATA.localhost` fields and complete coverage of `/etc/sonic/init_cfg.json`.
 The current implementation supports single-ASIC devices only and rejects multi-ASIC devices.
 Before changing CONFIG_DB, the command snapshots both input files and verifies the candidate
-platform, system MAC, and locally available HWSKU against local device identity. Validation,
-CONFIG_DB loading, and database migration use those same snapshots; migration uses the golden
-snapshot as its only configuration source.
+platform and system MAC against local hardware identity. The candidate HWSKU is the desired
+configuration, not an independently trusted hardware identity: it must be explicitly supported
+under the detected platform in the target image. A supported HWSKU change does not require the
+running CONFIG_DB to contain that HWSKU first.
+
+Hardware completeness is checked against the candidate's requested `BREAKOUT_CFG`, using the
+platform and HWSKU definitions rather than the default breakout or running CONFIG_DB. Platforms
+without usable breakout definitions require the selected HWSKU's `port_config.ini` and cannot
+select a breakout through this command. Required port paths and lane/index/subport mappings must
+match the selected hardware layout. Validation, CONFIG_DB loading, and database migration use
+the same snapshots; this explicit golden load uses the golden snapshot as its only migration
+configuration source.
+
+**Golden-native lifecycle**
+
+The marker `/etc/sonic/golden_config_native_enabled` selects golden-native behavior for supported
+single-ASIC devices. It is a path selector, not proof that a golden file is complete or compatible.
+
+- Initialization and image-upgrade migration require complete gold compatible with the target
+  image's init configuration, hardware definitions, and YANG models. Missing, invalid, or
+  incompatible gold fails the operation and leaves pending work available for retry; there is no
+  silent default filling or minigraph fallback.
+- Before activating an upgrade, validate the exact gold with `config load_golden_config
+  --check-only` using the target image's tools, models, and platform files. Validation by the
+  running image alone does not establish target-image compatibility. The installer or
+  orchestrator must enforce this pre-activation gate; this command and the boot selector do not
+  implement that enforcement or automatic rollback to the previous image.
+- Ordinary boots preserve saved configuration, or restored CONFIG_DB during warm boot. Ordinary
+  `config reload` preserves its selected input, defaulting to `/etc/sonic/config_db.json`.
+  Migration uses that loaded CONFIG_DB without reading minigraph or an unused default golden
+  file. The marker does not turn an ordinary boot or reload into a reset to gold.
+- Use `config load_golden_config` explicitly to reset configuration to complete gold.
+  With the marker present, `config load_minigraph` is rejected before changing configuration.
+  Remove the marker deliberately before using the legacy compatibility path.
+
+The filename `golden_config_db.json` alone does not identify its contract. The legacy
+`load_minigraph --override_config` path can consume a sparse override; `load_golden_config`
+requires a complete target-image-compatible configuration. Do not reuse a sparse override as
+golden-native input.
 
 Use `--check-only` to validate the file without changing CONFIG_DB. Use `--migrate-only` to
 validate and migrate CONFIG_DB from the same immutable gold and init snapshots without loading
@@ -9397,7 +9433,7 @@ services, and `-f` bypasses normal system-readiness checks.
 
 - Usage:
   ```
-  config load_golden_config [-y|--yes] [-n|--no_service_restart] [-f|--force] [--check-only | --migrate-only] [<filename>]
+  config load_golden_config [-y|--yes] [-n|--no_service_restart] [-f|--force] [-b|--bypass-lock] [--check-only | --migrate-only] [<filename>]
   ```
 
 ### Loading configuration from minigraph (XML) file

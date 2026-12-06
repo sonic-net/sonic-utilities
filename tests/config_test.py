@@ -13,7 +13,9 @@ import unittest
 import ipaddress
 import types
 
+from contextlib import nullcontext
 from datetime import timezone
+from functools import partial
 from unittest import mock
 from jsonpatch import JsonPatchConflict
 
@@ -497,7 +499,14 @@ class TestConfigSave(object):
         import config.main
         importlib.reload(config.main)
 
-    def test_config_save(self, get_cmd_module, setup_single_broadcom_asic):
+    @pytest.mark.parametrize("golden_native", [False, True])
+    def test_config_save(self, get_cmd_module, setup_single_broadcom_asic, monkeypatch, tmp_path, golden_native):
+        (config, show) = get_cmd_module
+        marker = tmp_path / "golden_config_native_enabled"
+        if golden_native:
+            marker.touch()
+        monkeypatch.setattr(config, "GOLDEN_NATIVE_MARKER", str(marker))
+
         def read_json_file_side_effect(filename):
             return {}
 
@@ -511,8 +520,6 @@ class TestConfigSave(object):
                        mock.MagicMock(side_effect=read_json_file_side_effect)),\
             mock.patch('config.main.open',
                        mock.MagicMock(return_value=mock_file)):
-            (config, show) = get_cmd_module
-
             runner = CliRunner()
 
             result = runner.invoke(config.config.commands["save"], ["-y"])
@@ -1061,6 +1068,323 @@ class TestConfigReload(object):
         dbconnector.load_namespace_config()
 
 
+class TestGoldenNativeReload(object):
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "1"
+        importlib.reload(config)
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        from .mock_tables import dbconnector, mock_single_asic
+        importlib.reload(mock_single_asic)
+        dbconnector.load_namespace_config()
+
+    @pytest.fixture
+    def reload_env(self, tmp_path, monkeypatch, setup_single_broadcom_asic):
+        env = types.SimpleNamespace(
+            events=[], commands=[], snapshots=[], loaded=[],
+            fail_stage=None, initialized=True, valid=True,
+            on_stop=lambda: None, on_flush=lambda: None,
+            init_data={"FEATURE": {"bgp": {"state": "enabled"}}},
+            saved_data={"DEVICE_METADATA": {"localhost": {"hwsku": "Force10-S6000"}},
+                        "PORT": {"Ethernet0": {"admin_status": "up"}}},
+        )
+        env.explicit_data = copy.deepcopy(env.saved_data)
+        env.explicit_data["PORT"]["Ethernet0"]["admin_status"] = "down"
+        env.yang_data = {"sonic-port:sonic-port": {"PORT": {"PORT_LIST": []}}}
+        for name, data in (("init", env.init_data), ("saved", env.saved_data),
+                           ("explicit", env.explicit_data), ("yang", env.yang_data)):
+            path = tmp_path / (name + ".json")
+            path.write_text(json.dumps(data))
+            setattr(env, name, path)
+        env.marker = tmp_path / "golden_config_native_enabled"
+        env.marker.touch()
+        env.migrator = tmp_path / "db_migrator.py"
+        env.migrator.write_text("#!/usr/bin/env python3\n")
+        env.migrator.chmod(0o700)
+        unused_gold = tmp_path / "golden_config_db.json"
+        unused_gold.write_text("not valid JSON")
+        for name, value in (
+                ("GOLDEN_NATIVE_MARKER", env.marker), ("DB_MIGRATOR_PATH", env.migrator),
+                ("DEFAULT_CONFIG_DB_FILE", env.saved), ("DEFAULT_CONFIG_YANG_FILE", env.yang),
+                ("DEFAULT_GOLDEN_CONFIG_DB_FILE", unused_gold)):
+            monkeypatch.setattr(config, name, str(value))
+        command = config.config.commands["reload"]
+        monkeypatch.setattr(command, "callback", partial(command.callback, init_config_file=str(env.init)))
+
+        real_open = open
+
+        def selected_open(filename, *args, **kwargs):
+            if filename == "/dev/stdin":
+                return nullcontext(click.get_text_stream("stdin"))
+            return real_open(filename, *args, **kwargs)
+
+        monkeypatch.setattr(config, "open", selected_open, raising=False)
+
+        def validate(filename):
+            env.snapshots.append(filename)
+            with real_open(filename) as selected:
+                json.load(selected)
+            return env.valid
+
+        env.validate = mock.Mock(side_effect=validate)
+        monkeypatch.setattr(config, "config_file_yang_validation", env.validate)
+        env.convert = mock.Mock(return_value=types.SimpleNamespace(stdout=json.dumps(env.explicit_data)))
+        monkeypatch.setattr(config.subprocess, "run", env.convert)
+        env.hwsku = mock.Mock()
+        env.hwsku.communicate.return_value = ("Force10-S6000", None)
+        monkeypatch.setattr(config.subprocess, "Popen", mock.Mock(return_value=env.hwsku))
+        env.infer_sysinfo = mock.Mock(wraps=config.load_sysinfo_if_missing)
+        monkeypatch.setattr(config, "load_sysinfo_if_missing", env.infer_sysinfo)
+        monkeypatch.setattr(config, "_is_system_starting", lambda: False)
+        monkeypatch.setattr(config, "_swss_ready", lambda: True)
+        swss = mock.Mock()
+        swss.RestartWaiter.isFastBootInProgress.return_value = False
+        swss.RestartWaiter.isWarmBootInProgress.return_value = False
+        monkeypatch.setattr(config, "swsscommon", swss)
+
+        def set_initialized(key, value):
+            assert (key, value) == ("CONFIG_DB_INITIALIZED", 1)
+            env.events.append("initialized")
+            return env.initialized
+
+        env.client = mock.Mock()
+        env.client.set.side_effect = set_initialized
+
+        def flush(namespace):
+            assert namespace == config.DEFAULT_NAMESPACE
+            env.events.append("flush")
+            env.on_flush()
+            return env.client, types.SimpleNamespace(INIT_INDICATOR="CONFIG_DB_INITIALIZED")
+
+        def stop():
+            env.events.append("stop")
+            env.on_stop()
+
+        monkeypatch.setattr(config, "flush_configdb", flush)
+        monkeypatch.setattr(config, "_stop_services", stop)
+        for name in ("delete_transceiver_tables", "delete_bgp_peer_table",
+                     "update_sonic_environment", "_reset_failed_services", "_restart_services"):
+            monkeypatch.setattr(config, name, lambda name=name: env.events.append(name))
+
+        def run_command(command, **kwargs):
+            env.commands.append(command)
+            if command[0] == config.DB_MIGRATOR_PATH:
+                env.events.append("migrate")
+                assert all(os.path.isfile(path) for path in env.snapshots)
+                stage = "migrate"
+            elif "-H" in command:
+                env.events.append("sysinfo")
+                stage = "sysinfo"
+            else:
+                assert command[0] == config.SONIC_CFGGEN_PATH
+                assert "--write-to-db" in command
+                env.events.append("cfggen")
+                for index, argument in enumerate(command[:-1]):
+                    if argument == "-j":
+                        path = command[index + 1]
+                        with real_open(path) as source:
+                            env.loaded.append(json.load(source))
+                        env.snapshots.append(path)
+                stage = "cfggen"
+            if env.fail_stage == stage:
+                raise click.ClickException("injected {} failure".format(stage))
+
+        monkeypatch.setattr(config.clicommon, "run_command", run_command)
+
+        def invoke(args=(), stdin=None, command="reload"):
+            return CliRunner().invoke(
+                config.config.commands[command], ["-y", "-b"] + list(args), obj=Db(), input=stdin
+            )
+
+        env.invoke = invoke
+        return env
+
+    @pytest.mark.parametrize("source", ["saved", "explicit", "stdin", "yang-default", "yang-explicit"])
+    def test_preserves_selected_config_and_migrates_loaded_state(self, reload_env, source):
+        env = reload_env
+        args, stdin = [], None
+        expected = env.saved_data
+        if source == "explicit":
+            args = [str(env.explicit)]
+            expected = env.explicit_data
+        elif source == "stdin":
+            args, stdin = ["/dev/stdin"], json.dumps(env.explicit_data)
+            expected = env.explicit_data
+        elif source.startswith("yang"):
+            args = ["-t", "config_yang"]
+            if source == "yang-explicit":
+                args.append(str(env.yang))
+            expected = env.explicit_data
+        result = env.invoke(args, stdin)
+        assert result.exit_code == 0, result.output
+        assert env.loaded == [env.init_data, expected]
+        migration = next(cmd for cmd in env.commands if cmd[0] == str(env.migrator))
+        assert migration[migration.index("--config-source") + 1] == "config-db"
+        assert "--config-source-file" not in migration
+        assert env.events.index("cfggen") < env.events.index("migrate") < env.events.index("initialized")
+        assert env.events.index("initialized") < env.events.index("_restart_services")
+        env.infer_sysinfo.assert_not_called()
+        assert "sysinfo" not in env.events
+        assert all(not os.path.exists(path) for path in env.snapshots)
+        if source.startswith("yang"):
+            env.convert.assert_called_once()
+            conversion = env.convert.call_args.args[0]
+            assert conversion[1] == "-Y" and conversion[-1] == "--print-data"
+            assert conversion[2] != str(env.yang)
+        else:
+            env.convert.assert_not_called()
+
+    @pytest.mark.parametrize("args", [[], ["-f"], ["-n"]])
+    def test_snapshots_survive_source_replacement(self, reload_env, args):
+        env = reload_env
+
+        def replace_sources():
+            env.saved.write_text("{}")
+            env.init.write_text("{}")
+
+        if "-n" in args:
+            env.on_flush = replace_sources
+        else:
+            env.on_stop = replace_sources
+        result = env.invoke(args)
+        assert result.exit_code == 0, result.output
+        assert env.loaded == [env.init_data, env.saved_data]
+        assert ("stop" in env.events) == ("-n" not in args)
+        assert ("_restart_services" in env.events) == ("-n" not in args)
+        assert all(not os.path.exists(path) for path in env.snapshots)
+
+    def test_explicit_sysinfo_is_preserved(self, reload_env):
+        result = reload_env.invoke(["-n", "-l"])
+        assert result.exit_code == 0, result.output
+        assert "sysinfo" in reload_env.events
+        reload_env.hwsku.communicate.assert_called_once()
+        reload_env.infer_sysinfo.assert_not_called()
+
+    @pytest.mark.parametrize("kind", ["missing", "nonexecutable", "directory"])
+    def test_requires_executable_migrator_before_mutation(self, reload_env, kind):
+        env = reload_env
+        if kind == "nonexecutable":
+            env.migrator.chmod(0o600)
+        else:
+            env.migrator.unlink()
+            if kind == "directory":
+                env.migrator.mkdir()
+        result = env.invoke(["-f"])
+        assert result.exit_code != 0
+        assert "migrator" in result.output.lower()
+        assert env.events == []
+
+    @pytest.mark.parametrize("contents", [None, "", "{", "{}", "[]", "null"])
+    def test_rejects_invalid_selected_config_before_mutation(self, reload_env, contents):
+        env = reload_env
+        if contents is None:
+            env.saved.unlink()
+        else:
+            env.saved.write_text(contents)
+        result = env.invoke(["-f"])
+        assert result.exit_code != 0
+        assert "Failed to prepare configuration" in result.output
+        assert env.events == []
+
+    def test_unreadable_source_is_reported_before_mutation(self, reload_env, monkeypatch):
+        env = reload_env
+        original_open = config.open
+
+        def unreadable_selected(filename, *args, **kwargs):
+            if filename == str(env.saved):
+                raise PermissionError("selected configuration is unreadable")
+            return original_open(filename, *args, **kwargs)
+
+        monkeypatch.setattr(config, "open", unreadable_selected)
+        result = env.invoke(["-f"])
+        assert result.exit_code != 0
+        assert "selected configuration is unreadable" in result.output
+        assert env.events == []
+
+    @pytest.mark.parametrize("init_data", [[], {"FEATURE": []}, {"FEATURE": {"bgp": []}}])
+    def test_rejects_malformed_init_before_mutation(self, reload_env, init_data):
+        env = reload_env
+        env.init.write_text(json.dumps(init_data))
+        result = env.invoke(["-f"])
+        assert result.exit_code != 0
+        assert "init config" in result.output.lower()
+        assert env.events == []
+        assert all(not os.path.exists(path) for path in env.snapshots)
+
+    @pytest.mark.parametrize("converted", [None, "{", "{}", "[]"])
+    def test_rejects_failed_or_invalid_yang_conversion(self, reload_env, converted):
+        env = reload_env
+        if converted is None:
+            env.convert.side_effect = subprocess.CalledProcessError(1, "sonic-cfggen")
+        else:
+            env.convert.return_value.stdout = converted
+        result = env.invoke(["-f", "-t", "config_yang"])
+        assert result.exit_code != 0
+        assert "Failed to prepare configuration" in result.output
+        assert env.events == []
+
+    def test_force_does_not_bypass_yang_validation(self, reload_env):
+        env = reload_env
+        env.valid = False
+        result = env.invoke(["-f"])
+        assert result.exit_code != 0
+        assert "failed YANG validation" in result.output
+        assert env.events == []
+        assert all(not os.path.exists(path) for path in env.snapshots)
+
+    @pytest.mark.parametrize("unsupported", ["multi-asic", "multiple-files"])
+    def test_rejects_unsupported_scope_before_mutation(self, reload_env, monkeypatch, unsupported):
+        env = reload_env
+        args = ["-f"]
+        if unsupported == "multi-asic":
+            monkeypatch.setattr(config.multi_asic, "is_multi_asic", lambda: True)
+        else:
+            args.append("{},{}".format(env.saved, env.explicit))
+        result = env.invoke(args)
+        assert result.exit_code != 0
+        assert env.events == []
+
+    @pytest.mark.parametrize("stage", ["cfggen", "migrate", "initialized"])
+    def test_failure_never_acknowledges_early_or_restarts_services(self, reload_env, stage):
+        env = reload_env
+        env.fail_stage = stage
+        env.initialized = stage != "initialized"
+        result = env.invoke()
+        assert result.exit_code != 0
+        assert "_restart_services" not in env.events
+        assert "update_sonic_environment" not in env.events
+        if stage == "initialized":
+            assert "Failed to mark CONFIG_DB initialized" in result.output
+            assert env.events.index("migrate") < env.events.index("initialized")
+        else:
+            assert "injected {} failure".format(stage) in result.output
+            env.client.set.assert_not_called()
+        assert all(not os.path.exists(path) for path in env.snapshots)
+
+    def test_load_minigraph_rejects_before_override_validation(self, reload_env):
+        env = reload_env
+        result = env.invoke(["-o", "-p", str(env.saved.parent / "missing.json")], command="load_minigraph")
+        assert result.exit_code != 0
+        assert str(env.marker) in result.output
+        assert env.events == []
+        env.validate.assert_not_called()
+
+    def test_marker_off_preserves_optional_migrator_and_implicit_sysinfo(self, reload_env):
+        env = reload_env
+        env.marker.unlink()
+        env.migrator.unlink()
+        result = env.invoke(["-n"])
+        assert result.exit_code == 0, result.output
+        env.infer_sysinfo.assert_called_once_with(env.saved_data)
+        assert "sysinfo" in env.events
+        assert "initialized" in env.events
+        assert "migrate" not in env.events
+        assert env.loaded == [env.init_data, env.saved_data]
+
+
 class TestLoadGoldenConfig(object):
     @classmethod
     def setup_class(cls):
@@ -1134,7 +1458,7 @@ class TestLoadGoldenConfig(object):
                 mock.patch.object(
                     config.device_info,
                     "get_hwsku",
-                    return_value="Force10-S6000"), \
+                    side_effect=AssertionError("Running HWSKU is not hardware identity")), \
                 mock.patch.object(
                     config.device_info,
                     "get_system_mac",
@@ -1318,6 +1642,7 @@ class TestLoadGoldenConfig(object):
             with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
                     mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False), \
                     mock.patch.object(config, "config_file_yang_validation", return_value=True), \
+                    mock.patch.object(config, "_require_db_migrator"), \
                     mock.patch.object(config, "migrate_db_to_lastest") as mock_migrate, \
                     mock.patch(
                         "utilities_common.cli.run_command",
@@ -1563,7 +1888,7 @@ class TestLoadGoldenConfig(object):
                 mock.patch.object(
                     config.device_info,
                     "get_hwsku",
-                    return_value="Force10-S6000"), \
+                    return_value="Other-HWSKU") as mock_get_hwsku, \
                 mock.patch.object(
                     config.device_info,
                     "get_system_mac",
@@ -1572,15 +1897,14 @@ class TestLoadGoldenConfig(object):
 
         assert identity == {
             "platform": "x86_64-kvm_x86_64-r0",
-            "hwsku": "Force10-S6000",
             "mac": "00:01:02:03:04:05",
         }
+        mock_get_hwsku.assert_not_called()
         mock_get_platform.assert_called_once_with(config_db=None)
         mock_get_system_mac.assert_called_once_with(hostname="trusted-host")
 
     @pytest.mark.parametrize("field,candidate_value,trusted_value", [
         ("platform", "x86_64-other-r0", "x86_64-kvm_x86_64-r0"),
-        ("hwsku", "Other-HWSKU", "Force10-S6000"),
         ("mac", "00:01:02:03:04:06", "00:01:02:03:04:05"),
     ])
     def test_mismatched_device_identity_fails_closed(
@@ -1591,8 +1915,7 @@ class TestLoadGoldenConfig(object):
         golden_config["DEVICE_METADATA"]["localhost"][field] = candidate_value
         trusted_identity = {
             "platform": "x86_64-kvm_x86_64-r0",
-            "mac": "00:01:02:03:04:05",
-            "hwsku": "Force10-S6000"
+            "mac": "00:01:02:03:04:05"
         }
         trusted_identity[field] = trusted_value
 
@@ -1633,8 +1956,7 @@ class TestLoadGoldenConfig(object):
                         "_read_trusted_golden_native_identity",
                         return_value={
                             "platform": "x86_64-kvm_x86_64-r0",
-                            "mac": "00-01-02-03-04-05",
-                            "hwsku": "Force10-S6000"
+                            "mac": "00-01-02-03-04-05"
                         }):
                 result = runner.invoke(
                     config.config.commands["load_golden_config"],
@@ -1723,6 +2045,232 @@ class TestLoadGoldenConfig(object):
     @classmethod
     def teardown_class(cls):
         os.environ['UTILITIES_UNIT_TESTING'] = "0"
+
+
+class TestGoldenNativeHardwareAdmission:
+    @pytest.fixture
+    def hardware_case(self, get_cmd_module, tmp_path, monkeypatch):
+        config, _ = get_cmd_module
+        golden = TestLoadGoldenConfig._valid_golden_config()
+        metadata = golden["DEVICE_METADATA"]["localhost"]
+        platform_dir = tmp_path / metadata["platform"]
+        sku_dir = platform_dir / metadata["hwsku"]
+        sku_dir.mkdir(parents=True)
+        platform_file = platform_dir / "platform.json"
+        hwsku_file = sku_dir / "hwsku.json"
+        TestLoadGoldenConfig._write_json(platform_file, {
+            "interfaces": {
+                "Ethernet0": {
+                    "lanes": "0,1,2,3",
+                    "index": "0,0,0,0",
+                    "breakout_modes": {
+                        "4x25G": ["Eth0", "Eth1", "Eth2", "Eth3"],
+                        "1x100G": ["Eth0"],
+                        "1x100G[40G]": ["Eth0"],
+                        "1x50G(2)+2x25G(2)": ["Eth0", "Eth2", "Eth3"]
+                    }
+                }
+            },
+            "asic_sensors": {"poll_interval": 10, "poll_admin_status": "enable"}
+        })
+        TestLoadGoldenConfig._write_json(hwsku_file, {
+            "interfaces": {"Ethernet0": {"default_brkout_mode": "4x25G", "role": "Ext"}}
+        })
+        golden["BREAKOUT_CFG"] = {"Ethernet0": {"brkout_mode": "1x100G"}}
+        golden["PORT"]["Ethernet0"].update(lanes="0,1,2,3", subport="0", role="Ext")
+        golden["ASIC_SENSORS"] = {
+            "ASIC_SENSORS_POLLER_INTERVAL": {"interval": 10},
+            "ASIC_SENSORS_POLLER_STATUS": {"admin_status": "enable"}
+        }
+        init_file = tmp_path / "init_cfg.json"
+        TestLoadGoldenConfig._write_json(init_file, TestLoadGoldenConfig._valid_init_config())
+        monkeypatch.setattr(config.device_info, "HOST_DEVICE_PATH", str(tmp_path))
+        monkeypatch.setattr(config.device_info, "get_platform", lambda **kwargs: metadata["platform"])
+        monkeypatch.setattr(config.device_info, "get_hostname", lambda: "sonic")
+        monkeypatch.setattr(config.device_info, "get_system_mac", lambda **kwargs: metadata["mac"])
+        monkeypatch.setattr(config.multi_asic, "is_multi_asic", lambda: False)
+        monkeypatch.setattr(config, "config_file_yang_validation", lambda filename: True)
+        monkeypatch.setattr(config, "INIT_CFG_FILE", str(init_file))
+        return config, golden, platform_file, hwsku_file
+
+    @staticmethod
+    def _invoke(hardware_case, options=("--check-only",)):
+        config, golden, platform_file, _ = hardware_case
+        golden_file = platform_file.parent / "golden.json"
+        TestLoadGoldenConfig._write_json(golden_file, golden)
+        return CliRunner().invoke(
+            config.config.commands["load_golden_config"], [*options, "-b", str(golden_file)]
+        )
+
+    @pytest.mark.parametrize("running_hwsku", ["Other-HWSKU", None])
+    def test_supported_desired_sku_and_nondefault_breakout(self, hardware_case, running_hwsku):
+        config, golden, _, _ = hardware_case
+        with mock.patch.object(config.device_info, "get_hwsku", return_value=running_hwsku) as live_sku, \
+                mock.patch.object(config.subprocess, "run", side_effect=AssertionError("No generic cfggen fallback")), \
+                mock.patch.object(config, "_invoke_golden_native_reload") as reload:
+            result = self._invoke(hardware_case)
+
+        assert result.exit_code == 0, result.output
+        assert set(golden["PORT"]) == {"Ethernet0"}
+        live_sku.assert_not_called()
+        reload.assert_not_called()
+
+    def test_requested_mixed_breakout_uses_canonical_children(self, hardware_case):
+        _, golden, _, _ = hardware_case
+        golden["BREAKOUT_CFG"]["Ethernet0"]["brkout_mode"] = "1x50G(2)+2x25G(2)"
+        golden["PORT"] = {
+            "Ethernet0": {"alias": "Eth0", "lanes": "0,1", "index": "0", "subport": "1",
+                          "speed": "50000", "role": "Ext"},
+            "Ethernet2": {"alias": "Eth2", "lanes": "2", "index": "0", "subport": "3",
+                          "speed": "25000", "role": "Ext"},
+            "Ethernet3": {"alias": "Eth3", "lanes": "3", "index": "0", "subport": "4",
+                          "speed": "25000", "role": "Ext"}
+        }
+        result = self._invoke(hardware_case)
+        assert result.exit_code == 0, result.output
+
+    def test_alias_and_supported_speed_overrides_are_preserved(self, hardware_case):
+        _, golden, _, _ = hardware_case
+        golden["BREAKOUT_CFG"]["Ethernet0"]["brkout_mode"] = "1x100G[40G]"
+        golden["PORT"]["Ethernet0"].update(alias="custom-alias", speed="40000")
+        result = self._invoke(hardware_case)
+        assert result.exit_code == 0, result.output
+
+    def test_explicit_supported_sku_directory_link(self, hardware_case):
+        _, _, platform_file, hwsku_file = hardware_case
+        sku_dir = hwsku_file.parent
+        shared_sku = platform_file.parent / "shared-sku"
+        sku_dir.rename(shared_sku)
+        sku_dir.symlink_to(shared_sku, target_is_directory=True)
+        result = self._invoke(hardware_case)
+        assert result.exit_code == 0, result.output
+
+    @pytest.mark.parametrize("field,value", [("lanes", [0, 1, 2, 3]), ("index", 0)])
+    def test_malformed_platform_port_reports_admission_error(self, hardware_case, field, value):
+        config, _, platform_file, _ = hardware_case
+        platform = json.loads(platform_file.read_text())
+        platform["interfaces"]["Ethernet0"][field] = value
+        TestLoadGoldenConfig._write_json(platform_file, platform)
+        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
+            result = self._invoke(hardware_case, ("-y",))
+        assert result.exit_code != 0
+        reload.assert_not_called()
+        assert "Failed to validate HWSKU" in result.output, repr(result.exception)
+
+    @pytest.mark.parametrize("field,value", [
+        ("lanes", "4,5,6,7"), ("index", "1"), ("subport", "1")
+    ])
+    def test_inconsistent_port_structure_fails_before_reload(self, hardware_case, field, value):
+        config, golden, _, _ = hardware_case
+        golden["PORT"]["Ethernet0"][field] = value
+        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
+            result = self._invoke(hardware_case, ("-y",))
+        assert result.exit_code != 0
+        assert "PORT.Ethernet0.{}".format(field) in result.output
+        reload.assert_not_called()
+
+    @pytest.mark.parametrize("table,key,field", [
+        ("PORT", "Ethernet0", "role"),
+        ("PORT", "Ethernet0", "lanes"),
+        ("ASIC_SENSORS", "ASIC_SENSORS_POLLER_INTERVAL", "interval")
+    ])
+    def test_target_image_fields_remain_required(self, hardware_case, table, key, field):
+        config, golden, _, _ = hardware_case
+        del golden[table][key][field]
+        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
+            result = self._invoke(hardware_case, ("-y",))
+        assert result.exit_code != 0
+        assert "{}.{}.{}".format(table, key, field) in result.output
+        reload.assert_not_called()
+
+    @pytest.mark.parametrize("breakout,diagnostic", [
+        ({}, "missing: Ethernet0"),
+        ({"Ethernet0": {}}, "brkout_mode"),
+        ({"Ethernet0": {"brkout_mode": "8x100G"}}, "Failed to validate HWSKU"),
+        ({"Ethernet0": {"brkout_mode": "1x100G"}, "Ethernet4": {"brkout_mode": "1x100G"}},
+         "unknown: Ethernet4")
+    ])
+    def test_invalid_breakout_fails_before_reload(self, hardware_case, breakout, diagnostic):
+        config, golden, _, _ = hardware_case
+        golden["BREAKOUT_CFG"] = breakout
+        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
+            result = self._invoke(hardware_case, ("-y",))
+        assert result.exit_code != 0
+        assert diagnostic in result.output
+        reload.assert_not_called()
+
+    @pytest.mark.parametrize("hwsku", ["Unavailable-SKU", "../Force10-S6000", "other/sku", "other\\sku", " sku "])
+    def test_unsupported_or_unsafe_sku_fails_before_reload(self, hardware_case, hwsku):
+        config, golden, _, _ = hardware_case
+        golden["DEVICE_METADATA"]["localhost"]["hwsku"] = hwsku
+        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
+            result = self._invoke(hardware_case, ("-y",))
+        assert result.exit_code != 0
+        assert "HWSKU" in result.output or "hwsku path component" in result.output
+        reload.assert_not_called()
+
+    @pytest.mark.parametrize("source,contents", [
+        ("platform", "{"),
+        ("platform", '{"interfaces": {}}'),
+        ("hwsku", '{"interfaces": []}'),
+        ("hwsku", '{}'),
+        ("platform", '{"asic_sensors": {}}')
+    ])
+    def test_invalid_authoritative_json_does_not_fall_back_to_ini(self, hardware_case, source, contents):
+        config, golden, platform_file, hwsku_file = hardware_case
+        (hwsku_file.parent / "port_config.ini").write_text(
+            "# name lanes alias index speed\nEthernet0 0,1,2,3 Eth0 0 100000\n"
+        )
+        golden.pop("BREAKOUT_CFG")
+        (platform_file if source == "platform" else hwsku_file).write_text(contents)
+        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
+            result = self._invoke(hardware_case, ("-y",))
+        assert result.exit_code != 0
+        reload.assert_not_called()
+
+    def test_broken_platform_link_does_not_fall_back_to_ini(self, hardware_case):
+        config, _, platform_file, hwsku_file = hardware_case
+        platform_file.unlink()
+        platform_file.symlink_to(platform_file.parent / "absent.json")
+        (hwsku_file.parent / "port_config.ini").write_text("Ethernet0 0,1,2,3 Eth0 0\n")
+        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
+            result = self._invoke(hardware_case, ("-y",))
+        assert result.exit_code != 0
+        assert "platform config" in result.output
+        reload.assert_not_called()
+
+    @pytest.mark.parametrize("request_breakout", [False, True])
+    def test_explicit_ini_support_with_sensor_only_platform(self, hardware_case, request_breakout):
+        _, golden, platform_file, hwsku_file = hardware_case
+        TestLoadGoldenConfig._write_json(platform_file, {
+            "asic_sensors": {"poll_interval": 10, "poll_admin_status": "enable"}
+        })
+        hwsku_file.unlink()
+        (hwsku_file.parent / "port_config.ini").write_text(
+            "# name lanes alias index speed\nEthernet0 0,1,2,3 Eth0 0 100000\n"
+        )
+        if not request_breakout:
+            golden.pop("BREAKOUT_CFG")
+        result = self._invoke(hardware_case)
+        if request_breakout:
+            assert result.exit_code != 0
+            assert "requires platform.json and hwsku.json" in result.output
+        else:
+            assert result.exit_code == 0, result.output
+
+    @pytest.mark.parametrize("contents", [None, ""])
+    def test_missing_or_empty_explicit_ini_fails_before_reload(self, hardware_case, contents):
+        config, golden, platform_file, hwsku_file = hardware_case
+        platform_file.unlink()
+        hwsku_file.unlink()
+        golden.pop("BREAKOUT_CFG")
+        if contents is not None:
+            (hwsku_file.parent / "port_config.ini").write_text(contents)
+        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
+            result = self._invoke(hardware_case, ("-y",))
+        assert result.exit_code != 0
+        assert "Failed to validate HWSKU" in result.output
+        reload.assert_not_called()
 
 
 class TestBMPConfig(object):

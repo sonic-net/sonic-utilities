@@ -767,6 +767,61 @@ class TestConfigSourceSelection(object):
         with open(filename, 'w') as config_file:
             json.dump(data, config_file)
 
+    @pytest.mark.parametrize("namespace", [None, ""])
+    @pytest.mark.parametrize("source,marker_enabled", [
+        ("auto", True), ("config-db", True), ("config-db", False)
+    ])
+    def test_loaded_source_preserves_selected_config(self, tmp_path, namespace, source, marker_enabled):
+        import db_migrator
+
+        marker = tmp_path / "golden_config_native_enabled"
+        if marker_enabled:
+            marker.touch()
+        selected = {
+            "DEVICE_METADATA": {"localhost": {"hostname": "selected", "routing_config_mode": "unified"}},
+            "VLAN_MEMBER": {("Vlan1000", "Ethernet0"): {"tagging_mode": "untagged"}},
+            "ACL_TABLE": {"DATAACL": {"ports": ["Ethernet0"]}},
+        }
+        config_db = mock.Mock()
+
+        def read_connected_config():
+            config_db.db_connect.assert_called_once_with('CONFIG_DB')
+            return selected
+
+        config_db.get_config.side_effect = read_connected_config
+        with mock.patch.object(db_migrator, 'GOLDEN_NATIVE_MARKER', str(marker)), \
+                mock.patch.object(db_migrator.multi_asic, 'is_multi_asic', return_value=False), \
+                mock.patch.object(db_migrator, 'ConfigDBConnector', side_effect=[config_db, mock.Mock()]), \
+                mock.patch.object(db_migrator.device_info, 'get_sonic_version_info',
+                                  return_value={"asic_type": "broadcom"}), \
+                mock.patch.object(db_migrator.DBMigrator, '_load_golden_config') as load_gold, \
+                mock.patch.object(db_migrator, 'parse_xml') as parse_xml:
+            dbmgtr = db_migrator.DBMigrator(namespace, config_source=source)
+
+        assert dbmgtr.config_source == db_migrator.CONFIG_SOURCE_CONFIG_DB
+        assert dbmgtr.config_src_data == selected
+        selected["DEVICE_METADATA"]["localhost"]["routing_config_mode"] = "split"
+        selected["ACL_TABLE"]["DATAACL"]["ports"].append("Ethernet4")
+        assert dbmgtr.config_src_data["DEVICE_METADATA"]["localhost"]["routing_config_mode"] == "unified"
+        assert dbmgtr.config_src_data["ACL_TABLE"]["DATAACL"]["ports"] == ["Ethernet0"]
+        assert ("Vlan1000", "Ethernet0") in dbmgtr.config_src_data["VLAN_MEMBER"]
+        config_db.set_entry.assert_not_called()
+        load_gold.assert_not_called()
+        parse_xml.assert_not_called()
+
+    @pytest.mark.parametrize("namespace,multi_asic_device", [("asic0", False), (None, True), ("", True)])
+    def test_marker_rejects_unsupported_scope_before_connecting(self, tmp_path, namespace, multi_asic_device):
+        import db_migrator
+
+        marker = tmp_path / "golden_config_native_enabled"
+        marker.touch()
+        with mock.patch.object(db_migrator, 'GOLDEN_NATIVE_MARKER', str(marker)), \
+                mock.patch.object(db_migrator.multi_asic, 'is_multi_asic', return_value=multi_asic_device), \
+                mock.patch.object(db_migrator, 'ConfigDBConnector') as connector, \
+                pytest.raises(RuntimeError, match="single-ASIC"):
+            db_migrator.DBMigrator(namespace)
+        connector.assert_not_called()
+
     def test_golden_source_ignores_existing_corrupt_minigraph(self, tmp_path):
         import db_migrator
 
@@ -815,6 +870,105 @@ class TestConfigSourceSelection(object):
                 config_source=db_migrator.CONFIG_SOURCE_GOLDEN,
                 config_source_file=str(malformed_path)
             )
+
+
+class TestMigrationAdmission(object):
+    @pytest.fixture
+    def migrator(self, tmp_path):
+        import db_migrator
+
+        dbmgtr = db_migrator.DBMigrator.__new__(db_migrator.DBMigrator)
+        dbmgtr.CURRENT_VERSION = 'version_202605_01'
+        dbmgtr.TABLE_NAME = 'VERSIONS'
+        dbmgtr.TABLE_KEY = 'DATABASE'
+        dbmgtr.TABLE_FIELD = 'VERSION'
+        dbmgtr.configDB = mock.Mock()
+        dbmgtr.configDB.get_entry.return_value = {}
+        dbmgtr.config_source = db_migrator.CONFIG_SOURCE_CONFIG_DB
+        dbmgtr.config_src_data = {"DEVICE_METADATA": {"localhost": {"hostname": "selected"}}}
+        dbmgtr.init_config_file = str(tmp_path / "init_cfg.json")
+        dbmgtr.version_unknown = mock.Mock(return_value=None)
+        dbmgtr.asic_type = "mellanox"
+        dbmgtr.hwsku = "test"
+        for operation in ("migrate_telemetry_to_gnmi", "update_edgezone_aggregator_config",
+                          "migrate_routing_config_mode", "migrate_tacplus", "migrate_aaa"):
+            setattr(dbmgtr, operation, mock.Mock())
+        return dbmgtr
+
+    @pytest.mark.parametrize("content,error", [
+        (None, "No such file"),
+        ("{", "Expecting property name"),
+        ("[]", "Init configuration must be a JSON object"),
+        ('{"FEATURE": []}', "Init configuration table 'FEATURE' must be a JSON object"),
+        ('{"FEATURE": {"bgp": true}}', "Init configuration entry 'FEATURE.bgp' must be a JSON object"),
+    ])
+    def test_invalid_init_fails_before_migration_writes(self, migrator, content, error):
+        if content is not None:
+            with open(migrator.init_config_file, 'w') as init_file:
+                init_file.write(content)
+
+        with mock.patch.object(migrator, 'common_migration_ops') as common_ops, \
+                pytest.raises(Exception, match=error):
+            migrator.migrate()
+
+        migrator.version_unknown.assert_not_called()
+        migrator.configDB.set_entry.assert_not_called()
+        common_ops.assert_not_called()
+
+    def test_unreadable_init_fails_before_migration_writes(self, migrator):
+        with mock.patch('builtins.open', side_effect=PermissionError("init permission denied")), \
+                mock.patch.object(migrator, 'common_migration_ops') as common_ops, \
+                pytest.raises(Exception, match="init permission denied"):
+            migrator.migrate()
+
+        migrator.version_unknown.assert_not_called()
+        migrator.configDB.set_entry.assert_not_called()
+        common_ops.assert_not_called()
+
+    def test_init_is_admitted_once_and_current_fields_win(self, migrator):
+        with open(migrator.init_config_file, 'w') as init_file:
+            json.dump({"FEATURE": {"bgp": {"state": "enabled", "auto_restart": "enabled"}}}, init_file)
+
+        def migrate_version():
+            with open(migrator.init_config_file, 'w') as init_file:
+                init_file.write('{"FEATURE": []}')
+            migrator.configDB.get_entry.return_value = {"state": "disabled"}
+
+        migrator.version_unknown.side_effect = migrate_version
+        with mock.patch.object(migrator, '_load_init_config', wraps=migrator._load_init_config) as load_init:
+            migrator.migrate()
+
+        load_init.assert_called_once_with()
+        migrator.version_unknown.assert_called_once_with()
+        migrator.configDB.set_entry.assert_called_once_with(
+            "FEATURE", "bgp", {"state": "disabled", "auto_restart": "enabled"}
+        )
+
+    def test_empty_selected_db_rejects_migration_but_allows_version_operations(self, migrator):
+        migrator.config_src_data = {}
+        assert migrator.get_version() == 'version_unknown'
+        migrator.set_version()
+        migrator.configDB.set_entry.assert_called_once()
+        migrator.configDB.reset_mock()
+
+        with pytest.raises(ValueError, match="Selected CONFIG_DB must be a non-empty object"):
+            migrator.migrate()
+
+        migrator.version_unknown.assert_not_called()
+        migrator.configDB.set_entry.assert_not_called()
+
+    def test_legacy_empty_source_still_migrates(self, migrator):
+        import db_migrator
+
+        migrator.config_source = db_migrator.CONFIG_SOURCE_AUTO
+        migrator.config_src_data = {}
+        with open(migrator.init_config_file, 'w') as init_file:
+            init_file.write('{}')
+
+        migrator.migrate()
+
+        migrator.version_unknown.assert_called_once_with()
+        migrator.migrate_routing_config_mode.assert_called_once_with()
 
 
 class TestGoldenConfig(object):
