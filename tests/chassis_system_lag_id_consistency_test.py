@@ -8,7 +8,7 @@ from show.main import cli
 
 REASON_NOT_ON_SUPERVISOR = "Not supported on supervisor (VOQ chassis linecards only)"
 STATUS_ERROR = "error"
-STATUS_FAILED = "failed"
+STATUS_INCONSISTENT = "inconsistent"
 STATUS_NOT_APPLICABLE = "not_applicable"
 STATUS_OK = "ok"
 
@@ -45,7 +45,7 @@ def _asics_ok(lag_id_only):
     return {"asic0": asic0, "asic1": asic1}
 
 
-def _asics_failed(lag_id_only):
+def _asics_inconsistent(lag_id_only):
     asic0 = {
         "lag_ids": {
             "lag_id_count": 19,
@@ -88,15 +88,15 @@ def mock_consistency_ok(monkeypatch):
 
 
 @pytest.fixture
-def mock_consistency_failed(monkeypatch):
+def mock_consistency_inconsistent(monkeypatch):
     monkeypatch.setattr(
         "show.chassis_modules._run_system_lag_consistency_checker",
         lambda lag_id_only=False: {
-            "status": STATUS_FAILED,
+            "status": STATUS_INCONSISTENT,
             "lag_id_only": lag_id_only,
             "chassis_lag_id_count": 5,
             "chassis_lag_member_count": 0 if lag_id_only else 2,
-            "asics": _asics_failed(lag_id_only),
+            "asics": _asics_inconsistent(lag_id_only),
         },
     )
 
@@ -122,7 +122,7 @@ def mock_consistency_error(monkeypatch):
         "show.chassis_modules._run_system_lag_consistency_checker",
         lambda lag_id_only=False: {
             "status": STATUS_ERROR,
-            "reason": "No SYSTEM_LAG_ID_TABLE found in chassis_db",
+            "reason": "Unable to read SYSTEM_LAG_ID_TABLE from CHASSIS_APP_DB",
             "lag_id_only": lag_id_only,
             "chassis_lag_id_count": 0,
             "chassis_lag_member_count": 0,
@@ -159,23 +159,24 @@ def test_show_chassis_system_lag_consistency_ok_with_members(mock_consistency_ok
     assert "SYSTEM_LAG_MEMBER_TABLE:  2 lag members" in result.output
 
 
-def test_show_chassis_system_lag_consistency_failed(mock_consistency_failed):
+def test_show_chassis_system_lag_consistency_inconsistent(mock_consistency_inconsistent):
     result = _invoke_consistency()
     assert result.exit_code == 1
-    assert "System LAG consistency: FAILED" in result.output
+    assert "System LAG consistency: INCONSISTENT" in result.output
     assert "One or more ASIC namespaces are out of sync with chassis_db." in result.output
-    assert "Lag IDs missing in ASIC_DB (in CHASSIS_DB - SYSTEM_LAG_ID_TABLE):" in result.output
+    assert "Lag IDs missing in ASIC_DB (in CHASSIS_APP_DB - SYSTEM_LAG_ID_TABLE):" in result.output
     assert "    175" in result.output
-    assert "Lag IDs extra in ASIC_DB (not in CHASSIS_DB - SYSTEM_LAG_ID_TABLE):" in result.output
+    assert "Lag IDs extra in ASIC_DB (not in CHASSIS_APP_DB - SYSTEM_LAG_ID_TABLE):" in result.output
     assert "    171" in result.output
     assert "Lag members missing in ASIC_DB" not in result.output
+    assert "Lag member status mismatch" not in result.output
 
 
-def test_show_chassis_system_lag_consistency_failed_with_members(mock_consistency_failed):
+def test_show_chassis_system_lag_consistency_inconsistent_with_members(mock_consistency_inconsistent):
     result = _invoke_consistency(["--check-lag-members"])
     assert result.exit_code == 1
-    assert "System LAG consistency: FAILED" in result.output
-    assert "Lag members missing in ASIC_DB (in CHASSIS_DB - SYSTEM_LAG_MEMBER_TABLE):" in result.output
+    assert "System LAG consistency: INCONSISTENT" in result.output
+    assert "Lag members missing in ASIC_DB (in CHASSIS_APP_DB - SYSTEM_LAG_MEMBER_TABLE):" in result.output
     assert "    lag : port1" in result.output
     assert "Lag member status mismatch:" in result.output
     assert "lag:port2" in result.output
@@ -184,7 +185,7 @@ def test_show_chassis_system_lag_consistency_failed_with_members(mock_consistenc
 def test_show_chassis_system_lag_consistency_not_applicable(mock_consistency_not_applicable):
     result = _invoke_consistency()
     assert result.exit_code == 0
-    assert "System LAG consistency: not applicable" in result.output
+    assert "System LAG consistency: not_applicable" in result.output
     assert "Not supported on supervisor" in result.output
 
 
@@ -192,7 +193,7 @@ def test_show_chassis_system_lag_consistency_error(mock_consistency_error):
     result = _invoke_consistency()
     assert result.exit_code == 1
     assert "System LAG consistency: error" in result.output
-    assert "No SYSTEM_LAG_ID_TABLE found in chassis_db" in result.output
+    assert "Unable to read SYSTEM_LAG_ID_TABLE from CHASSIS_APP_DB" in result.output
 
 
 def test_show_chassis_system_lag_consistency_json(mock_consistency_ok):
@@ -212,22 +213,11 @@ def test_show_chassis_system_lag_consistency_json_with_members(mock_consistency_
     assert payload["lag_id_only"] is False
 
 
-def test_show_chassis_system_lag_consistency_json_failed(mock_consistency_failed):
+def test_show_chassis_system_lag_consistency_json_inconsistent(mock_consistency_inconsistent):
     result = _invoke_consistency(["--json"])
     assert result.exit_code == 1
     payload = json.loads(result.output)
-    assert payload["status"] == STATUS_FAILED
-
-
-def test_show_chassis_system_lag_consistency_lag_id_only_skips_member_output(
-    mock_consistency_failed,
-):
-    result = _invoke_consistency()
-    assert result.exit_code == 1
-    assert "Lag IDs missing in ASIC_DB (in CHASSIS_DB - SYSTEM_LAG_ID_TABLE):" in result.output
-    assert "    175" in result.output
-    assert "Lag members missing in ASIC_DB" not in result.output
-    assert "Lag member status mismatch" not in result.output
+    assert payload["status"] == STATUS_INCONSISTENT
 
 
 def test_show_chassis_system_lag_consistency_checker_failure(monkeypatch):

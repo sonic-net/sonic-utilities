@@ -16,9 +16,8 @@ import utilities_common.cli as clicommon
 from sonic_py_common import multi_asic
 
 STATUS_OK = "ok"
-STATUS_FAILED = "failed"
+STATUS_INCONSISTENT = "inconsistent"
 STATUS_ERROR = "error"
-STATUS_NOT_APPLICABLE = "not_applicable"
 
 _CONSISTENCY_CHECKER_EXIT_ERR = 1
 
@@ -54,6 +53,10 @@ def _run_system_lag_consistency_checker(lag_id_only=True):
             f"{_CONSISTENCY_CHECKER_SCRIPT} timed out after "
             f"{_CONSISTENCY_CHECKER_TIMEOUT_SEC}s"
         )
+    except UnicodeDecodeError as exc:
+        raise click.ClickException(
+            f"{_CONSISTENCY_CHECKER_SCRIPT} returned undecodable output: {exc}"
+        )
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or "no output"
         raise click.ClickException(
@@ -61,16 +64,10 @@ def _run_system_lag_consistency_checker(lag_id_only=True):
         )
     try:
         return json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise click.ClickException(
             f"{_CONSISTENCY_CHECKER_SCRIPT} returned invalid JSON: {exc}"
         )
-
-
-def _exit_for_consistency_status(status):
-    """Non-zero exit for mismatch or checker error (Monit uses the script, not show)."""
-    if status in (STATUS_FAILED, STATUS_ERROR):
-        sys.exit(_CONSISTENCY_CHECKER_EXIT_ERR)
 
 
 def _echo_indented_lines(lines, indent="    "):
@@ -115,7 +112,7 @@ def _lag_member_issue_count(lag_members):
 
 def _print_system_lag_consistency_text(result, lag_id_only_mode):
     status = result["status"]
-    status_label = "OK" if status == STATUS_OK else "FAILED"
+    status_label = "OK" if status == STATUS_OK else "INCONSISTENT"
     click.echo(f"System LAG consistency: {status_label}")
     click.echo("")
     if lag_id_only_mode:
@@ -154,24 +151,24 @@ def _print_system_lag_consistency_text(result, lag_id_only_mode):
 
         # LAG IDs configured in chassis_db but missing from this ASIC_DB's SAI LAG objects
         _echo_indented_block(
-            "Lag IDs missing in ASIC_DB (in CHASSIS_DB - SYSTEM_LAG_ID_TABLE)",
+            "Lag IDs missing in ASIC_DB (in CHASSIS_APP_DB - SYSTEM_LAG_ID_TABLE)",
             lag_ids["missing_in_asic_db"],
         )
         # LAG IDs present on ASIC_DB but not listed in chassis_db SYSTEM_LAG_ID_TABLE
         _echo_indented_block(
-            "Lag IDs extra in ASIC_DB (not in CHASSIS_DB - SYSTEM_LAG_ID_TABLE)",
+            "Lag IDs extra in ASIC_DB (not in CHASSIS_APP_DB - SYSTEM_LAG_ID_TABLE)",
             lag_ids["extra_in_asic_db"],
         )
 
         if not lag_id_only_mode:
             # Chassis SYSTEM_LAG_MEMBER_TABLE entries with no matching ASIC_DB LAG member
             _echo_indented_block(
-                "Lag members missing in ASIC_DB (in CHASSIS_DB - SYSTEM_LAG_MEMBER_TABLE)",
+                "Lag members missing in ASIC_DB (in CHASSIS_APP_DB - SYSTEM_LAG_MEMBER_TABLE)",
                 [_format_lag_member_key(m) for m in lag_members["missing_in_asic_db"]],
             )
             # ASIC_DB LAG members not defined in chassis_db SYSTEM_LAG_MEMBER_TABLE
             _echo_indented_block(
-                "Lag members extra in ASIC_DB (not in CHASSIS_DB - SYSTEM_LAG_MEMBER_TABLE)",
+                "Lag members extra in ASIC_DB (not in CHASSIS_APP_DB - SYSTEM_LAG_MEMBER_TABLE)",
                 [_format_lag_member_key(m) for m in lag_members["extra_in_asic_db"]],
             )
             # Member exists on both sides but chassis status vs ingress/egress_disable disagree
@@ -543,8 +540,8 @@ def system_lags(systemlagname, asicname, linecardname, verbose):
 def system_lag_consistency(json_output, check_lag_members):
     """Verify system LAG consistency between CHASSIS_APP_DB and ASIC_DB.
 
-    Default: SYSTEM_LAG_ID_TABLE only (same as chassis_db_consistency_checker.py
-    and Monit). Use --check-lag-members for member checks (VOQ chassis linecards).
+    Default: SYSTEM_LAG_ID_TABLE check only. Use --check-lag-members for
+    additional SYSTEM_LAG_MEMBER_TABLE check.
     """
 
     result = _run_system_lag_consistency_checker(lag_id_only=not check_lag_members)
@@ -552,15 +549,11 @@ def system_lag_consistency(json_output, check_lag_members):
 
     if json_output:
         click.echo(clicommon.json_dump(result))
+    elif status in (STATUS_OK, STATUS_INCONSISTENT):
+        _print_system_lag_consistency_text(result, result.get("lag_id_only", not check_lag_members))
     else:
-        lag_id_only_mode = result.get("lag_id_only", not check_lag_members)
-        if status == STATUS_NOT_APPLICABLE:
-            click.echo("System LAG consistency: not applicable")
-            click.echo(f"Reason: {result['reason']}")
-        elif status == STATUS_ERROR:
-            click.echo("System LAG consistency: error")
-            click.echo(f"Reason: {result['reason']}")
-        else:
-            _print_system_lag_consistency_text(result, lag_id_only_mode)
+        click.echo(f"System LAG consistency: {status}")
+        click.echo(f"Reason: {result['reason']}")
 
-    _exit_for_consistency_status(status)
+    if status in (STATUS_INCONSISTENT, STATUS_ERROR):
+        sys.exit(_CONSISTENCY_CHECKER_EXIT_ERR)

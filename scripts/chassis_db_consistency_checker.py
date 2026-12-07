@@ -9,27 +9,14 @@ on linecards:
 - SYSTEM_LAG_MEMBER_TABLE vs ASIC_DB SAI_OBJECT_TYPE_LAG_MEMBER objects
   (including member status vs ingress/egress disable attributes)
 
-Member status: chassis ``disabled`` is compared to ASIC ingress/egress disable
-flags. SWSS may leave both flags ``false`` on SYSTEM ports even when chassis
-lists the member as disabled; symmetric flags (both true or both false) are
-treated as a match for ``disabled``. A chassis ``enabled`` member requires both
-ASIC disable flags to be false.
+Member status: chassis ``enabled`` requires both ASIC ingress and egress disable
+flags to be false. Chassis ``disabled`` requires both flags to be true on a local
+PORT member. SWSS does not set the disable flags on SYSTEM_PORT (remote) members,
+so for those, symmetric flags (both true or both false) match ``disabled``.
 
 Intended to run on line cards (not on the supervisor) of a VOQ chassis device.
-
-Consumers (same checker logic; different invocation and output):
-
-1. show CLI (``show chassis system-lag-consistency``) invokes this script with
-   ``--json`` (LAG IDs only by default) or ``--json --check-lag-members``. The
-   show command parses the JSON, prints human-readable output, and always treats
-   subprocess exit 0 as success (mismatches appear in the result payload, not the
-   exit code).
-
-2. Monit invokes the script with no arguments (same as ``route_check.py``):
-   LAG ID check only. On mismatch, CRITICAL syslog and RC_ERR; on success RC_OK.
-   On non-VOQ devices and supervisors the script returns not_applicable and does
-   not access chassis_db or ASIC redis. Use ``--check-lag-members`` for a full
-   SYSTEM_LAG_MEMBER_TABLE check (heavier; not used by Monit).
+On non-VOQ devices and supervisors the result is not_applicable and neither
+CHASSIS_APP_DB nor ASIC_DB is read.
 
 Usage:
     python3 chassis_db_consistency_checker [--log-level LEVEL] [--check-lag-members] [--json]
@@ -38,8 +25,15 @@ Arguments:
     --log-level LEVEL     Set the logging level (DEBUG, INFO, WARNING, ERROR,
                           CRITICAL). Default is WARNING.
     --check-lag-members   Also check SYSTEM_LAG_MEMBER_TABLE vs ASIC LAG members.
-                          Default (Monit): SYSTEM_LAG_ID_TABLE only.
+                          Default: SYSTEM_LAG_ID_TABLE only.
     --json                Output structured consistency result as JSON and exit 0.
+
+Return code:
+    Without --json: exit 0 when consistent or not applicable (device without
+    chassis_db); non-zero when inconsistent or when consistency cannot be
+    determined (CRITICAL/ERROR syslog).
+    With --json: always exit 0; ``status`` in the payload is one of ``ok``,
+    ``inconsistent``, ``error`` or ``not_applicable``.
 
 """
 
@@ -54,38 +48,72 @@ import sonic_py_common.device_info as device_info
 RC_OK = 0
 RC_ERR = -1
 
-# JSON result status values (used by show CLI and Monit logging).
+# JSON result status values.
 STATUS_OK = "ok"
-STATUS_FAILED = "failed"
+STATUS_INCONSISTENT = "inconsistent"
 STATUS_ERROR = "error"
 STATUS_NOT_APPLICABLE = "not_applicable"
 
 REASON_NOT_VOQ_CHASSIS = "Not a voq chassis device"
 REASON_NOT_ON_SUPERVISOR = "Not supported on supervisor (VOQ chassis linecards only)"
 
+# Per-ASIC result keys for each kind of inconsistency.
+MISSING_IN_ASIC_DB = "missing_in_asic_db"
+EXTRA_IN_ASIC_DB = "extra_in_asic_db"
+STATUS_MISMATCH = "status_mismatch"
+INVALID_PORT_ID = "invalid_port_id"
+UNRESOLVED = "unresolved"
+INCOMPLETE_ATTRS = "incomplete_attrs"
+LAG_MEMBER_ISSUE_TYPES = (
+    MISSING_IN_ASIC_DB,
+    EXTRA_IN_ASIC_DB,
+    STATUS_MISMATCH,
+    INVALID_PORT_ID,
+    UNRESOLVED,
+    INCOMPLETE_ATTRS,
+)
+
+ASIC_DB_ID = 1
+COUNTERS_DB_ID = 2
+DB_NAMES = {ASIC_DB_ID: "ASIC_DB", COUNTERS_DB_ID: "COUNTERS_DB"}
+
+CHASSIS_APP_DB_HOST = "redis_chassis.server"
+CHASSIS_APP_DB_PORT = 6380
+CHASSIS_APP_DB_ID = 12
+
+SAI_LAG_KEY = "SAI_OBJECT_TYPE_LAG"
+SAI_LAG_AGGREGATE_ID_ATTR = "SAI_LAG_ATTR_SYSTEM_PORT_AGGREGATE_ID"
+
 CHASSIS_LAG_MEMBER_TABLE_PREFIX = "SYSTEM_LAG_MEMBER_TABLE|"
 
 
+class ConsistencyCheckError(Exception):
+    """A database read failed, so consistency cannot be determined."""
+
+
 def run_redis_dump(cmd_args):
-    """Run redis-dump with given command arguments and return parsed JSON output."""
+    """Run redis-dump and return its parsed JSON output, or None on failure.
+
+    An empty dict means no key matched the requested pattern.
+    """
     try:
         result = subprocess.run(cmd_args, capture_output=True, text=True)
         logging.debug(f"Command: {cmd_args} output: {result.stdout}")
         if result.returncode != 0:
             logging.error(f"Command failed: {result.stderr}")
-            raise RuntimeError(f"Command failed: {result.stderr}")
+            return None
         return json.loads(result.stdout)
     except Exception as e:
         logging.error(f"Error running redis-dump: {e}")
-        return {}
+        return None
 
 
-def extract_lag_ids_from_asic_db(db_output, key_pattern, lag_id_field):
-    """Extract LAG IDs from redis-dump output based on key pattern and field name."""
+def extract_lag_ids_from_asic_db(db_output):
+    """Extract SAI LAG system port aggregate IDs from ASIC_DB redis-dump output."""
     lag_ids = set()
     for key, info in db_output.items():
-        if key_pattern in key:
-            lag_id = info.get('value', {}).get(lag_id_field, None)
+        if SAI_LAG_KEY in key:
+            lag_id = info.get('value', {}).get(SAI_LAG_AGGREGATE_ID_ATTR, None)
             if lag_id is None:
                 logging.error(f"{key} has bad lag_id")
                 continue
@@ -100,24 +128,41 @@ def extract_table_ids_from_chassis_db(table_output):
 
 
 def run_redis_dump_asic_namespace(asic_netns, db_id, key_pattern):
-    """Run redis-dump against a local ASIC redis instance (optionally in a netns)."""
+    """Run redis-dump against a local ASIC redis instance (optionally in a netns).
+
+    Raises ConsistencyCheckError when redis-dump fails.
+    """
     cmd = ["redis-dump", "-d", str(db_id), "-k", key_pattern, "-y"]
     if asic_netns != multi_asic.DEFAULT_NAMESPACE:
         cmd = ["sudo", "ip", "netns", "exec", asic_netns] + cmd
-    return run_redis_dump(cmd)
+    output = run_redis_dump(cmd)
+    if output is None:
+        raise ConsistencyCheckError(
+            f"Unable to read {key_pattern} from {_asic_display_name(asic_netns)} "
+            f"{DB_NAMES.get(db_id, db_id)}"
+        )
+    return output
 
 
 def run_redis_dump_chassis_app(key_pattern):
-    """Run redis-dump against CHASSIS_APP_DB on redis_chassis."""
+    """Run redis-dump against CHASSIS_APP_DB on redis_chassis.
+
+    Raises ConsistencyCheckError when redis-dump fails.
+    """
     cmd = [
         "redis-dump",
-        "-H", "redis_chassis.server",
-        "-p", "6380",
-        "-d", "12",
+        "-H", CHASSIS_APP_DB_HOST,
+        "-p", str(CHASSIS_APP_DB_PORT),
+        "-d", str(CHASSIS_APP_DB_ID),
         "-k", key_pattern,
         "-y",
     ]
-    return run_redis_dump(cmd)
+    output = run_redis_dump(cmd)
+    if output is None:
+        raise ConsistencyCheckError(
+            f"Unable to read {key_pattern.rstrip('*')} from CHASSIS_APP_DB"
+        )
+    return output
 
 
 def oid_from_asic_state_key(redis_key):
@@ -145,34 +190,28 @@ def bidirectional_set_diff(left, right):
 
 def format_bidirectional_diff(missing_in_right, extra_in_right):
     return {
-        "missing_in_asic_db": sorted(missing_in_right),
-        "extra_in_asic_db": sorted(extra_in_right),
+        MISSING_IN_ASIC_DB: sorted(missing_in_right),
+        EXTRA_IN_ASIC_DB: sorted(extra_in_right),
     }
 
 
 def bidirectional_diff_has_mismatch(diff):
-    return diff["missing_in_asic_db"] or diff["extra_in_asic_db"]
+    return diff[MISSING_IN_ASIC_DB] or diff[EXTRA_IN_ASIC_DB]
 
 
 def get_chassis_lag_db_table():
-    """Fetch SYSTEM_LAG_ID_TABLE from chassis_db.
+    """Fetch SYSTEM_LAG_ID_TABLE from CHASSIS_APP_DB as a dict of alias -> lag_id.
 
-    Returns:
-        dict: alias -> lag_id (may be empty when no LAGs are configured).
-        None: redis-dump failed or the table key is missing (transient / connectivity).
+    The dict is empty when no LAGs are configured. Raises ConsistencyCheckError
+    when the table cannot be read or is malformed.
     """
     chassis_db_raw = run_redis_dump_chassis_app("SYSTEM_LAG_ID_TABLE")
-    if not chassis_db_raw:
-        logging.error("Failed to read SYSTEM_LAG_ID_TABLE from chassis_db")
-        return None
     entry = chassis_db_raw.get("SYSTEM_LAG_ID_TABLE")
     if entry is None:
-        logging.error("No SYSTEM_LAG_ID_TABLE key in chassis_db")
-        return None
+        return {}
     chassis_db_table = entry.get("value", {})
     if not isinstance(chassis_db_table, dict):
-        logging.error("Invalid SYSTEM_LAG_ID_TABLE value in chassis_db")
-        return None
+        raise ConsistencyCheckError("Invalid SYSTEM_LAG_ID_TABLE value in CHASSIS_APP_DB")
     return chassis_db_table
 
 
@@ -214,10 +253,10 @@ def build_lag_oid_to_alias(lag_db_output, lag_id_table):
     lag_id_to_alias = {str(lag_id): alias for alias, lag_id in lag_id_table.items() if lag_id is not None}
     lag_oid_to_alias = {}
     for key, info in lag_db_output.items():
-        if "SAI_OBJECT_TYPE_LAG" not in key:
+        if SAI_LAG_KEY not in key:
             continue
         lag_oid = oid_from_asic_state_key(key)
-        aggregate_id = info.get("value", {}).get("SAI_LAG_ATTR_SYSTEM_PORT_AGGREGATE_ID")
+        aggregate_id = info.get("value", {}).get(SAI_LAG_AGGREGATE_ID_ATTR)
         if lag_oid and aggregate_id is not None and str(aggregate_id) in lag_id_to_alias:
             lag_oid_to_alias[lag_oid] = lag_id_to_alias[str(aggregate_id)]
     return lag_oid_to_alias
@@ -227,24 +266,27 @@ def build_lag_oid_to_aggregate_id(lag_db_output):
     """Map SAI LAG OID strings to SAI_LAG_ATTR_SYSTEM_PORT_AGGREGATE_ID values."""
     lag_oid_to_aggregate_id = {}
     for key, info in lag_db_output.items():
-        if "SAI_OBJECT_TYPE_LAG" not in key:
+        if SAI_LAG_KEY not in key:
             continue
         lag_oid = oid_from_asic_state_key(key)
-        aggregate_id = info.get("value", {}).get("SAI_LAG_ATTR_SYSTEM_PORT_AGGREGATE_ID")
+        aggregate_id = info.get("value", {}).get(SAI_LAG_AGGREGATE_ID_ATTR)
         if lag_oid and aggregate_id is not None:
             lag_oid_to_aggregate_id[lag_oid] = str(aggregate_id)
     return lag_oid_to_aggregate_id
 
 
 def normalize_member_port_alias(lag_alias, port_alias):
-    """Expand short port aliases (Ethernet0) to chassis system-port format."""
-    # Chassis member keys use slot|core|port; COUNTERS maps may return short Ethernet aliases.
+    """Return port_alias in chassis system-port format (slot|core|port), or None.
+
+    COUNTERS maps may return short aliases (Ethernet0); those take the slot and
+    core from lag_alias. Returns None when neither alias has them.
+    """
     if "|" in port_alias:
         return port_alias
     lag_parts = lag_alias.split("|")
-    if len(lag_parts) >= 2:
-        return f"{lag_parts[0]}|{lag_parts[1]}|{port_alias}"
-    return port_alias
+    if len(lag_parts) < 2:
+        return None
+    return f"{lag_parts[0]}|{lag_parts[1]}|{port_alias}"
 
 
 def build_port_oid_to_alias(asic_netns):
@@ -252,7 +294,7 @@ def build_port_oid_to_alias(asic_netns):
     # ASIC_STATE_DB stores OIDs; COUNTERS_DB name maps provide alias <-> OID lookup.
     oid_to_alias = {}
     for map_name in ("COUNTERS_SYSTEM_PORT_NAME_MAP", "COUNTERS_PORT_NAME_MAP"):
-        raw = run_redis_dump_asic_namespace(asic_netns, 2, map_name)
+        raw = run_redis_dump_asic_namespace(asic_netns, COUNTERS_DB_ID, map_name)
         name_map = raw.get(map_name, {}).get("value", {})
         for alias, oid in name_map.items():
             if oid:
@@ -277,13 +319,28 @@ def extract_asic_lag_members(
     oid_to_alias,
     valid_port_oids,
     lag_oid_to_aggregate_id=None,
+    system_port_oids=None,
 ):
-    """Return lag member map keyed by chassis member key."""
+    """Classify ASIC_DB LAG members against the chassis member key space.
+
+    valid_port_oids holds every PORT and SYSTEM_PORT OID in ASIC_DB;
+    system_port_oids is the SYSTEM_PORT subset.
+
+    Returns a 4-tuple:
+        members: dict of chassis member key (lag_alias:slot|core|port) ->
+            {"ingress_disable", "egress_disable", "port_id", "system_port"}.
+        unresolved: list of members whose LAG or port OID cannot be mapped to
+            a chassis member key.
+        invalid_port_id: list of {"member", "port_id"} whose PORT_ID is not a
+            PORT or SYSTEM_PORT object in ASIC_DB.
+        incomplete_attrs: list of members missing the LAG_ID or PORT_ID attribute.
+    """
     members = {}
     unresolved = []
     invalid_port_id = []
     incomplete_attrs = []
     lag_oid_to_aggregate_id = lag_oid_to_aggregate_id or {}
+    system_port_oids = system_port_oids or set()
 
     for key, info in lag_member_db_output.items():
         if "SAI_OBJECT_TYPE_LAG_MEMBER" not in key:
@@ -297,23 +354,30 @@ def extract_asic_lag_members(
                 "lag_oid": lag_oid,
                 "port_oid": port_oid,
             })
-            logging.error("%s has incomplete lag member attributes", key)
+            logging.error(f"{key} has incomplete lag member attributes")
             continue
 
+        unresolved_entry = {
+            "lag_oid": lag_oid,
+            "port_oid": port_oid,
+            "system_port_aggregate_id": lag_oid_to_aggregate_id.get(lag_oid),
+        }
         lag_alias = lag_oid_to_alias.get(lag_oid)
         port_alias = oid_to_alias.get(port_oid)
         if not lag_alias or not port_alias:
             # OID present in ASIC_DB but not mappable to a chassis lag:port key.
-            unresolved.append({
-                "lag_oid": lag_oid,
-                "port_oid": port_oid,
-                "system_port_aggregate_id": lag_oid_to_aggregate_id.get(lag_oid),
-            })
+            unresolved.append(unresolved_entry)
             continue
 
-        port_alias = normalize_member_port_alias(lag_alias, port_alias)
-        # Member key matches chassis_db: lag_alias:slot|core|port_alias
-        member_key = f"{lag_alias}:{port_alias}"
+        qualified_port_alias = normalize_member_port_alias(lag_alias, port_alias)
+        if qualified_port_alias is None:
+            logging.error(
+                f"Cannot build chassis member key for LAG {lag_alias} port {port_alias}"
+            )
+            unresolved.append(unresolved_entry)
+            continue
+
+        member_key = f"{lag_alias}:{qualified_port_alias}"
         if port_oid not in valid_port_oids:
             invalid_port_id.append({
                 "member": member_key,
@@ -325,25 +389,27 @@ def extract_asic_lag_members(
             "ingress_disable": value.get("SAI_LAG_MEMBER_ATTR_INGRESS_DISABLE", "false"),
             "egress_disable": value.get("SAI_LAG_MEMBER_ATTR_EGRESS_DISABLE", "false"),
             "port_id": port_oid,
+            "system_port": port_oid in system_port_oids,
         }
 
     return members, unresolved, invalid_port_id, incomplete_attrs
 
 
-def member_disable_matches_status(ingress_disable, egress_disable, expected_status):
+def member_disable_matches_status(ingress_disable, egress_disable, expected_status, system_port=False):
     """Return True when ASIC disable flags match the chassis member status.
 
     For ``enabled``, both ingress and egress disable must be false.
 
-    For ``disabled``, SWSS may omit disable attrs on SYSTEM ports (both false
-    while chassis still lists disabled). Symmetric flags (both true or both
-    false) are treated as a match. Mismatched flags (one true, one false) are not
-    a match.
+    For ``disabled`` on a local PORT member, both flags must be true. SWSS does
+    not set the disable attrs on SYSTEM_PORT members, so for those symmetric
+    flags (both true or both false) are a match.
     """
     ingress_disabled = _is_sai_bool_true(ingress_disable)
     egress_disabled = _is_sai_bool_true(egress_disable)
     if expected_status == "disabled":
-        return ingress_disabled == egress_disabled
+        if system_port:
+            return ingress_disabled == egress_disabled
+        return ingress_disabled and egress_disabled
     return not ingress_disabled and not egress_disabled
 
 
@@ -354,7 +420,9 @@ def find_member_status_mismatches(chassis_members, asic_members):
         asic_info = asic_members[member_key]
         ingress_disable = asic_info["ingress_disable"]
         egress_disable = asic_info["egress_disable"]
-        if member_disable_matches_status(ingress_disable, egress_disable, expected_status):
+        if member_disable_matches_status(
+            ingress_disable, egress_disable, expected_status, asic_info.get("system_port", False)
+        ):
             continue
         mismatches.append({
             "member": member_key,
@@ -366,25 +434,13 @@ def find_member_status_mismatches(chassis_members, asic_members):
 
 
 def member_diff_has_mismatch(member_result):
-    return (
-        member_result["missing_in_asic_db"]
-        or member_result["extra_in_asic_db"]
-        or member_result["status_mismatch"]
-        or member_result["invalid_port_id"]
-        or member_result["unresolved"]
-        or member_result["incomplete_attrs"]
-    )
+    return any(member_result[issue_type] for issue_type in LAG_MEMBER_ISSUE_TYPES)
 
 
 def _empty_lag_members_result():
     return {
         "member_count": 0,
-        "missing_in_asic_db": [],
-        "extra_in_asic_db": [],
-        "status_mismatch": [],
-        "invalid_port_id": [],
-        "unresolved": [],
-        "incomplete_attrs": [],
+        **{issue_type: [] for issue_type in LAG_MEMBER_ISSUE_TYPES},
     }
 
 
@@ -395,35 +451,35 @@ def check_asic_namespace(
     chassis_members=None,
     check_members=False,
 ):
-    """Check lag ID and optionally lag member consistency for one ASIC namespace."""
-    lag_db_output = run_redis_dump_asic_namespace(asic_namespace, 1, "*SAI_OBJECT_TYPE_LAG:*")
-    lag_ids_in_asic_db = extract_lag_ids_from_asic_db(
-        lag_db_output, "SAI_OBJECT_TYPE_LAG", "SAI_LAG_ATTR_SYSTEM_PORT_AGGREGATE_ID"
-    )
+    """Check lag ID and optionally lag member consistency for one ASIC namespace.
+
+    Raises ConsistencyCheckError when an ASIC_DB or COUNTERS_DB read fails.
+    """
+    lag_db_output = run_redis_dump_asic_namespace(asic_namespace, ASIC_DB_ID, "*SAI_OBJECT_TYPE_LAG:*")
+    lag_ids_in_asic_db = extract_lag_ids_from_asic_db(lag_db_output)
     lag_id_missing, lag_id_extra = bidirectional_set_diff(lag_ids_in_chassis_db, lag_ids_in_asic_db)
 
     lag_ids_result = {
         "lag_id_count": len(lag_ids_in_asic_db),
         **format_bidirectional_diff(lag_id_missing, lag_id_extra),
     }
-    # Default CLI / Monit: LAG IDs only; skip member redis dumps and comparisons.
     if not check_members:
         return {"lag_ids": lag_ids_result}
 
     chassis_members = chassis_members or {}
     lag_member_db_output = run_redis_dump_asic_namespace(
-        asic_namespace, 1, "*SAI_OBJECT_TYPE_LAG_MEMBER:*"
+        asic_namespace, ASIC_DB_ID, "*SAI_OBJECT_TYPE_LAG_MEMBER:*"
     )
-    port_db_output = run_redis_dump_asic_namespace(asic_namespace, 1, "*SAI_OBJECT_TYPE_PORT:*")
+    port_db_output = run_redis_dump_asic_namespace(asic_namespace, ASIC_DB_ID, "*SAI_OBJECT_TYPE_PORT:*")
     system_port_db_output = run_redis_dump_asic_namespace(
-        asic_namespace, 1, "*SAI_OBJECT_TYPE_SYSTEM_PORT:*"
+        asic_namespace, ASIC_DB_ID, "*SAI_OBJECT_TYPE_SYSTEM_PORT:*"
     )
 
     lag_oid_to_alias = build_lag_oid_to_alias(lag_db_output, lag_id_table)
     lag_oid_to_aggregate_id = build_lag_oid_to_aggregate_id(lag_db_output)
     oid_to_alias = build_port_oid_to_alias(asic_namespace)
-    valid_port_oids = build_valid_port_oids(port_db_output)
-    valid_port_oids.update(build_valid_port_oids(system_port_db_output))
+    system_port_oids = build_valid_port_oids(system_port_db_output)
+    valid_port_oids = build_valid_port_oids(port_db_output) | system_port_oids
 
     asic_members, unresolved, invalid_port_id, incomplete_attrs = extract_asic_lag_members(
         lag_member_db_output,
@@ -431,6 +487,7 @@ def check_asic_namespace(
         oid_to_alias,
         valid_port_oids,
         lag_oid_to_aggregate_id,
+        system_port_oids,
     )
     member_missing, member_extra = bidirectional_set_diff(
         set(chassis_members.keys()), set(asic_members.keys())
@@ -446,17 +503,17 @@ def check_asic_namespace(
         "lag_members": {
             "member_count": len(asic_members),
             **format_bidirectional_diff(member_missing, member_extra),
-            "status_mismatch": status_mismatch,
-            "invalid_port_id": invalid_port_id,
-            "unresolved": unresolved,
-            "incomplete_attrs": incomplete_attrs,
+            STATUS_MISMATCH: status_mismatch,
+            INVALID_PORT_ID: invalid_port_id,
+            UNRESOLVED: unresolved,
+            INCOMPLETE_ATTRS: incomplete_attrs,
         },
     }
 
 
-def _not_applicable_result(reason, lag_id_only=False):
+def _result_without_asics(status, reason, lag_id_only=False):
     return {
-        "status": STATUS_NOT_APPLICABLE,
+        "status": status,
         "reason": reason,
         "lag_id_only": lag_id_only,
         "chassis_lag_id_count": 0,
@@ -468,46 +525,39 @@ def _not_applicable_result(reason, lag_id_only=False):
 def get_system_lag_consistency_result(check_members=False):
     """Return structured system LAG consistency result for CLI or automation.
 
-    Default matches Monit and the standalone script (LAG IDs only). Pass
-    check_members=True for SYSTEM_LAG_MEMBER_TABLE checks.
+    Default checks SYSTEM_LAG_ID_TABLE only. Pass check_members=True for the
+    additional SYSTEM_LAG_MEMBER_TABLE check.
     """
     # Internal flag is check_members; JSON/CLI surface the inverse as lag_id_only.
     lag_id_only = not check_members
 
     if not device_info.is_voq_chassis():
-        return _not_applicable_result(REASON_NOT_VOQ_CHASSIS, lag_id_only=lag_id_only)
+        return _result_without_asics(STATUS_NOT_APPLICABLE, REASON_NOT_VOQ_CHASSIS, lag_id_only)
 
     if device_info.is_supervisor():
-        return _not_applicable_result(REASON_NOT_ON_SUPERVISOR, lag_id_only=lag_id_only)
+        return _result_without_asics(STATUS_NOT_APPLICABLE, REASON_NOT_ON_SUPERVISOR, lag_id_only)
 
-    chassis_db_lag_table = get_chassis_lag_db_table()
-    if chassis_db_lag_table is None:
-        return {
-            "status": STATUS_ERROR,
-            "reason": "Unable to read SYSTEM_LAG_ID_TABLE from chassis_db",
-            "lag_id_only": lag_id_only,
-            "chassis_lag_id_count": 0,
-            "chassis_lag_member_count": 0,
-            "asics": {},
-        }
+    try:
+        chassis_db_lag_table = get_chassis_lag_db_table()
+        chassis_members = {}
+        if check_members:
+            chassis_members = parse_chassis_lag_members(get_chassis_lag_member_table())
+        lag_ids_in_chassis_db = extract_table_ids_from_chassis_db(chassis_db_lag_table)
+        logging.debug(f"LAG IDs in chassis_db: {lag_ids_in_chassis_db}")
+        logging.debug(f"LAG members in chassis_db: {chassis_members}")
 
-    chassis_members = {}
-    if check_members:
-        chassis_members = parse_chassis_lag_members(get_chassis_lag_member_table())
-    lag_ids_in_chassis_db = extract_table_ids_from_chassis_db(chassis_db_lag_table)
-    logging.debug(f"LAG IDs in chassis_db: {lag_ids_in_chassis_db}")
-    logging.debug(f"LAG members in chassis_db: {chassis_members}")
-
-    asics = {}
-    for asic_namespace in multi_asic.get_namespace_list():
-        asic_name = _asic_display_name(asic_namespace)
-        asics[asic_name] = check_asic_namespace(
-            asic_namespace,
-            lag_ids_in_chassis_db,
-            chassis_db_lag_table,
-            chassis_members,
-            check_members=check_members,
-        )
+        asics = {}
+        for asic_namespace in multi_asic.get_namespace_list():
+            asic_name = _asic_display_name(asic_namespace)
+            asics[asic_name] = check_asic_namespace(
+                asic_namespace,
+                lag_ids_in_chassis_db,
+                chassis_db_lag_table,
+                chassis_members,
+                check_members=check_members,
+            )
+    except ConsistencyCheckError as e:
+        return _result_without_asics(STATUS_ERROR, str(e), lag_id_only)
 
     any_mismatch = any(
         bidirectional_diff_has_mismatch(asic_info["lag_ids"])
@@ -516,7 +566,7 @@ def get_system_lag_consistency_result(check_members=False):
     )
 
     return {
-        "status": STATUS_FAILED if any_mismatch else STATUS_OK,
+        "status": STATUS_INCONSISTENT if any_mismatch else STATUS_OK,
         "lag_id_only": lag_id_only,
         "chassis_lag_id_count": len(lag_ids_in_chassis_db),
         "chassis_lag_member_count": len(chassis_members),
@@ -525,8 +575,7 @@ def get_system_lag_consistency_result(check_members=False):
 
 
 def _log_consistency_result(result):
-    """Log consistency result for Monit and return exit code."""
-    # Default invocation path: syslog CRITICAL on mismatch, RC_ERR for Monit.
+    """Log consistency result to syslog and return exit code."""
     if result["status"] == STATUS_NOT_APPLICABLE:
         if result["reason"] == REASON_NOT_VOQ_CHASSIS:
             logging.info("Not a voq chassis device. Exiting.....")
@@ -556,49 +605,34 @@ def _log_consistency_result(result):
             continue
 
         mismatches_found = True
-        missing_in_asic = lag_ids["missing_in_asic_db"]
-        extra_in_asic = lag_ids["extra_in_asic_db"]
+        missing_in_asic = lag_ids[MISSING_IN_ASIC_DB]
+        extra_in_asic = lag_ids[EXTRA_IN_ASIC_DB]
         if missing_in_asic:
-            logging.critical(
-                "LAG IDs in chassis_db missing in %s ASIC_DB: %s", asic, missing_in_asic
-            )
+            logging.critical(f"LAG IDs in chassis_db missing in {asic} ASIC_DB: {missing_in_asic}")
         if extra_in_asic:
-            logging.critical(
-                "LAG IDs in %s ASIC_DB missing from chassis_db: %s", asic, extra_in_asic
-            )
+            logging.critical(f"LAG IDs in {asic} ASIC_DB missing from chassis_db: {extra_in_asic}")
 
         if not lag_id_only:
-            member_missing = lag_members["missing_in_asic_db"]
-            member_extra = lag_members["extra_in_asic_db"]
+            member_missing = lag_members[MISSING_IN_ASIC_DB]
+            member_extra = lag_members[EXTRA_IN_ASIC_DB]
             if member_missing:
-                logging.critical(
-                    "LAG members in chassis_db missing in %s ASIC_DB: %s", asic, member_missing
-                )
+                logging.critical(f"LAG members in chassis_db missing in {asic} ASIC_DB: {member_missing}")
             if member_extra:
-                logging.critical(
-                    "LAG members in %s ASIC_DB missing from chassis_db: %s", asic, member_extra
-                )
-            for item in lag_members["status_mismatch"]:
-                logging.critical("LAG member status mismatch in %s: %s", asic, item)
-            for item in lag_members["invalid_port_id"]:
-                logging.critical("LAG member invalid PORT_ID in %s: %s", asic, item)
-            for item in lag_members["unresolved"]:
-                logging.critical(
-                    "LAG member could not be resolved to chassis key in %s: %s", asic, item
-                )
-            for item in lag_members["incomplete_attrs"]:
-                logging.critical(
-                    "LAG member with incomplete attributes in %s: %s", asic, item
-                )
+                logging.critical(f"LAG members in {asic} ASIC_DB missing from chassis_db: {member_extra}")
+            for item in lag_members[STATUS_MISMATCH]:
+                logging.critical(f"LAG member status mismatch in {asic}: {item}")
+            for item in lag_members[INVALID_PORT_ID]:
+                logging.critical(f"LAG member invalid PORT_ID in {asic}: {item}")
+            for item in lag_members[UNRESOLVED]:
+                logging.critical(f"LAG member could not be resolved to chassis key in {asic}: {item}")
+            for item in lag_members[INCOMPLETE_ATTRS]:
+                logging.critical(f"LAG member with incomplete attributes in {asic}: {item}")
 
     if mismatches_found:
         summary = {"lag_ids": lag_id_summary}
         if not lag_id_only:
             summary["lag_members"] = lag_member_summary
-        logging.critical(
-            "Summary of mismatches:\n%s",
-            json.dumps(summary, indent=4),
-        )
+        logging.critical(f"Summary of mismatches:\n{json.dumps(summary, indent=4)}")
         return RC_ERR
 
     logging.info("All ASICs are in sync with chassis_db")
@@ -625,12 +659,10 @@ def main():
     check_members = args.check_lag_members
     result = get_system_lag_consistency_result(check_members=check_members)
 
-    # show chassis system-lag-consistency: JSON payload, always exit 0; show prints text.
     if args.json:
         print(json.dumps(result, indent=2))
         return RC_OK
 
-    # Monit / manual: syslog + non-zero exit on mismatch.
     return _log_consistency_result(result)
 
 

@@ -18359,34 +18359,14 @@ on each ASIC namespace.
 
 **show chassis system-lag-consistency**
 
-- Default: `SYSTEM_LAG_ID_TABLE` only (same as the standalone script with no flags
-  and Monit `chassisLagIdCheck`).
-- `--check-lag-members`: also check `SYSTEM_LAG_MEMBER_TABLE`.
-- `-j` / `--json`: JSON from the checker (same payload as the script with `--json`).
-- Exit 0 for `ok` and `not_applicable`; exit 1 for `failed` and `error` (text or JSON).
-  Monit uses the standalone script, not this show command.
-
-Member status applies only with `--check-lag-members`; see
-`chassis_db_consistency_checker.py` for disable-flag matching rules.
+- Default: check `SYSTEM_LAG_ID_TABLE` consistency only.
+- `--check-lag-members`: also check `SYSTEM_LAG_MEMBER_TABLE` consistency.
+- `-j` / `--json`: JSON output.
+- Exit 0 for `ok` (consistent) and `not_applicable` (device not using chassis_db);
+  exit 1 for `inconsistent` and `error` (consistency could not be determined).
 
 ```
 show chassis system-lag-consistency
 show chassis system-lag-consistency --check-lag-members
 show chassis system-lag-consistency -j
 ```
-
-**Standalone script:** `/usr/local/bin/chassis_db_consistency_checker.py`
-
-```
-chassis_db_consistency_checker.py [--log-level LEVEL] [--check-lag-members] [--json]
-```
-
-- Default (no flags): LAG IDs only (Monit).
- `--check-lag-members` adds member checks (same as **show** with that flag).
-- Without `--json`: exit 0 on success and not-applicable; non-zero on mismatch or redis errors (CRITICAL/ERROR syslog).
-- With `--json`: always exit 0; read `status` in the payload (`ok`, `failed`, `error`, `not_applicable`).
-
-Monit program `chassisLagIdCheck` in `/etc/monit/conf.d/sonic-host` runs the
-script with no arguments (like `routeCheck`). Non-VOQ and supervisor: exit 0.
-Empty `SYSTEM_LAG_ID_TABLE` is OK. `config reload` / `load_minigraph`
-unmonitor this check during restart.

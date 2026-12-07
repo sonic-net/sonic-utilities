@@ -78,9 +78,9 @@ def mock_run_redis_dump(monkeypatch):
 
 
 @pytest.fixture
-def run_redis_dump_empty(monkeypatch):
+def run_redis_dump_failed(monkeypatch):
     def _mock(cmd_args):
-        return {}
+        return None
     monkeypatch.setattr(chassis_db_consistency_checker, "run_redis_dump", _mock)
 
 
@@ -183,9 +183,7 @@ def test_extract_lag_ids_from_asic_db():
         "SAI_OBJECT_TYPE_LAG:3": {"value": {}},
         "OTHER_KEY": {"value": {"SAI_LAG_ATTR_SYSTEM_PORT_AGGREGATE_ID": "999"}}
     }
-    lag_ids = chassis_db_consistency_checker.extract_lag_ids_from_asic_db(
-        db_output, "SAI_OBJECT_TYPE_LAG", "SAI_LAG_ATTR_SYSTEM_PORT_AGGREGATE_ID"
-    )
+    lag_ids = chassis_db_consistency_checker.extract_lag_ids_from_asic_db(db_output)
     assert lag_ids == {"100", "200"}
 
 
@@ -231,6 +229,35 @@ def test_normalize_member_port_alias():
     assert chassis_db_consistency_checker.normalize_member_port_alias(
         lag_alias, "ixre-egl-board211|asic0|Ethernet0"
     ) == "ixre-egl-board211|asic0|Ethernet0"
+    assert chassis_db_consistency_checker.normalize_member_port_alias(
+        "PortChannel102", "Ethernet0"
+    ) is None
+
+
+def test_extract_asic_lag_members_unqualified_alias_is_unresolved():
+    lag_member_db_output = {
+        "ASIC_STATE:SAI_OBJECT_TYPE_LAG_MEMBER:oid:0x1": {
+            "value": {
+                "SAI_LAG_MEMBER_ATTR_LAG_ID": "oid:lag1",
+                "SAI_LAG_MEMBER_ATTR_PORT_ID": "oid:port1",
+            }
+        }
+    }
+    members, unresolved, invalid_port_id, incomplete_attrs = (
+        chassis_db_consistency_checker.extract_asic_lag_members(
+            lag_member_db_output,
+            {"oid:lag1": "PortChannel1"},
+            {"oid:port1": "Ethernet0"},
+            {"oid:port1"},
+            {"oid:lag1": "100"},
+        )
+    )
+    assert members == {}
+    assert unresolved == [
+        {"lag_oid": "oid:lag1", "port_oid": "oid:port1", "system_port_aggregate_id": "100"},
+    ]
+    assert invalid_port_id == []
+    assert incomplete_attrs == []
 
 
 def test_extract_lag_ids_from_asic_db_normalizes_integers():
@@ -238,9 +265,7 @@ def test_extract_lag_ids_from_asic_db_normalizes_integers():
         "SAI_OBJECT_TYPE_LAG:1": {"value": {"SAI_LAG_ATTR_SYSTEM_PORT_AGGREGATE_ID": 262}},
         "SAI_OBJECT_TYPE_LAG:2": {"value": {"SAI_LAG_ATTR_SYSTEM_PORT_AGGREGATE_ID": "263"}},
     }
-    lag_ids = chassis_db_consistency_checker.extract_lag_ids_from_asic_db(
-        db_output, "SAI_OBJECT_TYPE_LAG", "SAI_LAG_ATTR_SYSTEM_PORT_AGGREGATE_ID"
-    )
+    lag_ids = chassis_db_consistency_checker.extract_lag_ids_from_asic_db(db_output)
     assert lag_ids == {"262", "263"}
 
 
@@ -254,19 +279,43 @@ def test_bidirectional_set_diff_member_keys():
     assert extra == {"lag:port3"}
 
 
-def test_member_disable_matches_status():
-    assert chassis_db_consistency_checker.member_disable_matches_status("true", "true", "disabled")
-    assert chassis_db_consistency_checker.member_disable_matches_status("false", "false", "disabled")
-    assert chassis_db_consistency_checker.member_disable_matches_status("false", "false", "enabled")
-    assert not chassis_db_consistency_checker.member_disable_matches_status(
-        "true", "false", "disabled"
+def test_member_disable_matches_status_local_port():
+    matches = chassis_db_consistency_checker.member_disable_matches_status
+    assert matches("true", "true", "disabled")
+    assert not matches("false", "false", "disabled")
+    assert not matches("true", "false", "disabled")
+    assert matches("false", "false", "enabled")
+    assert not matches("true", "false", "enabled")
+    assert not matches("false", "true", "enabled")
+    assert not matches("true", "true", "enabled")
+
+
+def test_member_disable_matches_status_system_port():
+    matches = chassis_db_consistency_checker.member_disable_matches_status
+    assert matches("true", "true", "disabled", system_port=True)
+    assert matches("false", "false", "disabled", system_port=True)
+    assert not matches("true", "false", "disabled", system_port=True)
+    assert matches("false", "false", "enabled", system_port=True)
+    assert not matches("true", "true", "enabled", system_port=True)
+
+
+def test_find_member_status_mismatches_uses_port_type():
+    chassis_members = {"lag:local": "disabled", "lag:remote": "disabled"}
+    asic_members = {
+        "lag:local": {"ingress_disable": "false", "egress_disable": "false", "system_port": False},
+        "lag:remote": {"ingress_disable": "false", "egress_disable": "false", "system_port": True},
+    }
+    mismatches = chassis_db_consistency_checker.find_member_status_mismatches(
+        chassis_members, asic_members
     )
-    assert not chassis_db_consistency_checker.member_disable_matches_status(
-        "true", "false", "enabled"
-    )
-    assert not chassis_db_consistency_checker.member_disable_matches_status(
-        "false", "true", "enabled"
-    )
+    assert mismatches == [
+        {
+            "member": "lag:local",
+            "chassis_status": "disabled",
+            "ingress_disable": "false",
+            "egress_disable": "false",
+        },
+    ]
 
 
 def test_bidirectional_set_diff_lag_ids():
@@ -326,31 +375,40 @@ def test_extract_asic_lag_members_invalid_port_id_not_counted_as_member():
     assert incomplete_attrs == []
 
 
-def test_member_missing_excludes_invalid_port_id():
-    chassis_members = {
-        "lag:host|asic0|Ethernet0": "enabled",
+def test_extract_asic_lag_members_marks_system_port():
+    lag_member_db_output = {
+        "ASIC_STATE:SAI_OBJECT_TYPE_LAG_MEMBER:oid:0x1": {
+            "value": {
+                "SAI_LAG_MEMBER_ATTR_LAG_ID": "oid:lag1",
+                "SAI_LAG_MEMBER_ATTR_PORT_ID": "oid:port1",
+            }
+        },
+        "ASIC_STATE:SAI_OBJECT_TYPE_LAG_MEMBER:oid:0x2": {
+            "value": {
+                "SAI_LAG_MEMBER_ATTR_LAG_ID": "oid:lag1",
+                "SAI_LAG_MEMBER_ATTR_PORT_ID": "oid:sysport2",
+            }
+        },
     }
-    asic_members = {}
-    invalid_port_id = [
-        {"member": "lag:host|asic0|Ethernet0", "port_id": "oid:badport"},
-    ]
-    member_missing, member_extra = chassis_db_consistency_checker.bidirectional_set_diff(
-        set(chassis_members.keys()), set(asic_members.keys())
+    members, _, _, _ = chassis_db_consistency_checker.extract_asic_lag_members(
+        lag_member_db_output,
+        {"oid:lag1": "host|asic0|PortChannel1"},
+        {"oid:port1": "Ethernet0", "oid:sysport2": "host2|asic0|Ethernet8"},
+        {"oid:port1", "oid:sysport2"},
+        {},
+        {"oid:sysport2"},
     )
-    invalid_member_keys = {item["member"] for item in invalid_port_id}
-    member_missing -= invalid_member_keys
-    member_extra -= invalid_member_keys
-    assert member_missing == set()
-    assert member_extra == set()
-    member_result = {
-        "missing_in_asic_db": [],
-        "extra_in_asic_db": [],
-        "status_mismatch": [],
-        "invalid_port_id": [],
-        "unresolved": [],
-        "incomplete_attrs": [{"lag_member_oid": "oid:0x1"}],
-    }
-    assert chassis_db_consistency_checker.member_diff_has_mismatch(member_result)
+    assert members["host|asic0|PortChannel1:host|asic0|Ethernet0"]["system_port"] is False
+    assert members["host|asic0|PortChannel1:host2|asic0|Ethernet8"]["system_port"] is True
+
+
+def test_member_diff_has_mismatch():
+    member_result = chassis_db_consistency_checker._empty_lag_members_result()
+    assert not chassis_db_consistency_checker.member_diff_has_mismatch(member_result)
+    for issue_type in chassis_db_consistency_checker.LAG_MEMBER_ISSUE_TYPES:
+        member_result = chassis_db_consistency_checker._empty_lag_members_result()
+        member_result[issue_type] = [{"member": "lag:port"}]
+        assert chassis_db_consistency_checker.member_diff_has_mismatch(member_result)
 
 
 def test_check_asic_namespace_lag_id_diff(mock_run_redis_dump, mock_multi_asic):
@@ -476,7 +534,7 @@ def test_main_json_returns_ok_on_mismatch(
     captured = capsys.readouterr()
     assert rc == chassis_db_consistency_checker.RC_OK
     payload = json.loads(captured.out)
-    assert payload["status"] == chassis_db_consistency_checker.STATUS_FAILED
+    assert payload["status"] == chassis_db_consistency_checker.STATUS_INCONSISTENT
 
 
 def test_main_sys_exit_nonzero_on_mismatch(
@@ -506,13 +564,49 @@ def test_with_mismatch_single_asic(monkeypatch, mock_run_redis_dump_mismatch,
     assert rc == chassis_db_consistency_checker.RC_ERR
 
 
-def test_redis_dump_no_output(monkeypatch, run_redis_dump_empty,
-                              mock_multi_asic, mock_device_info, caplog):
+def test_redis_dump_failed(monkeypatch, run_redis_dump_failed,
+                           mock_multi_asic, mock_device_info, caplog):
     caplog.set_level(logging.ERROR)
     monkeypatch.setattr(sys, "argv", ["chassis_db_consistency_checker.py"])
     rc = chassis_db_consistency_checker.main()
     assert rc == chassis_db_consistency_checker.RC_ERR
-    assert "Failed to read SYSTEM_LAG_ID_TABLE from chassis_db" in caplog.text
+    assert "Unable to read SYSTEM_LAG_ID_TABLE from CHASSIS_APP_DB" in caplog.text
+
+
+def test_redis_dump_empty_chassis_table_ok(monkeypatch, mock_multi_asic, mock_device_info):
+    monkeypatch.setattr(chassis_db_consistency_checker, "run_redis_dump", lambda cmd_args: {})
+    result = chassis_db_consistency_checker.get_system_lag_consistency_result()
+    assert result["status"] == chassis_db_consistency_checker.STATUS_OK
+    assert result["chassis_lag_id_count"] == 0
+
+
+def test_asic_redis_dump_failed_is_error(monkeypatch, mock_run_redis_dump, mock_multi_asic, mock_device_info):
+    chassis_mock = chassis_db_consistency_checker.run_redis_dump
+
+    def _mock(cmd_args):
+        if "asic1" in cmd_args:
+            return None
+        return chassis_mock(cmd_args)
+
+    monkeypatch.setattr(chassis_db_consistency_checker, "run_redis_dump", _mock)
+    result = chassis_db_consistency_checker.get_system_lag_consistency_result()
+    assert result["status"] == chassis_db_consistency_checker.STATUS_ERROR
+    assert result["reason"] == "Unable to read *SAI_OBJECT_TYPE_LAG:* from asic1 ASIC_DB"
+    assert result["asics"] == {}
+
+
+def test_lag_member_redis_dump_failed_is_error(monkeypatch, mock_run_redis_dump, mock_multi_asic, mock_device_info):
+    chassis_mock = chassis_db_consistency_checker.run_redis_dump
+
+    def _mock(cmd_args):
+        if "SYSTEM_LAG_MEMBER_TABLE*" in cmd_args:
+            return None
+        return chassis_mock(cmd_args)
+
+    monkeypatch.setattr(chassis_db_consistency_checker, "run_redis_dump", _mock)
+    result = chassis_db_consistency_checker.get_system_lag_consistency_result(check_members=True)
+    assert result["status"] == chassis_db_consistency_checker.STATUS_ERROR
+    assert result["reason"] == "Unable to read SYSTEM_LAG_MEMBER_TABLE from CHASSIS_APP_DB"
 
 
 def test_run_redis_dump_failure(monkeypatch):
@@ -527,7 +621,7 @@ def test_run_redis_dump_failure(monkeypatch):
 
     monkeypatch.setattr(chassis_db_consistency_checker.subprocess, "run", fake_run)
     out = chassis_db_consistency_checker.run_redis_dump(["redis-dump", "-d", "1", "-y"])
-    assert out == {}  # script logs and returns {}
+    assert out is None
 
 
 def test_run_redis_dump(monkeypatch, caplog):
@@ -585,8 +679,8 @@ def mock_member_consistency(monkeypatch):
             "value": {
                 "SAI_LAG_MEMBER_ATTR_LAG_ID": "oid:0xlag262",
                 "SAI_LAG_MEMBER_ATTR_PORT_ID": "oid:0xport4",
-                "SAI_LAG_MEMBER_ATTR_INGRESS_DISABLE": "false",
-                "SAI_LAG_MEMBER_ATTR_EGRESS_DISABLE": "false",
+                "SAI_LAG_MEMBER_ATTR_INGRESS_DISABLE": "true",
+                "SAI_LAG_MEMBER_ATTR_EGRESS_DISABLE": "true",
             },
         },
         "ASIC_STATE:SAI_OBJECT_TYPE_LAG_MEMBER:oid:0xmember2": {
@@ -649,7 +743,7 @@ def test_get_system_lag_consistency_member_issues(
     )
     lag_members = result["asics"]["asic0"]["lag_members"]
 
-    assert result["status"] == chassis_db_consistency_checker.STATUS_FAILED
+    assert result["status"] == chassis_db_consistency_checker.STATUS_INCONSISTENT
     assert lag_members["missing_in_asic_db"] == [
         f"{lag_alias}:sonic-lc1-1|asic0|Ethernet8",
     ]
@@ -731,7 +825,7 @@ def test_get_system_lag_consistency_unresolved_member(
     )
     lag_members = result["asics"]["asic0"]["lag_members"]
 
-    assert result["status"] == chassis_db_consistency_checker.STATUS_FAILED
+    assert result["status"] == chassis_db_consistency_checker.STATUS_INCONSISTENT
     assert lag_members["missing_in_asic_db"] == [member_key]
     assert lag_members["extra_in_asic_db"] == []
     assert lag_members["unresolved"] == [
