@@ -140,13 +140,21 @@ def start_default_ports(config_db):
     return natsorted(set(external_ports + get_bp_ports(config_db)))
 
 
+def is_pfc_enabled(port_qos_entry):
+    """Return True if a PORT_QOS_MAP entry enables PFC on at least one priority.
+
+    A missing or empty 'pfc_enable' both mean PFC is disabled on the port.
+    """
+    return bool(port_qos_entry.get('pfc_enable'))
+
+
 def count_pfc_enabled_ports(config_db, ports):
     """Count the ports that PFC watchdog will actually be configured on.
 
-    verify_pfc_enable_status_per_port() skips any port that has no 'pfc_enable' in
-    PORT_QOS_MAP, so these are the ports that receive a PFC_WD entry and contribute
-    watchdog polling load. Counting every PORT entry instead would inflate the timers
-    on behalf of ports that never get a watchdog.
+    verify_pfc_enable_status_per_port() skips any port where is_pfc_enabled() is False,
+    so these are the ports that receive a PFC_WD entry and contribute watchdog polling
+    load. Counting every PORT entry instead would inflate the timers on behalf of ports
+    that never get a watchdog.
 
     Args:
         config_db (obj): CONFIG_DB connector.
@@ -158,7 +166,7 @@ def count_pfc_enabled_ports(config_db, ports):
     port_qos_map = config_db.get_table(PORT_QOS_MAP)
     return sum(
         1 for port in ports
-        if port_qos_map.get(port, {}).get('pfc_enable') is not None
+        if is_pfc_enabled(port_qos_map.get(port, {}))
     )
 
 
@@ -166,7 +174,7 @@ def start_default_pfc_ports(config_db):
     """Return the ports start_default writes a PFC_WD row for: start_default_ports() with PFC enabled."""
     port_qos_map = config_db.get_table(PORT_QOS_MAP)
     return [port for port in start_default_ports(config_db)
-            if port_qos_map.get(port, {}).get('pfc_enable') is not None]
+            if is_pfc_enabled(port_qos_map.get(port, {}))]
 
 
 def default_multiplier(port_num):
@@ -616,8 +624,7 @@ class PfcwdCli(object):
         self.pfc_stat_history_cmd(pfc_stat_history, ports)
 
     def verify_pfc_enable_status_per_port(self, port, pfcwd_info, overwrite=True):
-        pfc_status = self.config_db.get_entry(PORT_QOS_MAP, port).get('pfc_enable')
-        if pfc_status is None:
+        if not is_pfc_enabled(self.config_db.get_entry(PORT_QOS_MAP, port)):
             log.log_warning("SKIPPED: PFC is not enabled on port: {}".format(port), also_print_to_console=True)
             return
 
