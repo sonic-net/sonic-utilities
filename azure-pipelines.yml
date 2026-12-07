@@ -216,8 +216,7 @@ stages:
   jobs:
   - job:
     displayName: "Build sonic-utilities-data"
-    pool:
-      vmImage: ubuntu-24.04
+    pool: sonic-ubuntu-1c
 
     container:
       image: sonicdev-microsoft.azurecr.io:443/sonic-slave-trixie:$(BUILD_BRANCH)
