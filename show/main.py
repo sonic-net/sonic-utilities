@@ -2480,6 +2480,10 @@ def mirror_session(session_name, verbose, explicit_session_name):
         return
     if session_name == 'sample':
         rows = []
+        state_db = SonicV2Connector(host='127.0.0.1')
+        state_db.connect(state_db.STATE_DB)
+        hwsflow_truncate = 'Disabled' if state_db.get(state_db.STATE_DB, 'SWITCH_CAPABILITY|switch',
+                                                      'MIRROR_SESSION_TRUNCATION_CAPABLE') == 'false' else '128'
         databases = port_mirror.config_databases()
         for namespace, database in databases.items():
             for key, value in database.get_table(port_mirror.SAMPLE_TABLE).items():
@@ -2490,7 +2494,7 @@ def mirror_session(session_name, verbose, explicit_session_name):
                 policy = session if hwsflow else value
                 row = [source, direction, value.get('mirror_session', ''),
                        value.get('admin_state', 'down'), policy.get('sample_rate', ''),
-                       policy.get('truncate_size', '128' if hwsflow else 'Disabled')]
+                       policy.get('truncate_size', hwsflow_truncate if hwsflow else 'Disabled')]
                 if len(databases) > 1:
                     row.insert(0, namespace or 'host')
                 rows.append(row)

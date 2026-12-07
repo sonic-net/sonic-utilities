@@ -1072,6 +1072,9 @@ class AclLoader(object):
         erspan_data = []
         span_data = []
         hwsflow_data = []
+        hwsflow_truncate = "Disabled" if self.statedb.get(self.statedb.STATE_DB,
+                                                          "{}|switch".format(self.SWITCH_CAPABILITY_TABLE),
+                                                          "MIRROR_SESSION_TRUNCATION_CAPABLE") == "false" else "128"
         for key, val in self.get_sessions_db_info().items():
             if session_name and key != session_name:
                 continue
@@ -1085,7 +1088,7 @@ class AclLoader(object):
                 hwsflow_data.append([key, val.get("status", ""), val.get("src_ip", ""),
                                      val.get("dst_ip", ""), val.get("dscp", ""), val.get("ttl", ""),
                                      val.get("udp_src_port", "6343"), val.get("udp_dst_port", "6343"),
-                                     val.get("sample_rate", ""), val.get("truncate_size", "128"),
+                                     val.get("sample_rate", ""), val.get("truncate_size", hwsflow_truncate),
                                      val.get("monitor_port", "")])
             else:
                 erspan_data.append([key, val.get("status", ""), val.get("src_ip", ""),
