@@ -103,7 +103,18 @@ def test_stp_mst_region_name_invalid(mock_db, patch_functions):
 
     # Assert the exit code is non-zero, indicating failure
     assert result.exit_code != 0
-    assert "Region name must be less than 32 characters" in result.output
+    assert "Region name must be at most 32 characters" in result.output
+
+
+def test_stp_mst_region_name_32_characters(mock_db, patch_functions):
+    runner = CliRunner()
+
+    region_name = "A" * 32  # the full width of the region name field
+
+    result = runner.invoke(stp_mst_region_name, [region_name], obj=mock_db)
+
+    assert result.exit_code == 0
+    mock_db.cfgdb.mod_entry.assert_called_once_with('STP_MST', 'GLOBAL', {'name': region_name})
 
 
 def test_stp_mst_region_name_pvst(mock_db, patch_functions):

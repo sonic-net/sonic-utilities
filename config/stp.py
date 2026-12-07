@@ -849,8 +849,9 @@ def stp_mst_region_name(_db, region_name):
         ctx.fail("Configuration not supported for PVST")
 
     elif current_mode == "mst":
-        if len(region_name) >= 32:
-            ctx.fail("Region name must be less than 32 characters")
+        # The region name is a 32-octet field of the MST configuration identifier.
+        if len(region_name) > 32:
+            ctx.fail("Region name must be at most 32 characters")
 
         db.mod_entry('STP_MST', "GLOBAL", {'name': region_name})
 
