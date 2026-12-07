@@ -6,14 +6,16 @@ import os
 import sys
 
 import click
-import utilities_common.cli as clicommon
 from natsort import natsorted
+from sonic_py_common import multi_asic
 from sonic_py_common.multi_asic import get_external_ports
+from swsscommon.swsscommon import SonicV2Connector
 from tabulate import tabulate
 from utilities_common import multi_asic as multi_asic_util
 from utilities_common import constants
 from utilities_common.db import Db
 from utilities_common.general import load_db_config
+from utilities_common.redis_transport import cli_uses_unix_socket
 from sonic_py_common import logger
 from pfcwd.hw_range import (  # noqa: F401 -- also used as pfcwd.main.<name>
     DETECTION_TIME_RANGE, RESTORATION_TIME_RANGE, HW_TIMERS, parse_hw_recovery_limits,
@@ -92,25 +94,63 @@ def _pass_writer_db(function):
     return wrapper
 
 
+def _connect_reader(db_name, namespace):
+    db = SonicV2Connector(
+        use_unix_socket_path=cli_uses_unix_socket(db_name, namespace),
+        namespace=namespace,
+    )
+    db.connect(db_name)
+    return db
+
+
+def _run_on_reader_asics(function):
+    run_with_db = multi_asic_util.run_on_multi_asic(function)
+
+    @wraps(function)
+    def wrapper(self, *args, **kwargs):
+        if self.multi_asic.db is not None:
+            return run_with_db(self, *args, **kwargs)
+        for namespace in self.multi_asic.get_ns_list_based_on_options():
+            self.multi_asic.current_namespace = namespace
+            self.config_db = multi_asic.connect_config_db_for_ns(
+                namespace, use_tcp=not cli_uses_unix_socket("CONFIG_DB", namespace),
+            )
+            self.db = _connect_reader("COUNTERS_DB", namespace)
+            self._state_reader = _connect_reader("STATE_DB", namespace)
+            function(self, *args, **kwargs)
+    return wrapper
+
+
+def _external_ports(config_db, port_names, namespace):
+    if config_db is None:
+        return get_external_ports(port_names, namespace)
+    port_config = config_db.get_table("PORT")
+    external_role = multi_asic.EXTERNAL_PORT
+    return {
+        port for port in port_names
+        if port in port_config and port_config[port].get(multi_asic.PORT_ROLE, external_role) == external_role
+    }
+
+
 # Main entrypoint
 @click.group()
 def cli():
     """ SONiC PFC Watchdog """
     load_db_config()
 
-def get_all_queues(db, namespace=None, display=constants.DISPLAY_ALL):
+def get_all_queues(db, namespace=None, display=constants.DISPLAY_ALL, config_db=None):
     queue_names = db.get_all(db.COUNTERS_DB, 'COUNTERS_QUEUE_NAME_MAP')
     queues = list(queue_names.keys()) if queue_names else {}
     if display == constants.DISPLAY_ALL:
         return natsorted(queues)
     # filter the backend ports
     display_ports = [q.split(":")[0] for q in queues]
-    display_ports = get_external_ports(display_ports, namespace)
+    display_ports = _external_ports(config_db, display_ports, namespace)
     queues = [q for q in queues if q.split(":")[0] in display_ports]
     return natsorted(queues)
 
 
-def get_all_ports(db, namespace=None, display=constants.DISPLAY_ALL):
+def get_all_ports(db, namespace=None, display=constants.DISPLAY_ALL, config_db=None):
     all_port_names = db.get_all(db.COUNTERS_DB, 'COUNTERS_PORT_NAME_MAP')
 
     # Get list of physical ports
@@ -120,7 +160,7 @@ def get_all_ports(db, namespace=None, display=constants.DISPLAY_ALL):
             port_names[i] = all_port_names[i]
     display_ports = list(port_names.keys())
     if display == constants.DISPLAY_EXTERNAL:
-        display_ports = get_external_ports(display_ports, namespace)
+        display_ports = _external_ports(config_db, display_ports, namespace)
     return natsorted(display_ports)
 
 
@@ -277,6 +317,7 @@ class PfcwdCli(object):
     ):
         self.db = None
         self.config_db = None
+        self._state_reader = None
         self.multi_asic = multi_asic_util.MultiAsic(
             display, namespace, db
         )
@@ -288,7 +329,11 @@ class PfcwdCli(object):
         self.json_globals = {}
         self.json_output_mode = False
 
-    @multi_asic_util.run_on_multi_asic
+    @property
+    def state_db(self):
+        return self._state_reader if self._state_reader is not None else self.db
+
+    @_run_on_reader_asics
     def collect_stats(self, empty, queues):
         table = []
 
@@ -296,7 +341,7 @@ class PfcwdCli(object):
             queues = get_all_queues(
                 self.db,
                 self.multi_asic.current_namespace,
-                self.multi_asic.display_option
+                self.multi_asic.display_option, config_db=self.config_db
             )
         hw_mode = self.is_hw_mode()
 
@@ -352,17 +397,17 @@ class PfcwdCli(object):
             return None
         return when.strftime(HISTORY_TIMESTAMP_FORMAT)
 
-    @multi_asic_util.run_on_multi_asic
+    @_run_on_reader_asics
     def collect_history(self, queues):
         # Ports come from CONFIG_DB rather than COUNTERS_QUEUE_NAME_MAP, which stays
         # empty after a cold start until queue counters are registered
         ports = list(self.config_db.get_keys('PORT'))
         if self.multi_asic.display_option != constants.DISPLAY_ALL:
-            ports = get_external_ports(ports, self.multi_asic.current_namespace)
+            ports = _external_ports(self.config_db, ports, self.multi_asic.current_namespace)
         ports = set(ports)
         prefix = STATE_DB_PFC_WD_STORM_HISTORY_TABLE + '|'
 
-        for key in self.db.keys(self.db.STATE_DB, prefix + '*') or []:
+        for key in self.state_db.keys(self.state_db.STATE_DB, prefix + '*') or []:
             # Key is <port>|<queue index>
             parts = key[len(prefix):].split('|')
             if len(parts) != 2:
@@ -375,7 +420,7 @@ class PfcwdCli(object):
             # A filter names a queue (Ethernet0:3) or every queue of a port (Ethernet0)
             if queues and queue not in queues and parts[0] not in queues:
                 continue
-            entry = self.db.get_all(self.db.STATE_DB, key) or {}
+            entry = self.state_db.get_all(self.state_db.STATE_DB, key) or {}
             for field, detected in entry.items():
                 # One storm per storm_<N>_detected field; N is the ordinal
                 if not field.startswith('storm_'):
@@ -498,14 +543,14 @@ class PfcwdCli(object):
         port_set.discard("all")
         return port_set - set(self.all_ports)
 
-    @multi_asic_util.run_on_multi_asic
+    @_run_on_reader_asics
     def collect_config(self, ports):
         table = []
 
         if len(ports) == 0:
             ports = get_all_ports(
                 self.db, self.multi_asic.current_namespace,
-                self.multi_asic.display_option
+                self.multi_asic.display_option, config_db=self.config_db
             )
 
         hw_limits = self.get_hw_recovery_limits()
@@ -539,8 +584,8 @@ class PfcwdCli(object):
                 continue
             ports_found = True
             if hw_mode:
-                hw_state = self.db.get_all(
-                    self.db.STATE_DB,
+                hw_state = self.state_db.get_all(
+                    self.state_db.STATE_DB,
                     STATE_DB_PFC_WD_HW_STATE_TABLE + '|' + port
                 ) or {}
             config_list = []
@@ -812,8 +857,8 @@ class PfcwdCli(object):
 
     def get_hw_state(self):
         """Return the STATE_DB PFC_WD_STATE_TABLE|PFC_WD entry in hardware mode, else None."""
-        entry = self.db.get_all(
-            self.db.STATE_DB, STATE_DB_PFC_WD_STATE_TABLE + '|PFC_WD'
+        entry = self.state_db.get_all(
+            self.state_db.STATE_DB, STATE_DB_PFC_WD_STATE_TABLE + '|PFC_WD'
         ) or {}
         if entry.get('RECOVERY_MECHANISM', '').upper() != 'HARDWARE':
             return None
@@ -1051,8 +1096,8 @@ class Show(object):
                   help='Number of storms to show (with --history)')
     @click.option('--json', 'json_output', is_flag=True, help='JSON output (with --history)')
     @click.argument('queues', nargs=-1)
-    @clicommon.pass_db
-    def stats(db, namespace, display, empty, check_storm, history, count, json_output, queues):
+    @click.pass_context
+    def stats(ctx, namespace, display, empty, check_storm, history, count, json_output, queues):
         """ Show PFC Watchdog stats per queue """
         if count is not None and not history:
             raise click.UsageError("--count requires --history")
@@ -1064,6 +1109,7 @@ class Show(object):
             raise click.UsageError("--json requires --history")
         if (len(queues)):
             display = constants.DISPLAY_ALL
+        db = ctx.find_object(Db)
         if history:
             PfcwdCli(db, namespace, display).show_history(queues, count, json_output)
             return
@@ -1074,10 +1120,10 @@ class Show(object):
     @multi_asic_util.multi_asic_click_options
     @click.option('--json', 'json_output', is_flag=True, help="Display output in JSON format")
     @click.argument('ports', nargs=-1)
-    @clicommon.pass_db
-    def config(db, namespace, display, ports, json_output):
+    @click.pass_context
+    def config(ctx, namespace, display, ports, json_output):
         """ Show PFC Watchdog configuration """
-        PfcwdCli(db, namespace, display).config(ports, json_output)
+        PfcwdCli(ctx.find_object(Db), namespace, display).config(ports, json_output)
 
 
 # Start WD
