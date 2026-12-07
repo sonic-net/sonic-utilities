@@ -48,6 +48,7 @@ import utilities_common.multi_asic as multi_asic_util
 from utilities_common.flock import try_lock
 from utilities_common import hft as hft_common
 from utilities_common import port_mirror
+from utilities_common.redis_transport import redis_socket_is_protected
 from utilities_common.mirror import connect_mirror_session_state_db, is_mirror_session_label_capable
 
 from .utils import log
@@ -4063,8 +4064,12 @@ def remove(session_name):
     """
     namespaces = multi_asic.get_all_namespaces()
     ctx = click.get_current_context()
+    host_reader = None
+    if redis_socket_is_protected('CONFIG_DB'):
+        host_reader = ConfigDBConnector(use_unix_socket_path=True)
+        host_reader.connect()
     port_mirror.validate_export_removal(
-        ctx, port_mirror.config_databases(connector_factory=ConfigDBConnector), session_name)
+        ctx, port_mirror.config_databases(host_db=host_reader, connector_factory=ConfigDBConnector), session_name)
     if not namespaces['front_ns']:
         config_db = ValidatedConfigDBConnector(ConfigDBConnector(use_unix_socket_path=True, authenticate=True))
         config_db.connect()
