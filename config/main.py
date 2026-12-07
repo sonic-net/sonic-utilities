@@ -206,7 +206,7 @@ def _get_breakout_options(ctx, param, incomplete):
 
     breakout_cfg_file = device_info.get_path_to_port_config_file()
 
-    if not os.path.isfile(breakout_cfg_file) or not breakout_cfg_file.endswith('.json'):
+    if not breakout_cfg_file or not os.path.isfile(breakout_cfg_file) or not breakout_cfg_file.endswith('.json'):
         return []
     else:
         breakout_file_input = read_json_file(breakout_cfg_file)
@@ -6162,7 +6162,7 @@ def breakout(ctx, interface_name, mode, verbose, force_remove_dependencies, load
     """ Set interface breakout mode """
     breakout_cfg_file = device_info.get_path_to_port_config_file()
 
-    if not os.path.isfile(breakout_cfg_file) or not breakout_cfg_file.endswith('.json'):
+    if not breakout_cfg_file or not os.path.isfile(breakout_cfg_file) or not breakout_cfg_file.endswith('.json'):
         click.secho("[ERROR] Breakout feature is not available without platform.json file", fg='red')
         raise click.Abort()
 
