@@ -710,10 +710,11 @@ def pbh():
     """ Clear the PBH info """
     pass
 
+
 # 'statistics' subcommand ("clear pbh statistics")
-@pbh.command()
+@pbh.command("statistics")
 @click.pass_context
-def statistics(ctx):
+def pbh_statistics(ctx):
     """ Clear PBH counters
         clear counters -- write current counters to file in /tmp
     """

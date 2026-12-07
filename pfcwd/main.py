@@ -138,6 +138,7 @@ def cli():
     """ SONiC PFC Watchdog """
     load_db_config()
 
+
 def get_all_queues(db, namespace=None, display=constants.DISPLAY_ALL, config_db=None):
     queue_names = db.get_all(db.COUNTERS_DB, 'COUNTERS_QUEUE_NAME_MAP')
     queues = list(queue_names.keys()) if queue_names else {}
