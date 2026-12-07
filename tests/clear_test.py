@@ -8,6 +8,28 @@ class TestClear(object):
     def setup_method(self):
         print('SETUP')
 
+    @pytest.mark.parametrize('use_socket', [False, True])
+    def test_clear_pbh_statistics_reads_config_db(self, monkeypatch, use_socket):
+        select_socket = MagicMock(return_value=use_socket)
+        config_db = MagicMock()
+        connector = MagicMock(return_value=config_db)
+        read_counters = MagicMock()
+        save_counters = MagicMock()
+        monkeypatch.setattr(clear, 'cli_uses_unix_socket', select_socket)
+        monkeypatch.setattr(clear, 'ConfigDBConnector', connector)
+        monkeypatch.setattr(clear, 'read_pbh_counters', read_counters)
+        monkeypatch.setattr(clear, 'serialize_pbh_counters', save_counters)
+
+        result = CliRunner().invoke(clear.cli, ['pbh', 'statistics'])
+
+        assert result.exit_code == 0, result.output
+        select_socket.assert_called_once_with('CONFIG_DB')
+        connector.assert_called_once_with(use_unix_socket_path=use_socket)
+        config_db.connect.assert_called_once_with()
+        config_db.get_table.assert_called_once_with('PBH_RULE')
+        read_counters.assert_called_once_with(config_db.get_table.return_value)
+        save_counters.assert_called_once_with(read_counters.return_value)
+
     @patch('clear.main.run_command')
     def test_clear_pg_wm_hdrm(self, run_command):
         runner = CliRunner()

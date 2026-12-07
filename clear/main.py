@@ -8,6 +8,9 @@ import utilities_common.multi_asic as multi_asic_util
 from sonic_py_common import multi_asic, device_info
 from flow_counter_util.route import exit_if_route_flow_counter_not_support
 from utilities_common import util_base
+from utilities_common.db import Db
+from utilities_common.redis_transport import cli_uses_unix_socket
+from swsscommon.swsscommon import ConfigDBConnector
 from show.plugins.pbh import read_pbh_counters
 from config.plugins.pbh import serialize_pbh_counters
 from . import orchagent as orchagent_clear
@@ -709,13 +712,19 @@ def pbh():
 
 # 'statistics' subcommand ("clear pbh statistics")
 @pbh.command()
-@clicommon.pass_db
-def statistics(db):
+@click.pass_context
+def statistics(ctx):
     """ Clear PBH counters
         clear counters -- write current counters to file in /tmp
     """
 
-    pbh_rules = db.cfgdb.get_table("PBH_RULE")
+    db = ctx.find_object(Db)
+    if db is None:
+        config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket("CONFIG_DB"))
+        config_db.connect()
+    else:
+        config_db = db.cfgdb
+    pbh_rules = config_db.get_table("PBH_RULE")
     pbh_counters = read_pbh_counters(pbh_rules)
 
     serialize_pbh_counters(pbh_counters)
