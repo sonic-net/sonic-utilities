@@ -31,7 +31,10 @@ from generic_config_updater.main import (
 )
 from minigraph import parse_device_desc_xml, minigraph_encoder
 from natsort import natsorted
-from portconfig import get_child_ports, parse_port_config_file, OPTIONAL_HWSKU_ATTRIBUTES
+from portconfig import (
+    BRKOUT_PATTERN, BreakoutCfg, get_child_ports, parse_port_config_file,
+    OPTIONAL_HWSKU_ATTRIBUTES
+)
 from socket import AF_INET, AF_INET6
 from sonic_py_common import device_info, multi_asic
 from sonic_py_common.general import getstatusoutput_noshell
@@ -2721,6 +2724,8 @@ def _read_config_dict(filename, description, display_filename=None):
 
 def _read_init_config(filename, display_filename=None):
     init_config = _read_config_dict(filename, "init config", display_filename)
+    if not init_config:
+        raise click.ClickException("Init config must contain a nonempty JSON object")
     for table, entries in init_config.items():
         if not isinstance(entries, dict):
             raise click.ClickException("Init config table '{}' must contain a JSON object".format(table))
@@ -2781,6 +2786,7 @@ def _read_hardware_config(platform, hwsku, golden_config):
         raise click.ClickException("Golden BREAKOUT_CFG must contain an object.")
 
     hardware_config = {}
+    port_speed_choices = {}
     try:
         if 'interfaces' in platform_config and 'interfaces' in hwsku_config:
             sku_interfaces = hwsku_config['interfaces']
@@ -2802,11 +2808,27 @@ def _read_hardware_config(platform, hwsku, golden_config):
                 mode = entry.get('brkout_mode') if isinstance(entry, dict) else None
                 if not isinstance(mode, str) or not mode or mode != mode.strip():
                     raise ValueError("BREAKOUT_CFG.{}.brkout_mode must be a nonempty string".format(parent))
+                segments = [re.fullmatch(BRKOUT_PATTERN, segment) for segment in mode.split('+')]
+                if not all(segments):
+                    raise ValueError("Invalid breakout mode {!r} for {}".format(mode, parent))
                 children = get_child_ports(parent, mode, platform_file)
                 if not isinstance(children, dict) or not children:
                     raise ValueError("Breakout for {} generated no ports".format(parent))
                 if set(ports).intersection(children):
                     raise ValueError("Breakout for {} overlaps another parent".format(parent))
+                mode_entries = [
+                    BreakoutCfg.BreakoutModeEntry(*segment.group(1, 2, 3, 5))
+                    for segment in segments
+                ]
+                if sum(mode_entry.num_ports for mode_entry in mode_entries) != len(children):
+                    raise ValueError("Breakout for {} generated an unexpected port count".format(parent))
+                # Config-engine emits children in breakout segment order.
+                speed_choices = (
+                    mode_entry.supported_speed
+                    for mode_entry in mode_entries
+                    for _ in range(mode_entry.num_ports)
+                )
+                port_speed_choices.update(zip(children, speed_choices))
                 # Preserve config-engine's propagation of child-level HWSKU attributes.
                 for child in children:
                     for attribute in OPTIONAL_HWSKU_ATTRIBUTES:
@@ -2840,6 +2862,14 @@ def _read_hardware_config(platform, hwsku, golden_config):
         )
 
     candidate_ports = golden_config.get('PORT', {})
+    if isinstance(candidate_ports, dict):
+        unknown_ports = set(candidate_ports) - set(ports)
+        if unknown_ports:
+            raise click.ClickException(
+                "Golden PORT contains ports outside the selected HWSKU/breakout: {}.".format(
+                    ', '.join(sorted(unknown_ports)[:10])
+                )
+            )
     for port, required_fields in ports.items():
         candidate = candidate_ports.get(port, {}) if isinstance(candidate_ports, dict) else {}
         if not isinstance(candidate, dict):
@@ -2849,6 +2879,19 @@ def _read_hardware_config(platform, hwsku, golden_config):
                 raise click.ClickException(
                     "Golden PORT.{}.{} does not match the selected HWSKU/breakout: expected {!r}, got {!r}.".format(
                         port, field, required_fields[field], candidate[field]
+                    )
+                )
+        if port in port_speed_choices and 'speed' in candidate:
+            speed = candidate['speed']
+            try:
+                if (isinstance(speed, bool) or not isinstance(speed, (str, int))
+                        or not str(speed).isdigit() or int(speed) not in port_speed_choices[port]):
+                    raise ValueError()
+            except ValueError:
+                raise click.ClickException(
+                    "Golden PORT.{}.speed is not supported by the selected breakout: got {!r}; "
+                    "supported speeds: {}.".format(
+                        port, speed, ', '.join(str(choice) for choice in sorted(port_speed_choices[port]))
                     )
                 )
     return hardware_config

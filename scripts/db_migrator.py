@@ -77,7 +77,7 @@ class DBMigrator():
         golden_native = os.path.exists(GOLDEN_NATIVE_MARKER)
         if golden_native and config_source == CONFIG_SOURCE_AUTO:
             config_source = CONFIG_SOURCE_CONFIG_DB
-        if golden_native or config_source == CONFIG_SOURCE_CONFIG_DB:
+        if golden_native or config_source in (CONFIG_SOURCE_GOLDEN, CONFIG_SOURCE_CONFIG_DB):
             if namespace not in (None, DEFAULT_NAMESPACE) or multi_asic.is_multi_asic():
                 raise RuntimeError("Golden-native migration is supported only on single-ASIC devices")
         if config_source == CONFIG_SOURCE_CONFIG_DB and config_source_file is not None:
@@ -149,7 +149,17 @@ class DBMigrator():
             if not isinstance(golden_data, dict):
                 raise ValueError("top-level value must be a JSON object")
 
-            if ns is None:
+            if required:
+                if not golden_data:
+                    raise ValueError("golden configuration must be a non-empty JSON object")
+                for table, entries in golden_data.items():
+                    if not isinstance(entries, dict):
+                        raise ValueError("table '{}' must contain a JSON object".format(table))
+                    for key, fields in entries.items():
+                        if not isinstance(fields, dict):
+                            raise ValueError("entry '{}.{}' must contain a JSON object".format(table, key))
+
+            if ns is None or (required and ns == DEFAULT_NAMESPACE):
                 return golden_data
 
             config_namespace = "localhost" if ns == DEFAULT_NAMESPACE else ns
@@ -1511,6 +1521,8 @@ class DBMigrator():
 
         if not isinstance(init_db, dict):
             raise ValueError("Init configuration must be a JSON object")
+        if not init_db and self.config_source != CONFIG_SOURCE_AUTO:
+            raise ValueError("Init configuration must be a non-empty JSON object")
         for table, entries in init_db.items():
             if not isinstance(entries, dict):
                 raise ValueError("Init configuration table '{}' must be a JSON object".format(table))
@@ -1519,19 +1531,46 @@ class DBMigrator():
                     raise ValueError("Init configuration entry '{}.{}' must be a JSON object".format(table, key))
         return init_db
 
+    def _load_migration_defaults(self):
+        init_db = self._load_init_config()
+        if self.config_source != CONFIG_SOURCE_GOLDEN:
+            return init_db
+
+        if not isinstance(self.config_src_data, dict) or not self.config_src_data:
+            raise ValueError("Golden configuration must be a non-empty object")
+
+        defaults = {}
+        for table, entries in init_db.items():
+            golden_table = self.config_src_data.get(table)
+            if not isinstance(golden_table, dict):
+                raise ValueError("Golden configuration must cover required init table '{}'".format(table))
+            defaults[table] = {}
+            for key, fields in entries.items():
+                golden_fields = golden_table.get(key)
+                if not isinstance(golden_fields, dict):
+                    raise ValueError("Golden configuration must cover required init entry '{}.{}'".format(table, key))
+                missing_fields = set(fields) - set(golden_fields)
+                if missing_fields:
+                    raise ValueError("Golden configuration is missing required init fields: {}".format(
+                        ', '.join('{}.{}.{}'.format(table, key, field) for field in sorted(missing_fields))
+                    ))
+                defaults[table][key] = {
+                    field: copy.deepcopy(golden_fields[field]) for field in fields
+                }
+        return defaults
+
     def common_migration_ops(self, init_db=None):
         if init_db is None:
-            init_db = self._load_init_config()
+            init_db = self._load_migration_defaults()
 
+        defaults_source = 'golden config' if self.config_source == CONFIG_SOURCE_GOLDEN else 'INIT_CFG'
         for init_cfg_table, table_val in init_db.items():
-            log.log_info("Migrating table {} from INIT_CFG to config_db".format(init_cfg_table))
+            log.log_info("Migrating table {} from {} to config_db".format(init_cfg_table, defaults_source))
             for key in table_val:
                 curr_cfg = self.configDB.get_entry(init_cfg_table, key)
                 init_cfg = table_val[key]
 
-                # Override init config with current config.
-                # This will leave new fields from init_config
-                # in new_config, but not override existing configuration.
+                # Existing CONFIG_DB fields take precedence over required defaults.
                 new_cfg = {**init_cfg, **curr_cfg}
                 self.configDB.set_entry(init_cfg_table, key, new_cfg)
 
@@ -1562,7 +1601,7 @@ class DBMigrator():
         if self.config_source == CONFIG_SOURCE_CONFIG_DB and (
                 not isinstance(self.config_src_data, dict) or not self.config_src_data):
             raise ValueError("Selected CONFIG_DB must be a non-empty object")
-        init_db = self._load_init_config()
+        init_db = self._load_migration_defaults()
         version = self.get_version()
         log.log_info('Upgrading from version ' + version)
         while version:
