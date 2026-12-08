@@ -1284,6 +1284,20 @@ class TestGNMIMigrator(object):
 
 class TestAAAMigrator(object):
 
+    def test_tacplus_migration_does_not_log_credentials(self):
+        import db_migrator
+
+        global_config = {"passkey": "[REDACTED]", "auth_type": "pap"}
+        dbmgtr = db_migrator.DBMigrator.__new__(db_migrator.DBMigrator)
+        dbmgtr.config_src_data = {"TACPLUS": {"global": global_config}}
+        dbmgtr.configDB = mock.Mock()
+        dbmgtr.configDB.get_entry.return_value = {}
+        with mock.patch.object(db_migrator, "log") as logger:
+            dbmgtr.migrate_tacplus()
+
+        dbmgtr.configDB.set_entry.assert_called_once_with("TACPLUS", "global", global_config)
+        assert "[REDACTED]" not in str(logger.mock_calls)
+
 
     def load_golden_config(self, dbmgtr, test_json):
         dbmgtr.config_src_data = {}

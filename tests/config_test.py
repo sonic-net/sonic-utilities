@@ -1,9 +1,11 @@
 import copy
 import datetime
+import errno
 import pytest
 import filecmp
 import importlib
 import os
+import signal
 import subprocess
 import traceback
 import json
@@ -1364,6 +1366,24 @@ class TestGoldenNativeReload(object):
             env.client.set.assert_not_called()
         assert all(not os.path.exists(path) for path in env.snapshots)
 
+    @pytest.mark.parametrize("stage", ["cfggen", "migrate"])
+    def test_snapshot_cleanup_failure_preserves_reload_error(self, reload_env, stage):
+        env = reload_env
+        env.fail_stage = stage
+        try:
+            with mock.patch.object(
+                    config.os, "remove", side_effect=PermissionError("injected snapshot cleanup failure")):
+                result = env.invoke()
+            assert result.exit_code != 0
+            assert "injected {} failure".format(stage) in result.output
+            assert "Failed to clean up" in result.output
+            assert "_restart_services" not in env.events
+            env.client.set.assert_not_called()
+        finally:
+            for filename in set(env.snapshots):
+                if os.path.exists(filename):
+                    os.remove(filename)
+
     def test_load_minigraph_rejects_before_override_validation(self, reload_env):
         env = reload_env
         result = env.invoke(["-o", "-p", str(env.saved.parent / "missing.json")], command="load_minigraph")
@@ -1464,6 +1484,107 @@ class TestLoadGoldenConfig(object):
                     "get_system_mac",
                     return_value="00:01:02:03:04:05"):
             yield
+
+    @pytest.fixture(params=["_snapshot_golden_native_config", "_snapshot_golden_native_init_config"])
+    def snapshot_case(self, request, get_cmd_module, tmp_path, monkeypatch):
+        config, _ = get_cmd_module
+        source = tmp_path / "source.json"
+        source.write_text('{"FEATURE": {}}')
+        case = types.SimpleNamespace(
+            source=source, helper=getattr(config, request.param), descriptors=[], snapshots=[]
+        )
+        real_open = config.os.open
+        real_mkstemp = config.tempfile.mkstemp
+
+        def capture_open(*args, **kwargs):
+            descriptor = real_open(*args, **kwargs)
+            identity = os.fstat(descriptor)
+            case.descriptors.append((descriptor, identity.st_dev, identity.st_ino))
+            return descriptor
+
+        def capture_snapshot(*args, **kwargs):
+            kwargs["dir"] = str(tmp_path)
+            descriptor, filename = real_mkstemp(*args, **kwargs)
+            case.snapshots.append(filename)
+            return descriptor, filename
+
+        monkeypatch.setattr(config.os, "open", capture_open)
+        monkeypatch.setattr(config.tempfile, "mkstemp", capture_snapshot)
+        yield case
+        for descriptor, device, inode in case.descriptors:
+            try:
+                identity = os.fstat(descriptor)
+                if (identity.st_dev, identity.st_ino) == (device, inode):
+                    os.close(descriptor)
+            except OSError as error:
+                if error.errno != errno.EBADF:
+                    raise
+        for filename in case.snapshots:
+            if os.path.exists(filename):
+                os.remove(filename)
+
+    def test_snapshot_rejects_fifo_without_blocking(self, snapshot_case):
+        case = snapshot_case
+        case.source.unlink()
+        os.mkfifo(str(case.source))
+        timed_out = []
+
+        def fail_if_blocked(signum, frame):
+            timed_out.append(True)
+            raise TimeoutError("FIFO snapshot blocked")
+
+        previous_handler = signal.signal(signal.SIGALRM, fail_if_blocked)
+        previous_timer = signal.setitimer(signal.ITIMER_REAL, 5)
+        try:
+            with pytest.raises(click.Abort):
+                with case.helper(str(case.source)):
+                    pytest.fail("A FIFO must not be admitted as a configuration file")
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous_handler)
+            signal.setitimer(signal.ITIMER_REAL, *previous_timer)
+        assert not timed_out, "FIFO rejection must not wait for a writer"
+        assert not case.snapshots
+
+    @pytest.mark.parametrize("stage", ["fchmod", "fsync"])
+    @pytest.mark.parametrize("error_type", [KeyboardInterrupt, SystemExit, OSError])
+    def test_snapshot_preparation_failure_cleans_resources(
+            self, snapshot_case, get_cmd_module, monkeypatch, stage, error_type):
+        config, _ = get_cmd_module
+        case = snapshot_case
+        monkeypatch.setattr(config.os, stage, mock.Mock(side_effect=error_type("injected snapshot failure")))
+        expected_error = click.Abort if error_type is OSError else error_type
+        with pytest.raises(expected_error):
+            with case.helper(str(case.source)):
+                pytest.fail("Snapshot preparation must fail")
+        for descriptor, _, _ in case.descriptors:
+            with pytest.raises(OSError) as error:
+                os.fstat(descriptor)
+            assert error.value.errno == errno.EBADF
+        assert case.snapshots
+        assert all(not os.path.exists(filename) for filename in case.snapshots)
+
+    @pytest.mark.parametrize("failure_context", ["normal", "body", "handled"])
+    def test_snapshot_cleanup_failure_is_reported_without_masking_original_error(
+            self, snapshot_case, get_cmd_module, capsys, failure_context):
+        config, _ = get_cmd_module
+        expected_error = RuntimeError if failure_context == "body" else click.Abort
+
+        def use_snapshot():
+            with snapshot_case.helper(str(snapshot_case.source)):
+                if failure_context == "body":
+                    raise RuntimeError("consumer failed")
+
+        with mock.patch.object(config.os, "remove", side_effect=PermissionError("injected cleanup failure")):
+            with pytest.raises(expected_error):
+                if failure_context == "handled":
+                    try:
+                        raise ValueError("previously handled error")
+                    except ValueError:
+                        use_snapshot()
+                else:
+                    use_snapshot()
+        assert "Failed to clean up" in capsys.readouterr().err
 
     def test_check_only_validates_without_reloading(self, get_cmd_module):
         (config, _) = get_cmd_module

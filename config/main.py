@@ -2392,6 +2392,16 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
     """Clear current configuration and import a previous saved config DB dump file.
        <filename> : Names of configuration file(s) to load, separated by comma with no spaces in between
     """
+    with ExitStack() as resources:
+        return _reload_config(
+            resources, filename, yes, load_sysinfo, no_service_restart, force,
+            file_format, migration_config_source, init_config_file
+        )
+
+
+def _reload_config(
+        resources, filename, yes, load_sysinfo, no_service_restart, force,
+        file_format, migration_config_source, init_config_file):
     CONFIG_RELOAD_NOT_READY = 1
     if not force and not no_service_restart:
         if _is_system_starting():
@@ -2445,8 +2455,6 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
             return
 
     if migration_config_source == DB_MIGRATION_SOURCE_CONFIG_DB:
-        resources = ExitStack()
-        click.get_current_context().call_on_close(resources.close)
         selected_file = cfg_files[0] if cfg_files else (
             DEFAULT_CONFIG_DB_FILE if file_format == 'config_db' else DEFAULT_CONFIG_YANG_FILE
         )
@@ -2902,55 +2910,65 @@ def _snapshot_golden_native_file(filename, description, prefix):
     source_fd = None
     snapshot_fd = None
     snapshot_name = None
+    completed = False
     try:
-        source_fd = os.open(
-            filename,
-            os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-        )
-        if not stat.S_ISREG(os.fstat(source_fd).st_mode):
-            raise ValueError("source is not a regular file")
+        try:
+            source_fd = os.open(
+                filename,
+                os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0)
+            )
+            if not stat.S_ISREG(os.fstat(source_fd).st_mode):
+                raise ValueError("source is not a regular file")
 
-        snapshot_fd, snapshot_name = tempfile.mkstemp(
-            dir='/tmp',
-            prefix=prefix,
-            suffix='.json'
-        )
-        os.fchmod(snapshot_fd, 0o600)
+            snapshot_fd, snapshot_name = tempfile.mkstemp(
+                dir='/tmp',
+                prefix=prefix,
+                suffix='.json'
+            )
+            os.fchmod(snapshot_fd, 0o600)
 
-        with os.fdopen(source_fd, 'rb') as source:
-            source_fd = None
-            with os.fdopen(snapshot_fd, 'wb') as snapshot:
-                snapshot_fd = None
-                while True:
-                    chunk = source.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    snapshot.write(chunk)
-                snapshot.flush()
-                os.fsync(snapshot.fileno())
-    except Exception as e:
-        if source_fd is not None:
-            os.close(source_fd)
-        if snapshot_fd is not None:
-            os.close(snapshot_fd)
+            with os.fdopen(source_fd, 'rb') as source:
+                source_fd = None
+                with os.fdopen(snapshot_fd, 'wb') as snapshot:
+                    snapshot_fd = None
+                    while True:
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        snapshot.write(chunk)
+                    snapshot.flush()
+                    os.fsync(snapshot.fileno())
+        except Exception as e:
+            click.secho(
+                "Failed to snapshot {} '{}': {}".format(description, filename, str(e)),
+                fg='magenta'
+            )
+            raise click.Abort()
+
+        yield snapshot_name
+        completed = True
+    finally:
+        cleanup_errors = []
+        for descriptor in (source_fd, snapshot_fd):
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError as error:
+                    cleanup_errors.append(error)
         if snapshot_name is not None:
             try:
                 os.remove(snapshot_name)
-            except OSError:
+            except FileNotFoundError:
                 pass
-        click.secho(
-            "Failed to snapshot {} '{}': {}".format(description, filename, str(e)),
-            fg='magenta'
-        )
-        raise click.Abort()
-
-    try:
-        yield snapshot_name
-    finally:
-        try:
-            os.remove(snapshot_name)
-        except OSError:
-            pass
+            except OSError as error:
+                cleanup_errors.append(error)
+        for error in cleanup_errors:
+            click.secho(
+                "Failed to clean up {} snapshot '{}': {}".format(description, snapshot_name, error),
+                fg='magenta', err=True
+            )
+        if cleanup_errors and completed:
+            raise click.Abort()
 
 
 @contextmanager

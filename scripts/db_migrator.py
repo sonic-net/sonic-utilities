@@ -923,7 +923,7 @@ class DBMigrator():
         if not global_old:
             global_new = tacplus_new.get("global")
             self.configDB.set_entry("TACPLUS", "global", global_new)
-            log.log_info('Migrate TACPLUS global: {}'.format(global_new))
+            log.log_info('Migrate TACPLUS global configuration')
 
     def migrate_aaa(self):
         if not self.config_src_data or 'AAA' not in self.config_src_data:
