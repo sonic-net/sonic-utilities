@@ -2753,7 +2753,7 @@ def load_minigraph(db, no_service_restart, traffic_shift_away, override_config, 
         override_config_by(golden_config_path)
 
     # Invoke platform script if available before starting the services
-    platform_path, _ = device_info.get_paths_to_platform_and_hwsku_dirs()
+    platform_path = device_info.get_path_to_platform_dir()
     platform_mg_plugin = platform_path + '/plugins/platform_mg_post_check'
     if os.path.isfile(platform_mg_plugin):
         click.echo("Running Platform plugin ............!")
@@ -4300,6 +4300,14 @@ def _update_buffer_calculation_model(config_db, model):
         config_db.set_entry('DEVICE_METADATA', 'localhost', device_metadata)
     return buffer_model_changed
 
+
+def _get_qos_hwsku_path():
+    hwsku = device_info.get_localhost_info('hwsku', use_tcp=False)
+    if not hwsku:
+        raise click.ClickException("Could not read HwSKU from local CONFIG_DB")
+    return os.path.join(device_info.get_path_to_platform_dir(), hwsku)
+
+
 @qos.command('reload')
 @click.pass_context
 @click.option('--ports', is_flag=False, required=False, help="List of ports that needs to be updated")
@@ -4323,10 +4331,10 @@ def reload(ctx, no_dynamic_buffer, no_delay, dry_run, json_data, ports, verbose)
         return
 
     log.log_info("'qos reload' executing...")
+    hwsku_path = _get_qos_hwsku_path()
     if not dry_run:
         status = _clear_qos(delay=not no_delay, verbose=verbose)
 
-    _, hwsku_path = device_info.get_paths_to_platform_and_hwsku_dirs()
     sonic_version_file = device_info.get_sonic_version_file()
     from_db = ['-d', '--redis-unix-socket']
     if dry_run:
@@ -4412,7 +4420,7 @@ def reload(ctx, no_dynamic_buffer, no_delay, dry_run, json_data, ports, verbose)
 
 def _qos_update_ports(ctx, ports, dry_run, json_data):
     """Reload QoS configuration"""
-    _, hwsku_path = device_info.get_paths_to_platform_and_hwsku_dirs()
+    hwsku_path = _get_qos_hwsku_path()
     sonic_version_file = device_info.get_sonic_version_file()
 
     portlist = ports.split(',')

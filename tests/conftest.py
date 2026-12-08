@@ -351,16 +351,19 @@ def setup_cbf_mock_apis():
     )
 
 @pytest.fixture
-def setup_qos_mock_apis():
+def setup_qos_mock_apis(monkeypatch):
     cwd = os.path.dirname(os.path.realpath(__file__))
-    device_info.get_paths_to_platform_and_hwsku_dirs = mock.MagicMock(
-        return_value=(
-            os.path.join(cwd, "."), os.path.join(cwd, "qos_config_input")
-        )
+    read_metadata = mock.Mock(return_value="qos_config_input")
+    monkeypatch.setattr(device_info, "get_localhost_info", read_metadata)
+    monkeypatch.setattr(device_info, "get_path_to_platform_dir", lambda: cwd)
+    monkeypatch.setattr(
+        device_info, "get_sonic_version_file",
+        lambda: os.path.join(cwd, "qos_config_input", "sonic_version.yml"),
     )
-    device_info.get_sonic_version_file = mock.MagicMock(
-        return_value=os.path.join(cwd, "qos_config_input/sonic_version.yml")
-    )
+
+    yield
+    read_metadata.assert_called_once_with("hwsku", use_tcp=False)
+
 
 @pytest.fixture
 def setup_single_broadcom_asic():
