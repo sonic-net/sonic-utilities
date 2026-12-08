@@ -106,7 +106,7 @@ def test_stp_mst_region_name_invalid(mock_db, patch_functions):
     assert "Region name must be at most 32 characters" in result.output
 
 
-def test_stp_mst_region_name_32_characters(mock_db, patch_functions):
+def test_stp_mst_region_name_32_characters(mock_db, mock_db_is_a_db, patch_functions):
     runner = CliRunner()
 
     region_name = "A" * 32  # the full width of the region name field
