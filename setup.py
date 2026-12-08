@@ -121,6 +121,7 @@ setup(
         'scripts/boot_part',
         'scripts/buffershow',
         'scripts/coredump-compress',
+        'scripts/coppstat',
         'scripts/configlet',
         'scripts/db_migrator.py',
         'scripts/decode-syseeprom',
@@ -168,6 +169,7 @@ setup(
         'scripts/portconfig',
         'scripts/portstat',
         'scripts/pfcstat',
+        'scripts/pfcwd_hw_defaults',
         'scripts/psushow',
         'scripts/queuestat',
         'scripts/reboot',
@@ -208,7 +210,8 @@ setup(
         'scripts/wredstat',
         'scripts/sonic-error-report',
         'scripts/chassis_db_consistency_checker.py',
-        'scripts/sonic-dpu-flow-dump.py'
+        'scripts/sonic-dpu-flow-dump.py',
+        'scripts/port_check.py'
     ],
     entry_points={
         'console_scripts': [
@@ -239,6 +242,7 @@ setup(
             'show = show.main:cli',
             'sonic-clear = clear.main:cli',
             'sonic-installer = sonic_installer.main:sonic_installer',
+            'remove_stale_db_certs.py = sonic_installer.secure_boot_db:main',
             'sonic_installer = sonic_installer.main:sonic_installer',  # Deprecated
             'sonic-package-manager = sonic_package_manager.main:cli',
             'spm = sonic_package_manager.main:cli',
@@ -289,6 +293,7 @@ setup(
         'wheel'
     ],
     tests_require = [
+        'scapy',
         'pyfakefs',
         'responses',
         'pytest',
@@ -297,6 +302,7 @@ setup(
     ],
     extras_require = {
         'testing': [
+            'scapy',
             'pyfakefs',
             'responses',
             'pytest',
