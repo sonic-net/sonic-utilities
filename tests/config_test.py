@@ -2166,8 +2166,9 @@ class TestConfigQos(object):
         mock_wait_until_clear.assert_called_once()
         assert status is False
 
+    @patch('config.main.clicommon.run_command')
     @patch('config.main._wait_until_clear')
-    def test_qos_reload_not_empty_should_exit(self, mock_wait_until_clear, setup_qos_mock_apis):
+    def test_qos_reload_not_empty_should_exit(self, mock_wait_until_clear, mock_run_command, setup_qos_mock_apis):
         mock_wait_until_clear.return_value = False
         runner = CliRunner()
         output_file = os.path.join(os.sep, "tmp", "qos_config_output.json")
@@ -2180,6 +2181,7 @@ class TestConfigQos(object):
         # Expect sys.exit(1) when _wait_until_clear returns False
         assert result.exit_code == 1
         mock_wait_until_clear.assert_called_once()
+        mock_run_command.assert_called()
 
     @pytest.mark.parametrize("options", [[], ["--ports", "Ethernet0"]], ids=["all-ports", "selected-port"])
     def test_qos_reload_without_hwsku_leaves_qos_unchanged(self, options):
