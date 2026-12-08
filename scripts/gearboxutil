@@ -295,7 +295,9 @@ class InterfaceFecStats(object):
         """
         full_table_id = COUNTER_TABLE_PREFIX + oid
         counters = self.gb_db.get_all('GB_COUNTERS_DB', full_table_id)
-        return subtract_gearbox_baseline(counters or {}, self.baseline.get(oid, {}))
+        return subtract_gearbox_baseline(
+            counters or {}, self.baseline.get(oid, {}),
+            namespace=self.namespace, oid=oid)
 
     def get_rates_for_oid(self, oid):
         """

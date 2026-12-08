@@ -273,6 +273,60 @@ def test_missing_legacy_and_invalid_cache_use_raw_counts(clear_env, contents):
     assert clear_env.display().get_counters_for_oid('line')[SYMBOL] == '100'
 
 
+def test_reset_invalidation_persists_across_invocations(clear_env):
+    """Counter reset invalidation survives reloading the baseline from disk.
+
+    Regression for: a counter that drops below the saved baseline is correctly
+    shown as its raw value, but the zeroed baseline was only held in memory.
+    A subsequent gearboxutil invocation reloaded the stale on-disk baseline,
+    causing the counter to silently undercount once it caught back up.
+    """
+    clear_env.clear()
+    # Baseline for asic0 line OID is 100.
+    # Simulate a counter reset: raw count drops to 2.
+    clear_env.data['asic0'][GB, 'COUNTERS:line'][SYMBOL] = '2'
+    view1 = clear_env.display()
+    assert view1.get_counters_for_oid('line')[SYMBOL] == '2'
+
+    # Reload baseline from disk — the reset must have been persisted as '0'.
+    baseline = stats.load_gearbox_baseline('asic0')
+    assert baseline['line'][SYMBOL] == '0'
+
+    # A fresh display (new process simulation) must also see 2, not use
+    # the stale baseline of 100.
+    view2 = clear_env.display()
+    assert view2.get_counters_for_oid('line')[SYMBOL] == '2'
+
+    # Counter catches up to the old baseline value (100).
+    # Without the fix this showed '0' (100 - 100).
+    clear_env.data['asic0'][GB, 'COUNTERS:line'][SYMBOL] = '100'
+    view3 = clear_env.display()
+    assert view3.get_counters_for_oid('line')[SYMBOL] == '100'
+
+    # Counter goes past the old baseline.
+    # Without the fix this showed '5' (105 - 100).
+    clear_env.data['asic0'][GB, 'COUNTERS:line'][SYMBOL] = '105'
+    view4 = clear_env.display()
+    assert view4.get_counters_for_oid('line')[SYMBOL] == '105'
+
+
+def test_reset_invalidation_does_not_affect_other_oids(clear_env):
+    """Persisting a reset for one OID must not touch other OIDs or namespaces."""
+    clear_env.clear()
+    # Reset only the line OID on asic0.
+    clear_env.data['asic0'][GB, 'COUNTERS:line'][SYMBOL] = '2'
+    clear_env.display()
+
+    # system OID on asic0 and both OIDs on asic1 must keep their baselines.
+    baseline_a0 = stats.load_gearbox_baseline('asic0')
+    assert baseline_a0['line'][SYMBOL] == '0'
+    assert baseline_a0['system'][SYMBOL] == '200'
+
+    baseline_a1 = stats.load_gearbox_baseline('asic1')
+    assert baseline_a1['line'][SYMBOL] == '300'
+    assert baseline_a1['system'][SYMBOL] == '400'
+
+
 def test_default_namespace_and_user_isolation(tmp_path, monkeypatch):
     monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(tmp_path))
     monkeypatch.setattr(os, 'getuid', lambda: 1000)
