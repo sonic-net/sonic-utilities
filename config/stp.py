@@ -241,6 +241,7 @@ def update_stp_vlan_parameter(ctx, db, param_type, new_value):
         if current_global_value == current_vlan_value:
             db.mod_entry('STP_VLAN', vlan, {param_type: new_value})
 
+
 def check_if_vlan_exist_in_db(db, ctx, vid):
     vlan_name = 'Vlan{}'.format(vid)
     vlan = db.get_entry('VLAN', vlan_name)
@@ -581,7 +582,6 @@ def stp_disable(_db, mode):
         disable_global_pvst(db)
     elif mode == "mst" and current_mode == "mst":
         disable_global_mst(db)
-
 
 
 # cmd: STP global root guard timeout
@@ -1016,9 +1016,7 @@ def check_if_interface_is_valid(ctx, db, interface_name):
     if interface_name_is_valid(db, interface_name) is False:
         ctx.fail("Interface name is invalid. Please enter a valid interface name!!")
     for key in db.get_table('INTERFACE'):
-        if type(key) != tuple:
-            continue
-        if key[0] == interface_name:
+        if isinstance(key, tuple) and key[0] == interface_name:
             ctx.fail(" {} has ip address {} configured - It's not a L2 interface".format(interface_name, key[1]))
     if is_portchannel_member_port(db, interface_name):
         ctx.fail(" {} is a portchannel member port - STP can't be configured".format(interface_name))
@@ -1262,6 +1260,7 @@ def is_valid_vlan_interface_priority(ctx, priority):
     if priority not in range(STP_INTERFACE_MIN_PRIORITY, STP_INTERFACE_MAX_PRIORITY + 1):
         ctx.fail("STP per vlan port priority must be in range 0-240")
 
+
 # config spanning_tree vlan interface priority <Vlan> <interface_name> <value: 0-240>
 @spanning_tree_vlan_interface.command('priority')
 @click.argument('vid', metavar='<Vlan>', required=True, type=int)
@@ -1359,15 +1358,21 @@ def stp_interface_disable(_db, interface_name):
     ctx = click.get_current_context()
     db = _db.cfgdb
 
-    check_if_global_stp_enabled(db, ctx)
     check_if_interface_is_valid(ctx, db, interface_name)
 
     current_mode = get_global_stp_mode(db)
 
     # Flip only the enabled flag: a whole-row replace would wipe per-port
     # config like bpdu_guard and root_guard.
-    db.mod_entry('STP_PORT', interface_name, {'enabled': 'false'})
-    click.echo(f"STP mode {current_mode} is disabled for {interface_name}")
+    if current_mode in ('mst', 'pvst'):
+        db.mod_entry('STP_PORT', interface_name, {'enabled': 'false'})
+        click.echo(f"STP mode {current_mode} is disabled for {interface_name}")
+    elif interface_name in db.get_table('STP_PORT'):
+        # A port row can outlive the global mode; it can still be disabled.
+        db.mod_entry('STP_PORT', interface_name, {'enabled': 'false'})
+        click.echo(f"STP disabled for {interface_name}")
+    else:
+        click.echo(f"No STP_PORT entry for {interface_name}")
 
 
 # config spanning_tree interface edge_port {enable|disable} <ifname>
@@ -1523,7 +1528,7 @@ def stp_interface_priority(_db, interface_name, priority_value):
 
     if stp_mode == "pvst":
         fvs.update({'portfast': 'false', 'uplink_fast': 'false'})
-    elif stp_mode == "mstp":
+    elif stp_mode == "mst":
         fvs.update({'edge_port': 'false', 'link_type': 'auto'})
 
     # Update the database entry
