@@ -2809,7 +2809,7 @@ def _read_hardware_config(platform, hwsku, golden_config):
                 if not isinstance(mode, str) or not mode or mode != mode.strip():
                     raise ValueError("BREAKOUT_CFG.{}.brkout_mode must be a nonempty string".format(parent))
                 segments = [re.fullmatch(BRKOUT_PATTERN, segment) for segment in mode.split('+')]
-                if not all(segments):
+                if any(segment is None for segment in segments):
                     raise ValueError("Invalid breakout mode {!r} for {}".format(mode, parent))
                 children = get_child_ports(parent, mode, platform_file)
                 if not isinstance(children, dict) or not children:
