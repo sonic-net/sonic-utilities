@@ -2480,13 +2480,21 @@ def mirror_session(session_name, verbose, explicit_session_name):
         return
     if session_name == 'sample':
         rows = []
+        state_db = SonicV2Connector(host='127.0.0.1')
+        state_db.connect(state_db.STATE_DB)
+        hwsflow_truncate = 'Disabled' if state_db.get(state_db.STATE_DB, 'SWITCH_CAPABILITY|switch',
+                                                      'MIRROR_SESSION_TRUNCATION_CAPABLE') == 'false' else '128'
         databases = port_mirror.config_databases()
         for namespace, database in databases.items():
             for key, value in database.get_table(port_mirror.SAMPLE_TABLE).items():
                 source, direction = port_mirror.binding_key(key)
+                # An HWSFLOW binding shows the sample rate and truncate size of its session.
+                session = database.get_entry('MIRROR_SESSION', value.get('mirror_session', ''))
+                hwsflow = session.get('type') == 'HWSFLOW'
+                policy = session if hwsflow else value
                 row = [source, direction, value.get('mirror_session', ''),
-                       value.get('admin_state', 'down'), value.get('sample_rate', ''),
-                       value.get('truncate_size', 'Disabled')]
+                       value.get('admin_state', 'down'), policy.get('sample_rate', ''),
+                       policy.get('truncate_size', hwsflow_truncate if hwsflow else 'Disabled')]
                 if len(databases) > 1:
                     row.insert(0, namespace or 'host')
                 rows.append(row)
@@ -2494,7 +2502,7 @@ def mirror_session(session_name, verbose, explicit_session_name):
                    'Sample Rate', 'Truncate Size']
         if len(databases) > 1:
             headers.insert(0, 'Namespace')
-        click.echo('Sampled ERSPAN Bindings')
+        click.echo('Sampled Mirror Bindings')
         click.echo(tabulate(natsorted(rows), headers=headers))
         return
     cmd = ['acl-loader', 'show', 'session']
