@@ -1304,7 +1304,7 @@ class TestGoldenNativeReload(object):
         assert "selected configuration is unreadable" in result.output
         assert env.events == []
 
-    @pytest.mark.parametrize("init_data", [[], {"FEATURE": []}, {"FEATURE": {"bgp": []}}])
+    @pytest.mark.parametrize("init_data", [{}, [], {"FEATURE": []}, {"FEATURE": {"bgp": []}}])
     def test_rejects_malformed_init_before_mutation(self, reload_env, init_data):
         env = reload_env
         env.init.write_text(json.dumps(init_data))
@@ -1796,6 +1796,26 @@ class TestLoadGoldenConfig(object):
         assert result.exit_code != 0
         assert "Failed to read init config 'init_cfg.json'" in result.output
 
+    @pytest.mark.parametrize("options", [("--check-only",), ("-y",), ("--migrate-only", "-y")])
+    def test_empty_init_config_fails_before_golden_operation(self, get_cmd_module, options):
+        config, _ = get_cmd_module
+        runner = CliRunner()
+        with runner.isolated_filesystem():
+            self._write_json("init_cfg.json", {})
+            self._write_json("golden_config.json", self._valid_golden_config())
+            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
+                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False), \
+                    mock.patch.object(config, "_invoke_golden_native_reload") as reload, \
+                    mock.patch.object(config, "migrate_db_to_lastest") as migrate:
+                result = runner.invoke(
+                    config.config.commands["load_golden_config"],
+                    [*options, "-b", "golden_config.json"]
+                )
+        assert result.exit_code != 0
+        assert "Init config must contain a nonempty JSON object" in result.output
+        reload.assert_not_called()
+        migrate.assert_not_called()
+
     def test_malformed_golden_config_fails_closed(self, get_cmd_module):
         (config, _) = get_cmd_module
         runner = CliRunner()
@@ -2067,6 +2087,7 @@ class TestGoldenNativeHardwareAdmission:
                         "4x25G": ["Eth0", "Eth1", "Eth2", "Eth3"],
                         "1x100G": ["Eth0"],
                         "1x100G[40G]": ["Eth0"],
+                        "1x100G[40G,25G]": ["Eth0"],
                         "1x50G(2)+2x25G(2)": ["Eth0", "Eth2", "Eth3"]
                     }
                 }
@@ -2129,12 +2150,96 @@ class TestGoldenNativeHardwareAdmission:
         result = self._invoke(hardware_case)
         assert result.exit_code == 0, result.output
 
-    def test_alias_and_supported_speed_overrides_are_preserved(self, hardware_case):
+    @pytest.mark.parametrize("mode,speed", [
+        ("1x100G[40G]", "40000"),
+        ("1x40G[100G]", "100000"),
+        ("1x100000[40000]", 40000),
+        ("1x100G[25G,40G]", "25000"),
+    ])
+    def test_alias_and_supported_speed_overrides_are_preserved(self, hardware_case, mode, speed):
         _, golden, _, _ = hardware_case
-        golden["BREAKOUT_CFG"]["Ethernet0"]["brkout_mode"] = "1x100G[40G]"
-        golden["PORT"]["Ethernet0"].update(alias="custom-alias", speed="40000")
+        golden["BREAKOUT_CFG"]["Ethernet0"]["brkout_mode"] = mode
+        golden["PORT"]["Ethernet0"].update(alias="custom-alias", speed=speed)
         result = self._invoke(hardware_case)
         assert result.exit_code == 0, result.output
+
+    @pytest.mark.parametrize("options", [("--check-only",), ("-y",), ("--migrate-only", "-y")])
+    @pytest.mark.parametrize("defect", ["stale-child", "unsupported-speed"])
+    def test_invalid_port_layout_fails_before_every_golden_operation(self, hardware_case, options, defect):
+        config, golden, _, _ = hardware_case
+        if defect == "stale-child":
+            golden["PORT"]["Ethernet1"] = dict(golden["PORT"]["Ethernet0"], lanes="1", subport="2")
+            diagnostic = "Ethernet1"
+        else:
+            golden["PORT"]["Ethernet0"]["speed"] = "800000"
+            diagnostic = "Ethernet0.speed"
+
+        with mock.patch.object(config, "_invoke_golden_native_reload") as reload, \
+                mock.patch.object(config, "migrate_db_to_lastest") as migrate:
+            result = self._invoke(hardware_case, options)
+
+        assert result.exit_code != 0
+        assert diagnostic in result.output, repr(result.exception)
+        reload.assert_not_called()
+        migrate.assert_not_called()
+
+    @pytest.mark.parametrize("ini_layout", [False, True])
+    def test_unknown_nonoverlapping_port_is_rejected(self, hardware_case, ini_layout):
+        config, golden, platform_file, hwsku_file = hardware_case
+        if ini_layout:
+            platform_file.unlink()
+            hwsku_file.unlink()
+            golden.pop("BREAKOUT_CFG")
+            (hwsku_file.parent / "port_config.ini").write_text(
+                "# name lanes alias index speed\nEthernet0 0,1,2,3 Eth0 0 100000\n"
+            )
+        golden["PORT"]["Ethernet4"] = dict(golden["PORT"]["Ethernet0"], lanes="4,5,6,7", index="1")
+        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
+            result = self._invoke(hardware_case, ("-y",))
+        assert result.exit_code != 0
+        assert "Ethernet4" in result.output, repr(result.exception)
+        reload.assert_not_called()
+
+    @pytest.mark.parametrize("speed", ["25000", "100000.0", True, []])
+    def test_unadvertised_or_malformed_breakout_speed_is_rejected(self, hardware_case, speed):
+        config, golden, _, _ = hardware_case
+        golden["BREAKOUT_CFG"]["Ethernet0"]["brkout_mode"] = "1x100G[40G]"
+        golden["PORT"]["Ethernet0"]["speed"] = speed
+        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
+            result = self._invoke(hardware_case, ("-y",))
+        assert result.exit_code != 0
+        assert "Ethernet0.speed" in result.output, repr(result.exception)
+        reload.assert_not_called()
+
+    @pytest.mark.parametrize("speeds,valid", [
+        (("25000", "10000", "25000"), True),
+        (("10000", "25000", "25000"), False),
+        (("50000", "50000", "25000"), False),
+    ])
+    def test_mixed_breakout_speed_choices_are_segment_specific(self, hardware_case, speeds, valid):
+        config, golden, platform_file, _ = hardware_case
+        mode = "1x50G[25G](2)+2x25G[10G](2)"
+        platform = json.loads(platform_file.read_text())
+        platform["interfaces"]["Ethernet0"]["breakout_modes"][mode] = ["Eth0", "Eth2", "Eth3"]
+        TestLoadGoldenConfig._write_json(platform_file, platform)
+        golden["BREAKOUT_CFG"]["Ethernet0"]["brkout_mode"] = mode
+        golden["PORT"] = {
+            "Ethernet0": {"alias": "Eth0", "lanes": "0,1", "index": "0", "subport": "1",
+                          "speed": speeds[0], "role": "Ext"},
+            "Ethernet2": {"alias": "Eth2", "lanes": "2", "index": "0", "subport": "3",
+                          "speed": speeds[1], "role": "Ext"},
+            "Ethernet3": {"alias": "Eth3", "lanes": "3", "index": "0", "subport": "4",
+                          "speed": speeds[2], "role": "Ext"},
+        }
+        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
+            result = self._invoke(hardware_case, ("-y",))
+        if valid:
+            assert result.exit_code == 0, result.output
+            reload.assert_called_once()
+        else:
+            assert result.exit_code != 0
+            assert ".speed" in result.output, repr(result.exception)
+            reload.assert_not_called()
 
     def test_explicit_supported_sku_directory_link(self, hardware_case):
         _, _, platform_file, hwsku_file = hardware_case
@@ -2187,6 +2292,9 @@ class TestGoldenNativeHardwareAdmission:
         ({}, "missing: Ethernet0"),
         ({"Ethernet0": {}}, "brkout_mode"),
         ({"Ethernet0": {"brkout_mode": "8x100G"}}, "Failed to validate HWSKU"),
+        ({"Ethernet0": {"brkout_mode": "1x100Ggarbage"}}, "Failed to validate HWSKU"),
+        ({"Ethernet0": {"brkout_mode": "1x100G[40G]garbage"}}, "Failed to validate HWSKU"),
+        ({"Ethernet0": {"brkout_mode": "1x50G(2)+2x25G(2)garbage"}}, "Failed to validate HWSKU"),
         ({"Ethernet0": {"brkout_mode": "1x100G"}, "Ethernet4": {"brkout_mode": "1x100G"}},
          "unknown: Ethernet4")
     ])
