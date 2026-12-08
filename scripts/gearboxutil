@@ -319,7 +319,7 @@ class InterfaceFecStats(object):
         else:
             return 'N/A'
 
-    def get_matching_ports(self):
+    def get_matching_ports(self, quiet=False):
         """
         Get ports to display based on port_name filter
         Returns dict of {port_name: oid}
@@ -327,8 +327,9 @@ class InterfaceFecStats(object):
         port_name_map = self.get_port_name_map()
         
         if not port_name_map:
-            print("Error: No COUNTERS_PORT_NAME_MAP found in GB_COUNTERS_DB "
-                  f"for namespace {self.namespace or 'default'}")
+            if not quiet:
+                print("Error: No COUNTERS_PORT_NAME_MAP found in GB_COUNTERS_DB "
+                      f"for namespace {self.namespace or 'default'}")
             return None
         
         # If specific port requested, filter to that port (both line and system)
@@ -339,15 +340,16 @@ class InterfaceFecStats(object):
                     matching_ports[full_port_name] = oid
             
             if not matching_ports:
-                print(f"Error: Port '{self.port_name}' not found in GB_COUNTERS_DB "
-                      f"for namespace {self.namespace or 'default'}")
-                base_ports = set()
-                for port in port_name_map.keys():
-                    if port.endswith('_line'):
-                        base_ports.add(port[:-5])
-                    elif port.endswith('_system'):
-                        base_ports.add(port[:-7])
-                print(f"Available ports: {', '.join(natsorted(base_ports))}")
+                if not quiet:
+                    print(f"Error: Port '{self.port_name}' not found in GB_COUNTERS_DB "
+                          f"for namespace {self.namespace or 'default'}")
+                    base_ports = set()
+                    for port in port_name_map.keys():
+                        if port.endswith('_line'):
+                            base_ports.add(port[:-5])
+                        elif port.endswith('_system'):
+                            base_ports.add(port[:-7])
+                    print(f"Available ports: {', '.join(natsorted(base_ports))}")
                 return None
             return matching_ports
         else:
@@ -477,6 +479,17 @@ class InterfaceFecStats(object):
             import traceback
             traceback.print_exc()
 
+def _namespace_has_port(namespace, port_name):
+    """Check whether a namespace's GB_COUNTERS_DB contains port_name."""
+    db = SonicV2Connector(namespace=namespace, use_unix_socket_path=False)
+    db.connect("GB_COUNTERS_DB")
+    port_map = db.get_all('GB_COUNTERS_DB', COUNTERS_PORT_NAME_MAP) or {}
+    return any(
+        k.startswith(f"{port_name}_")
+        and (k.endswith("_line") or k.endswith("_system"))
+        for k in port_map
+    )
+
 def main(args):
     """Display gearbox PHY status, interface status, and FEC counters.
 
@@ -537,23 +550,56 @@ def main(args):
         else:
             target_namespaces = [""]
     else:
+        if not multi_asic.is_multi_asic():
+            parser.error(
+                "-n/--namespace is not supported on single-ASIC platforms")
         namespaces = multi_asic.get_namespace_list()
         if options.namespace not in namespaces:
-            available = ", ".join(ns for ns in namespaces if ns) or "default"
-            parser.error(f"Unknown namespace '{options.namespace}'; available: {available}")
+            available = ", ".join(ns for ns in namespaces if ns)
+            parser.error(
+                f"Unknown namespace '{options.namespace}'; "
+                f"available: {available}")
         target_namespaces = [options.namespace]
 
     # Named ASIC connections require database_global.json to be initialized.
     load_db_config()
 
+    show_header = len(target_namespaces) > 1
+
+    # When iterating all ASICs with a port name, skip ASICs that don't own the
+    # port and only error if none of them have it.
+    suppress_port_errors = (
+        options.port_name is not None
+        and options.namespace is None
+        and len(target_namespaces) > 1
+    )
+
+    found_port = False
     for namespace in target_namespaces:
+        if show_header:
+            print(f"\nNamespace: {namespace}")
+
         if options.group == "phys":
             PhyStatus(namespace=namespace)
         elif options.command == "status":
             InterfaceStatus(namespace=namespace)
         else:
             display_type = "stats" if options.command == "fec-stats" else "histogram"
-            InterfaceFecStats(options.port_name, display_type=display_type, namespace=namespace)
+            if suppress_port_errors:
+                if _namespace_has_port(namespace, options.port_name):
+                    found_port = True
+                    InterfaceFecStats(
+                        options.port_name, display_type=display_type,
+                        namespace=namespace)
+            else:
+                InterfaceFecStats(
+                    options.port_name, display_type=display_type,
+                    namespace=namespace)
+
+    if suppress_port_errors and not found_port:
+        print(f"Error: Port '{options.port_name}' not found in GB_COUNTERS_DB "
+              "on any ASIC")
+
     return 0
 
 

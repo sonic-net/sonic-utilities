@@ -6046,7 +6046,7 @@ This command displays information about the gearbox phy interface lanes, speeds 
 
 - Usage:
   ```
-  show gearbox interfaces status
+  show gearbox [-n <namespace>] interfaces status
   ```
 
 - Example:
@@ -6067,7 +6067,7 @@ This command displays basic information about the gearbox phys configured on the
 
 - Usage:
   ```
-  show gearbox phys status
+  show gearbox [-n <namespace>] phys status
   ```
 
 - Example:
@@ -6093,7 +6093,7 @@ rates are unaffected.
 
 - Usage:
   ```
-  show gearbox interfaces fec-stats [<port_name>]
+  show gearbox [-n <namespace>] interfaces fec-stats [<port_name>]
   ```
 
 - Example (all ports):
@@ -6131,7 +6131,7 @@ Before a baseline is saved, it displays the cumulative counters.
 
 - Usage:
   ```
-  show gearbox interfaces fec-histogram [<port_name>]
+  show gearbox [-n <namespace>] interfaces fec-histogram [<port_name>]
   ```
 
 - Example (single port):

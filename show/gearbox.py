@@ -4,7 +4,7 @@ import utilities_common.multi_asic as multi_asic_util
 
 
 @click.group(cls=clicommon.AliasedGroup)
-@multi_asic_util.multi_asic_click_option_namespace(required=True)
+@multi_asic_util.multi_asic_click_option_namespace
 def gearbox(namespace):
     """Show gearbox info"""
     pass
