@@ -16,6 +16,43 @@ import generic_config_updater.change_applier as ca
 # import generic_updater as gu
 
 class TestPatchApplier(unittest.TestCase):
+    def test_atomic_sampling_mode_switch_validates_final_target(self):
+        old_config = {'SFLOW': {'global': {'admin_state': 'down'}}}
+        new_config = {'PORT_MIRROR_SAMPLE': {'Ethernet0|rx': {'admin_state': 'up'}}}
+        sampling_patch = gu.jsonpatch.JsonPatch([
+            {'op': 'remove', 'path': '/SFLOW'},
+            {'op': 'add', 'path': '/PORT_MIRROR_SAMPLE', 'value': new_config['PORT_MIRROR_SAMPLE']},
+        ])
+        config_wrapper = Mock()
+        config_wrapper.get_config_db_as_json.side_effect = [old_config, new_config]
+        config_wrapper.get_empty_tables.return_value = []
+        sorter = Mock()
+        sorter.sort.return_value = []
+        patch_applier = gu.PatchApplier(
+            patchsorter=sorter, changeapplier=Mock(), config_wrapper=config_wrapper,
+            patch_wrapper=gu.PatchWrapper(config_wrapper)
+        )
+
+        with patch.object(gu.port_mirror, 'validate_sampling_config',
+                          wraps=gu.port_mirror.validate_sampling_config) as validate:
+            patch_applier.apply(sampling_patch)
+
+        validate.assert_called_once_with(new_config)
+
+    def test_sampling_conflict_rejected_before_sorting_or_writing(self):
+        patch_applier = self.__create_patch_applier()
+        patch_applier.patch_wrapper.simulate_config_db_patch.side_effect = None
+        patch_applier.patch_wrapper.simulate_config_db_patch.return_value = {
+            'SFLOW': {'global': {'admin_state': 'down'}},
+            'PORT_MIRROR_SAMPLE': {'Ethernet0|rx': {'admin_state': 'down'}},
+        }
+
+        with self.assertRaisesRegex(ValueError, 'cannot coexist'):
+            patch_applier.apply(Files.MULTI_OPERATION_CONFIG_DB_PATCH)
+
+        patch_applier.patchsorter.sort.assert_not_called()
+        patch_applier.changeapplier.apply.assert_not_called()
+
     def test_apply__invalid_patch_producing_empty_tables__failure(self):
         # Arrange
         patch_applier = self.__create_patch_applier(valid_patch_does_not_produce_empty_tables=False)
@@ -40,7 +77,7 @@ class TestPatchApplier(unittest.TestCase):
 
         # Assert
         patch_applier.config_wrapper.get_config_db_as_json.assert_has_calls([call(), call()])
-        patch_applier.patch_wrapper.simulate_patch.assert_has_calls(
+        patch_applier.patch_wrapper.simulate_config_db_patch.assert_has_calls(
             [call(Files.MULTI_OPERATION_CONFIG_DB_PATCH, Files.CONFIG_DB_AS_JSON)])
         patch_applier.patchsorter.sort.assert_has_calls([call(Files.MULTI_OPERATION_CONFIG_DB_PATCH, trace_io=None)])
         patch_applier.changeapplier.apply.assert_called()
@@ -59,7 +96,7 @@ class TestPatchApplier(unittest.TestCase):
             create_side_effect_dict({(str(Files.CONFIG_DB_AFTER_MULTI_PATCH),): empty_tables})
 
         patch_wrapper = Mock()
-        patch_wrapper.simulate_patch.side_effect = \
+        patch_wrapper.simulate_config_db_patch.side_effect = \
             create_side_effect_dict(
                 {(str(Files.MULTI_OPERATION_CONFIG_DB_PATCH), str(Files.CONFIG_DB_AS_JSON)):
                     Files.CONFIG_DB_AFTER_MULTI_PATCH})
@@ -81,6 +118,17 @@ class TestPatchApplier(unittest.TestCase):
         return gu.PatchApplier(patchsorter, changeapplier, config_wrapper, patch_wrapper)
 
 class TestConfigReplacer(unittest.TestCase):
+    def test_sampling_conflict_rejected_before_generating_patch(self):
+        config_replacer = self.__create_config_replacer()
+        with self.assertRaisesRegex(ValueError, 'cannot coexist'):
+            config_replacer.replace({
+                'SFLOW': {'global': {}},
+                'PORT_MIRROR_SAMPLE': {'Ethernet0|rx': {'admin_state': 'down'}},
+            })
+
+        config_replacer.config_wrapper.get_config_db_as_json.assert_not_called()
+        config_replacer.patch_applier.apply.assert_not_called()
+
     def test_replace__json_not_fully_updated__failure(self):
         # Arrange
         config_replacer = self.__create_config_replacer(verified_same_config=False)
@@ -398,6 +446,35 @@ class TestFileSystemConfigRollbacker(unittest.TestCase):
                                              config_replacer=replacer,
                                              config_wrapper=config_wrapper)
 
+
+class TestMultiASICConfigRollbacker(unittest.TestCase):
+    def test_default_rollback_replaces_each_namespace_independently(self):
+        host_config = {'SFLOW': {'global': {'admin_state': 'up'}}}
+        asic_config = {'PORT_MIRROR_SAMPLE': {'Ethernet0|rx': {'mirror_session': 'export1'}}}
+        target_config = {
+            gu.HOST_NAMESPACE: host_config,
+            "asic0": asic_config,
+        }
+
+        with patch.object(gu.multi_asic, 'get_namespace_list',
+                          return_value=['asic0']):
+            with patch.object(gu, 'ConfigReplacer') as replacer:
+                rollbacker = gu.MultiASICConfigRollbacker(config_wrapper=Mock())
+                replacer.reset_mock()
+                rollbacker.util = Mock()
+                rollbacker.util.check_checkpoint_exists.return_value = True
+                rollbacker.util.get_checkpoint_content.return_value = target_config
+
+                rollbacker.rollback('checkpoint')
+
+        self.assertEqual(replacer.call_args_list, [
+            call(scope=gu.multi_asic.DEFAULT_NAMESPACE), call(scope='asic0')
+        ])
+        self.assertEqual(replacer.return_value.replace.call_args_list, [
+            call(host_config), call(asic_config)
+        ])
+
+
 class TestGenericUpdateFactory(unittest.TestCase):
     def setUp(self):
         self.any_verbose=True
@@ -488,10 +565,10 @@ class TestGenericUpdateFactory(unittest.TestCase):
         for key in options[cur_option][param]:
             params[param] = key
             decorator = options[cur_option][param][key]
-            if decorator != None:
+            if decorator is not None:
                 expected_decorators.append(decorator)
             self.recursively_test_create_func(options, cur_option+1, params, expected_decorators, create_func)
-            if decorator != None:
+            if decorator is not None:
                 expected_decorators.pop()
 
     def validate_create_patch_applier(self, params, expected_decorators):
@@ -572,33 +649,36 @@ class TestGenericUpdateFactory(unittest.TestCase):
             config_rollbacker = config_rollbacker.decorated_config_rollbacker
 
         self.assertIsInstance(config_rollbacker, gu.FileSystemConfigRollbacker)
+        config_replacer = config_rollbacker.config_replacer
         if params["dry_run"]:
             self.assertIsInstance(config_rollbacker.config_wrapper, gu.DryRunConfigWrapper)
-            self.assertIsInstance(config_rollbacker.config_replacer.config_wrapper, gu.DryRunConfigWrapper)
+            self.assertIsInstance(config_replacer.config_wrapper, gu.DryRunConfigWrapper)
             self.assertIsInstance(
-                config_rollbacker.config_replacer.patch_applier.config_wrapper, gu.DryRunConfigWrapper)
-            self.assertIsInstance(config_rollbacker.config_replacer.patch_applier.changeapplier, ca.DryRunChangeApplier)
+                config_replacer.patch_applier.config_wrapper, gu.DryRunConfigWrapper)
+            self.assertIsInstance(config_replacer.patch_applier.changeapplier, ca.DryRunChangeApplier)
             self.assertIsInstance(
-                config_rollbacker.config_replacer.patch_applier.changeapplier.config_wrapper, gu.DryRunConfigWrapper)
+                config_replacer.patch_applier.changeapplier.config_wrapper, gu.DryRunConfigWrapper)
         else:
             self.assertIsInstance(config_rollbacker.config_wrapper, gu.ConfigWrapper)
-            self.assertIsInstance(config_rollbacker.config_replacer.config_wrapper, gu.ConfigWrapper)
+            self.assertIsInstance(config_replacer.config_wrapper, gu.ConfigWrapper)
             self.assertIsInstance(
-                config_rollbacker.config_replacer.patch_applier.config_wrapper, gu.ConfigWrapper)
-            self.assertIsInstance(config_rollbacker.config_replacer.patch_applier.changeapplier, ca.ChangeApplier)
+                config_replacer.patch_applier.config_wrapper, gu.ConfigWrapper)
+            self.assertIsInstance(config_replacer.patch_applier.changeapplier, ca.ChangeApplier)
 
         if params["ignore_non_yang_tables"] or params["ignore_paths"]:
-            self.assertIsInstance(config_rollbacker.config_replacer.patch_applier.patchsorter, ps.NonStrictPatchSorter)
+            self.assertIsInstance(config_replacer.patch_applier.patchsorter, ps.NonStrictPatchSorter)
             expected_config_splitters = []
             if params["ignore_non_yang_tables"]:
                 expected_config_splitters.append(ps.TablesWithoutYangConfigSplitter.__name__)
             if params["ignore_paths"]:
                 expected_config_splitters.append(ps.IgnorePathsFromYangConfigSplitter.__name__)
-            actual_config_splitters = [type(splitter).__name__ for splitter in
-                    config_rollbacker.config_replacer.patch_applier.patchsorter.config_splitter.inner_config_splitters]
+            actual_config_splitters = [
+                type(splitter).__name__
+                for splitter in config_replacer.patch_applier.patchsorter.config_splitter.inner_config_splitters
+            ]
             self.assertCountEqual(expected_config_splitters, actual_config_splitters)
         else:
-            self.assertIsInstance(config_rollbacker.config_replacer.patch_applier.patchsorter, ps.StrictPatchSorter)
+            self.assertIsInstance(config_replacer.patch_applier.patchsorter, ps.StrictPatchSorter)
 
 class TestGenericUpdater(unittest.TestCase):
     def setUp(self):
@@ -882,6 +962,7 @@ class TestSonicYangDecorator(unittest.TestCase):
                                     patch_wrapper=patch_wrapper,
                                     config_wrapper=config_wrapper)
 
+
 class TestConfigLockDecorator(unittest.TestCase):
     def setUp(self):
         self.any_checkpoint_name = "anycheckpoint"
@@ -936,6 +1017,15 @@ class TestConfigLockDecorator(unittest.TestCase):
         # Assert
         config_lock_decorator.config_lock.acquire_lock.assert_called_once()
         config_lock_decorator.decorated_config_rollbacker.checkpoint.assert_has_calls([call(self.any_checkpoint_name)])
+        config_lock_decorator.config_lock.release_lock.assert_called_once()
+
+    def test_replace__failure_releases_config_lock(self):
+        config_lock_decorator = self.__create_config_lock_decorator()
+        config_lock_decorator.decorated_config_replacer.replace.side_effect = ValueError
+
+        with self.assertRaises(ValueError):
+            config_lock_decorator.replace(Files.SONIC_YANG_AS_JSON)
+
         config_lock_decorator.config_lock.release_lock.assert_called_once()
 
     def __create_config_lock_decorator(self):

@@ -16,8 +16,10 @@ from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector
 from tabulate import tabulate
 from utilities_common import util_base
 from utilities_common import hft as hft_common
+from utilities_common import port_mirror
 from utilities_common.db import Db
 from datetime import datetime
+import utilities_common.bgp_util as bgp_util
 import utilities_common.constants as constants
 from utilities_common.general import load_db_config
 from json.decoder import JSONDecodeError
@@ -76,6 +78,8 @@ from . import srv6
 from . import switch
 from . import icmp
 from . import copp
+from . import orchagent
+from . import bridge_port_protection
 
 # Global Variables
 PLATFORM_JSON = 'platform.json'
@@ -88,25 +92,6 @@ VLAN_SUB_INTERFACE_SEPARATOR = '.'
 GEARBOX_TABLE_PHY_PATTERN = r"_GEARBOX_TABLE:phy:*"
 
 COMMAND_TIMEOUT = 300
-
-# To be enhanced. Routing-stack information should be collected from a global
-# location (configdb?), so that we prevent the continuous execution of this
-# bash oneliner. To be revisited once routing-stack info is tracked somewhere.
-def get_routing_stack():
-    result = 'frr'
-    command = "sudo docker ps --format '{{.Image}}\t{{.Names}}' | awk '$2 ~ /^bgp([0-9]+)?$/' | cut -d'-' -f3 | cut -d':' -f1 | head -n 1"  # noqa: E501
-
-    try:
-        stdout = subprocess.check_output(command, shell=True, text=True, timeout=COMMAND_TIMEOUT)
-        result = stdout.rstrip('\n')
-    except Exception as err:
-        click.echo('Failed to get routing stack: {}'.format(err), err=True)
-
-    return result
-
-
-# Global Routing-Stack variable
-routing_stack = get_routing_stack()
 
 # Read given JSON file
 def readJsonFile(fileName):
@@ -208,20 +193,26 @@ def display_storm_all():
 
     click.echo(tabulate(body, header, tablefmt="grid"))
 
+
+#
+# Connect to the CONFIG_DB that holds storm-control configuration. On
+# multi-ASIC platforms storm-control config lives in the per-ASIC CONFIG_DB,
+# so connect to the requested namespace instead of the default (host) database.
+#
+def connect_storm_control_config_db(namespace=None):
+    if namespace is None:
+        config_db = ConfigDBConnector()
+        config_db.connect()
+    else:
+        config_db = multi_asic.connect_config_db_for_ns(namespace)
+    return config_db
+
+
 #
 # Get storm-control configurations per interface append to body
 #
-def get_storm_interface(intf, body):
-    storm_type_list = ['broadcast','unknown-unicast','unknown-multicast']
-
-    config_db = ConfigDBConnector()
-    config_db.connect()
-
-    table = config_db.get_table('PORT_STORM_CONTROL')
-
-    #To avoid further looping below
-    if not table:
-        return
+def get_storm_interface(intf, body, config_db):
+    storm_type_list = ['broadcast', 'unknown-unicast', 'unknown-multicast']
 
     for storm_type in storm_type_list:
         storm_key = intf + '|' + storm_type
@@ -231,10 +222,11 @@ def get_storm_interface(intf, body):
             kbps = data['kbps']
             body.append([intf, storm_type, kbps])
 
+
 #
 # Display storm-control data of given interface
 #
-def display_storm_interface(intf):
+def display_storm_interface(intf, namespace=None):
     """ Show storm-control """
 
     storm_type_list = ['broadcast','unknown-unicast','unknown-multicast']
@@ -242,8 +234,7 @@ def display_storm_interface(intf):
     header = ['Interface Name', 'Storm Type', 'Rate (kbps)']
     body = []
 
-    config_db = ConfigDBConnector()
-    config_db.connect()
+    config_db = connect_storm_control_config_db(namespace)
 
     table = config_db.get_table('PORT_STORM_CONTROL')
 
@@ -270,22 +261,23 @@ def connect_config_db():
     return config_db
 
 def is_gearbox_configured():
-    """
-    Checks whether Gearbox is configured or not
-    """
-    app_db = SonicV2Connector()
+    """Check whether gearbox is configured in any ASIC namespace."""
     try:
-        app_db.connect(app_db.APPL_DB)
-
-        keys = app_db.keys(app_db.APPL_DB, '*')
-
-        # If any _GEARBOX_TABLE:phy:* records present in APPL_DB, then the gearbox is configured
-        if any(re.match(GEARBOX_TABLE_PHY_PATTERN, key) for key in keys):
-            return True
-        else:
-            return False
+        # This check runs during module import, before cli() initializes DB config.
+        load_db_config()
     except RuntimeError:
         return False
+
+    for namespace in multi_asic.get_namespace_list():
+        try:
+            app_db = SonicV2Connector(namespace=namespace)
+            app_db.connect(app_db.APPL_DB)
+            if app_db.keys(app_db.APPL_DB, GEARBOX_TABLE_PHY_PATTERN):
+                return True
+        except RuntimeError:
+            continue
+
+    return False
 
 CONTEXT_SETTINGS = dict(help_option_names=['-h', '--help', '-?'])
 
@@ -302,7 +294,10 @@ def cli(ctx):
 
     # Load database config files
     load_db_config()
-    ctx.obj = Db()
+    # Orchagent commands open their own namespace-specific connection after
+    # the authorized display relay. Do not connect as the invoking reader.
+    if ctx.command.get_command(ctx, ctx.invoked_subcommand) is not orchagent.orchagent:
+        ctx.obj = Db()
 
 # Add groups from other modules
 cli.add_command(acl.acl)
@@ -339,6 +334,8 @@ cli.add_command(srv6.srv6)
 cli.add_command(switch.switch)
 cli.add_command(icmp.icmp)
 cli.add_command(copp.copp)
+cli.add_command(orchagent.orchagent)
+cli.add_command(bridge_port_protection.bridge_port_protection)
 
 # syslog module
 cli.add_command(syslog.syslog)
@@ -523,9 +520,13 @@ def storm_control(ctx, namespace, display):
         if namespace is None:
             display_storm_all()
         else:
-            interfaces = multi_asic.multi_asic_get_ip_intf_from_ns(namespace)
-            for intf in interfaces:
-                get_storm_interface(intf, body)
+            config_db = connect_storm_control_config_db(namespace)
+            table = config_db.get_table('PORT_STORM_CONTROL')
+            # To avoid further looping below
+            if table:
+                interfaces = multi_asic_util.multi_asic_get_ip_intf_from_ns(namespace)
+                for intf in interfaces:
+                    get_storm_interface(intf, body, config_db)
             click.echo(tabulate(body, header, tablefmt="grid"))
 
 @storm_control.command('interface')
@@ -538,7 +539,7 @@ def interface(ctx, interface):
     if multi_asic.is_multi_asic() and namespace not in multi_asic.get_namespace_list():
         ctx.fail('-n/--namespace option required. provide namespace from list {}'.format(multi_asic.get_namespace_list()))
     if interface:
-        display_storm_interface(interface)
+        display_storm_interface(interface, namespace)
 
 #
 # 'mgmt-vrf' group ("show mgmt-vrf ...")
@@ -735,27 +736,45 @@ def pfcwd():
 
 @pfcwd.command()
 @multi_asic_util.multi_asic_click_options
+@click.option('--json', 'json_output', is_flag=True, help="Display output in JSON format")
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
-def config(namespace, display, verbose):
+def config(namespace, display, json_output, verbose):
     """Show pfc watchdog config"""
 
     cmd = ['pfcwd', 'show', 'config', '-d', str(display)]
     if namespace is not None:
         cmd += ['-n', str(namespace)]
+    if json_output:
+        cmd += ['--json']
 
-    run_command(cmd, display_cmd=verbose)
+    # echoing the command would corrupt the JSON
+    run_command(cmd, display_cmd=verbose and not json_output)
 
 @pfcwd.command()
 @multi_asic_util.multi_asic_click_options
+@click.option('--history', is_flag=True,
+              help='Show recent PFC storms, newest first: the 5 most recent on the switch, '
+                   'or every stored storm of the given queues or ports')
+@click.option('--count', type=click.IntRange(min=1), default=None, help='Number of storms to show (with --history)')
+@click.option('--json', 'json_output', is_flag=True, help="Display output in JSON format")
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
-def stats(namespace, display, verbose):
+@click.argument('queues', nargs=-1)
+def stats(namespace, display, history, count, json_output, verbose, queues):
     """Show pfc watchdog stats"""
 
     cmd = ['pfcwd', 'show', 'stats', '-d', str(display)]
     if namespace is not None:
         cmd += ['-n', str(namespace)]
+    if history:
+        cmd += ['--history']
+    if count is not None:
+        cmd += ['--count', str(count)]
+    if json_output:
+        cmd += ['--json']
+    cmd += list(queues)
 
-    run_command(cmd, display_cmd=verbose)
+    # echoing the command would corrupt the JSON
+    run_command(cmd, display_cmd=verbose and not json_output)
 
 #
 # 'watermark' group ("show watermark telemetry interval")
@@ -1271,6 +1290,50 @@ def aging_time(ctx):
             click.echo("Aging time for {} is {} seconds".format(key.split(':')[-1], fdb_aging_time))
         else:
             click.echo("Aging time not configured for the {}".format(key.split(':')[-1]))
+
+
+def get_mac_sync_mode(config_db):
+    # An L3EvpnMH device always synchronizes MACs over FPM, whatever FDB_SYNC says.
+    metadata = config_db.get_entry('DEVICE_METADATA', 'localhost')
+    if metadata.get('subtype') == 'L3EvpnMH':
+        return 'fpm'
+    # Table name matches CFG_FDB_SYNC_TABLE_NAME in sonic-swss (fpmsyncd/macsync.h).
+    fdb_sync = config_db.get_entry('FDB_SYNC', 'global')
+    return fdb_sync.get('mac_sync_mode', 'kernel')
+
+
+def get_running_mac_sync_mode(state_db):
+    # fpmsyncd publishes the mode it started with, so it lags a config change until the bgp container restarts.
+    # Table name matches STATE_FDB_SYNC_TABLE_NAME in sonic-swss (fpmsyncd/macsync.h).
+    return state_db.get('STATE_DB', 'FDB_SYNC|global', 'mac_sync_mode') or 'unknown'
+
+
+@mac.command('sync-mode')
+@clicommon.pass_db
+@click.pass_context
+def mac_sync_mode(ctx, db):
+    """Show how MAC (FDB) state is synchronized with FRR"""
+    # Each ASIC has its own mode, in the CONFIG_DB of its namespace: the one selected, or all of them.
+    try:
+        ns_list = multi_asic_util.multi_asic_get_ns_list(multi_asic_util.get_namespace_from_ctx())
+    except ValueError as e:
+        ctx.fail(str(e))
+
+    for ns in ns_list:
+        configured = get_mac_sync_mode(db.cfgdb_clients[ns])
+        running = get_running_mac_sync_mode(db.db_clients[ns])
+        indent = ""
+        if len(ns_list) > 1:
+            click.echo("{}:".format(ns))
+            indent = "  "
+        click.echo("{}Configured: {}".format(indent, configured))
+        click.echo("{}Running: {}".format(indent, running))
+        # fpmsyncd runs in fpm mode only for an exact 'fpm' and in kernel mode for anything else.
+        effective = 'fpm' if configured == 'fpm' else 'kernel'
+        if running != 'unknown' and running != effective:
+            click.echo("{}The configured mode takes effect when the bgp container restarts.".format(indent))
+
+
 #
 # 'show route-map' command ("show route-map")
 #
@@ -1280,7 +1343,7 @@ def aging_time(ctx):
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def route_map(route_map_name, verbose):
     """show route-map"""
-    cmd = ['sudo', constants.RVTYSH_COMMAND, '-c', 'show route-map']
+    cmd = ['sudo', bgp_util.get_vtysh_shell_cmd(), '-c', 'show route-map']
     if route_map_name is not None:
         cmd[-1] += ' {}'.format(route_map_name)
     run_command(cmd, display_cmd=verbose)
@@ -1297,7 +1360,7 @@ def vrrp(ctx, verbose):
     if ctx.invoked_subcommand is not None:
         return
 
-    cmd = ['sudo', constants.RVTYSH_COMMAND, '-c', 'show vrrp']
+    cmd = ['sudo', bgp_util.get_vtysh_shell_cmd(), '-c', 'show vrrp']
     run_command(cmd, display_cmd=verbose)
 
 
@@ -1309,7 +1372,7 @@ def vrrp(ctx, verbose):
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def vrrp_interface(ctx, interface_name, vrid, verbose):
     """show vrrp interface <interface_name> <vrid>"""
-    cmd = ['sudo', constants.RVTYSH_COMMAND, '-c', 'show vrrp']
+    cmd = ['sudo', bgp_util.get_vtysh_shell_cmd(), '-c', 'show vrrp']
     if vrid is not None:
         cmd[-1] += ' interface {} {}'.format(interface_name, vrid)
     else:
@@ -1324,7 +1387,7 @@ def vrrp_interface(ctx, interface_name, vrid, verbose):
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def vrrp_vrid(ctx, vrid, verbose):
     """show vrrp vrid <vrid>"""
-    cmd = ['sudo', constants.RVTYSH_COMMAND, '-c', 'show vrrp {}'.format(vrid)]
+    cmd = ['sudo', bgp_util.get_vtysh_shell_cmd(), '-c', 'show vrrp {}'.format(vrid)]
     run_command(cmd, display_cmd=verbose)
 
 
@@ -1334,7 +1397,7 @@ def vrrp_vrid(ctx, vrid, verbose):
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def vrrp_summary(ctx, verbose):
     """show vrrp summary"""
-    cmd = ['sudo', constants.RVTYSH_COMMAND, '-c', 'show vrrp summary']
+    cmd = ['sudo', bgp_util.get_vtysh_shell_cmd(), '-c', 'show vrrp summary']
     run_command(cmd, display_cmd=verbose)
 
 
@@ -1349,7 +1412,7 @@ def vrrp6(ctx, verbose):
     if ctx.invoked_subcommand is not None:
         return
 
-    cmd = ['sudo', constants.RVTYSH_COMMAND, '-c', 'show vrrp6']
+    cmd = ['sudo', bgp_util.get_vtysh_shell_cmd(), '-c', 'show vrrp6']
     run_command(cmd, display_cmd=verbose)
 
 
@@ -1361,7 +1424,7 @@ def vrrp6(ctx, verbose):
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def vrrp6_interface(ctx, interface_name, vrid, verbose):
     """show vrrp6 interface <interface_name> <vrid>"""
-    cmd = ['sudo', constants.RVTYSH_COMMAND, '-c', 'show vrrp6']
+    cmd = ['sudo', bgp_util.get_vtysh_shell_cmd(), '-c', 'show vrrp6']
     if vrid is not None:
         cmd[-1] += ' interface {} {}'.format(interface_name, vrid)
     else:
@@ -1376,7 +1439,7 @@ def vrrp6_interface(ctx, interface_name, vrid, verbose):
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def vrrp6_vrid(ctx, vrid, verbose):
     """show vrrp6 vrid <vrid>"""
-    cmd = ['sudo', constants.RVTYSH_COMMAND, '-c', 'show vrrp6 {}'.format(vrid)]
+    cmd = ['sudo', bgp_util.get_vtysh_shell_cmd(), '-c', 'show vrrp6 {}'.format(vrid)]
     run_command(cmd, display_cmd=verbose)
 
 
@@ -1386,7 +1449,7 @@ def vrrp6_vrid(ctx, vrid, verbose):
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def vrrp6_summary(ctx, verbose):
     """show vrrp6 summary"""
-    cmd = ['sudo', constants.RVTYSH_COMMAND, '-c', 'show vrrp6 summary']
+    cmd = ['sudo', bgp_util.get_vtysh_shell_cmd(), '-c', 'show vrrp6 summary']
     run_command(cmd, display_cmd=verbose)
 
 
@@ -1476,7 +1539,7 @@ def route(args, namespace, display, verbose):
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def prefix_list(prefix_list_name, verbose):
     """show ip prefix-list"""
-    cmd = ['sudo', constants.RVTYSH_COMMAND, '-c', 'show ip prefix-list']
+    cmd = ['sudo', bgp_util.get_vtysh_shell_cmd(), '-c', 'show ip prefix-list']
     if prefix_list_name is not None:
         cmd[-1] += ' {}'.format(prefix_list_name)
     run_command(cmd, display_cmd=verbose)
@@ -1487,7 +1550,7 @@ def prefix_list(prefix_list_name, verbose):
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def protocol(verbose):
     """Show IPv4 protocol information"""
-    cmd = ['sudo', constants.RVTYSH_COMMAND, '-c', "show ip protocol"]
+    cmd = ['sudo', bgp_util.get_vtysh_shell_cmd(), '-c', "show ip protocol"]
     run_command(cmd, display_cmd=verbose)
 
 #
@@ -1523,7 +1586,7 @@ def ipv6():
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def prefix_list(prefix_list_name, verbose):
     """show ip prefix-list"""
-    cmd = ['sudo', constants.RVTYSH_COMMAND, '-c', 'show ipv6 prefix-list']
+    cmd = ['sudo', bgp_util.get_vtysh_shell_cmd(), '-c', 'show ipv6 prefix-list']
     if prefix_list_name is not None:
         cmd[-1] += ' {}'.format(prefix_list_name)
     run_command(cmd, display_cmd=verbose)
@@ -1569,28 +1632,16 @@ def route(args, namespace, display, verbose):
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def protocol(verbose):
     """Show IPv6 protocol information"""
-    cmd = ['sudo', constants.RVTYSH_COMMAND, '-c', "show ipv6 protocol"]
+    cmd = ['sudo', bgp_util.get_vtysh_shell_cmd(), '-c', "show ipv6 protocol"]
     run_command(cmd, display_cmd=verbose)
 
 #
 # Inserting BGP functionality into cli's show parse-chain.
-# BGP commands are determined by the routing-stack being elected.
 #
-if routing_stack == "quagga":
-    from .bgp_quagga_v4 import bgp
-    ip.add_command(bgp)
-    from .bgp_quagga_v6 import bgp
-    ipv6.add_command(bgp)
-elif routing_stack == "frr":
-    from .bgp_frr_v4 import bgp
-    ip.add_command(bgp)
-    from .bgp_frr_v6 import bgp
-    ipv6.add_command(bgp)
-elif device_info.is_supervisor():
-    from .bgp_frr_v4 import bgp
-    ip.add_command(bgp)
-    from .bgp_frr_v6 import bgp
-    ipv6.add_command(bgp)
+from .bgp_frr_v4 import bgp as bgp_v4  # noqa: E305,E402
+ip.add_command(bgp_v4)
+from .bgp_frr_v6 import bgp as bgp_v6  # noqa: E402
+ipv6.add_command(bgp_v6)
 #
 # 'link-local-mode' subcommand ("show ipv6 link-local-mode")
 #
@@ -1703,21 +1754,51 @@ def logging(process, lines, follow, verbose):
     else:
         log_path = "/var/log"
     if follow:
-        cmd = ['sudo', 'tail', '-F', '{}/syslog'.format(log_path)]
-        run_command(cmd, display_cmd=verbose)
-    else:
-        if os.path.isfile("{}/syslog.1".format(log_path)):
-            cmd = "sudo cat {}/syslog.1 {}/syslog".format(log_path, log_path)
-        else:
-            cmd = "sudo cat {}/syslog".format(log_path)
+        run_command(['sudo', 'tail', '-F', '{}/syslog'.format(log_path)], display_cmd=verbose)
+        return
 
-        if process is not None:
-            cmd += " | grep '{}'".format(process)
+    log_files = ["{}/syslog.1".format(log_path)] if os.path.isfile("{}/syslog.1".format(log_path)) else []
+    log_files.append("{}/syslog".format(log_path))
+    cat_cmd = ["sudo", "cat"] + log_files
 
-        if lines is not None:
-            cmd += " | tail -{}".format(lines)
+    if process is None and lines is None:
+        run_command(cat_cmd, display_cmd=verbose)
+        return
 
-        run_command(cmd, display_cmd=verbose, shell=True)
+    # Only "cat" needs root, to read the log files; "grep"/"tail" run as the
+    # invoking user -- same privilege boundary as the old
+    # "sudo cat ... | grep ... | tail ..." shell form, instead of running the
+    # user-controlled process regex (or tail) as root.
+    cmds = [cat_cmd]
+    if process is not None:
+        # "-h" keeps output filename-free across multiple files; "--" stops
+        # a process value starting with "-" from being read as a grep option.
+        cmds.append(["grep", "-h", "--", process])
+    if lines is not None:
+        cmds.append(["tail", "-n", str(lines)])
+
+    if verbose:
+        click.echo(click.style("Command: ", fg='cyan') +
+                   click.style(' | '.join(' '.join(cmd) for cmd in cmds), fg='green'))
+
+    # Chain the pipeline manually (rather than via getstatusoutput_noshell_pipe,
+    # which buffers the whole output via communicate()) so the last stage
+    # inherits the terminal's stdout and streams line-by-line, while still
+    # avoiding a shell entirely.
+    procs = []
+    stdin = None
+    for i, cmd in enumerate(cmds):
+        stdout = subprocess.PIPE if i < len(cmds) - 1 else None
+        procs.append(subprocess.Popen(cmd, stdin=stdin, stdout=stdout))
+        if stdin is not None:
+            stdin.close()  # SIGPIPE upstream if a downstream stage exits early
+        stdin = procs[-1].stdout
+
+    for proc in procs:
+        proc.wait()
+    rc = next((proc.returncode for proc in reversed(procs) if proc.returncode), 0)
+    if rc:
+        sys.exit(rc)
 
 #
 # 'version' command ("show version")
@@ -2185,22 +2266,8 @@ def startupconfiguration():
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def bgp(verbose):
     """Show BGP startup configuration"""
-    cmd0 = ['sudo', 'docker', 'ps']
-    cmd1 = ['grep', 'bgp']
-    cmd2 = ['awk', '{print$2}']
-    cmd3 = ['cut', '-d-', '-f3']
-    cmd4 = ['cut', '-d:', "-f1"]
-    _, stdout = getstatusoutput_noshell_pipe(cmd0, cmd1, cmd2, cmd3, cmd4)
-    result = stdout.rstrip()
-    click.echo("Routing-Stack is: {}".format(result))
-    if result == "quagga":
-        run_command(['sudo', 'docker', 'exec', 'bgp', 'cat', '/etc/quagga/bgpd.conf'], display_cmd=verbose)
-    elif result == "frr":
-        run_command(['sudo', 'docker', 'exec', 'bgp', 'cat', '/etc/frr/bgpd.conf'], display_cmd=verbose)
-    elif result == "gobgp":
-        run_command(['sudo', 'docker', 'exec', 'bgp', 'cat', '/etc/gpbgp/bgpd.conf'], display_cmd=verbose)
-    else:
-        click.echo("Unidentified routing-stack")
+    click.echo("Routing-Stack is: frr")
+    run_command(['sudo', 'docker', 'exec', 'bgp', 'cat', '/etc/frr/bgpd.conf'], display_cmd=verbose)
 
 #
 # 'ntp' command ("show ntp")
@@ -2317,10 +2384,10 @@ def aaa(db):
 
 
 @cli.command()
-def tacacs():
+@clicommon.pass_db
+def tacacs(db):
     """Show TACACS+ configuration"""
-    config_db = ConfigDBConnector()
-    config_db.connect()
+    config_db = db.cfgdb
     output = ''
     data = config_db.get_table('TACPLUS')
 
@@ -2328,7 +2395,8 @@ def tacacs():
         'global': {
             'auth_type': 'pap (default)',
             'timeout': '5 (default)',
-            'passkey': '<EMPTY_STRING> (default)'
+            'passkey': '<EMPTY_STRING> (default)',
+            'traceid_authorization': 'False (default)'
         }
     }
     if 'global' in data:
@@ -2402,9 +2470,42 @@ def radius(db):
 #
 @cli.command('mirror_session')
 @click.argument('session_name', required=False)
+@click.option('--session-name', 'explicit_session_name', help='Show an export session, including one named sample.')
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
-def mirror_session(session_name, verbose):
-    """Show existing everflow sessions"""
+def mirror_session(session_name, verbose, explicit_session_name):
+    """Show mirror sessions, or use sample to show sampled source bindings."""
+    if explicit_session_name is not None:
+        if session_name is not None:
+            raise click.UsageError('Specify a positional session name or --session-name, not both.')
+        run_command(['acl-loader', 'show', 'session', explicit_session_name], display_cmd=verbose)
+        return
+    if session_name == 'sample':
+        rows = []
+        state_db = SonicV2Connector(host='127.0.0.1')
+        state_db.connect(state_db.STATE_DB)
+        hwsflow_truncate = 'Disabled' if state_db.get(state_db.STATE_DB, 'SWITCH_CAPABILITY|switch',
+                                                      'MIRROR_SESSION_TRUNCATION_CAPABLE') == 'false' else '128'
+        databases = port_mirror.config_databases()
+        for namespace, database in databases.items():
+            for key, value in database.get_table(port_mirror.SAMPLE_TABLE).items():
+                source, direction = port_mirror.binding_key(key)
+                # An HWSFLOW binding shows the sample rate and truncate size of its session.
+                session = database.get_entry('MIRROR_SESSION', value.get('mirror_session', ''))
+                hwsflow = session.get('type') == 'HWSFLOW'
+                policy = session if hwsflow else value
+                row = [source, direction, value.get('mirror_session', ''),
+                       value.get('admin_state', 'down'), policy.get('sample_rate', ''),
+                       policy.get('truncate_size', hwsflow_truncate if hwsflow else 'Disabled')]
+                if len(databases) > 1:
+                    row.insert(0, namespace or 'host')
+                rows.append(row)
+        headers = ['Source Port', 'Direction', 'Mirror Session', 'Admin State',
+                   'Sample Rate', 'Truncate Size']
+        if len(databases) > 1:
+            headers.insert(0, 'Namespace')
+        click.echo('Sampled Mirror Bindings')
+        click.echo(tabulate(natsorted(rows), headers=headers))
+        return
     cmd = ['acl-loader', 'show', 'session']
 
     if session_name is not None:
@@ -2809,7 +2910,7 @@ def suppress_pending_fib(db):
     for ns in namespace_list:
         config_db = db.cfgdb_clients[ns]
         field_values = config_db.get_entry('DEVICE_METADATA', 'localhost')
-        state = field_values.get('suppress-fib-pending', 'enabled').title()
+        state = field_values.get('suppress-fib-pending', 'disabled').title()
 
         if masic:
             click.echo("{}: {}".format(ns, state))

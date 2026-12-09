@@ -17,7 +17,8 @@ How:
         4.1) Collect subscribe messages for a second
         4.2) check diff against the subscribe messages
     5) Rule out local interfaces & default routes
-    6) If still outstanding diffs, report failure.
+    6) Confirm outstanding diffs against fresh snapshots after two seconds.
+       Report only the same prefix/category in both comparisons.
 
 To verify:
     Run this tool in SONiC switch and watch the result. In case of failure
@@ -38,6 +39,7 @@ import argparse
 from enum import Enum
 import ipaddress
 import json
+import math
 import os
 import re
 import sys
@@ -61,6 +63,7 @@ ASIC_TABLE_NAME = 'ASIC_STATE'
 ASIC_KEY_PREFIX = 'SAI_OBJECT_TYPE_ROUTE_ENTRY:'
 
 SUBSCRIBE_WAIT_SECS = 1
+ROUTE_CONFIRM_WAIT_SECS = 2
 
 # Max of 2 minutes on normal devices and 5 minutes on virtual chassis
 TIMEOUT_SECONDS = 120 if not device_info.is_virtual_chassis() else 360
@@ -80,6 +83,12 @@ PRINT_MSG_TRUNCATION_SUFFIX = " ... (truncated)"
 
 FRR_CHECK_RETRIES = 3
 FRR_WAIT_TIME = 15
+
+# How long to wait for vtysh to exit once we have closed the read end
+VTYSH_EXIT_TIMEOUT_SECONDS = 10
+
+# How long to wait for the direct child to be reaped after we SIGKILL it
+SIGKILL_REAP_TIMEOUT_SECONDS = 3
 
 REDIS_TIMEOUT_MSECS = 0
 
@@ -268,13 +277,14 @@ def get_subscribe_updates(selector, subs):
     """
     adds = []
     deletes = []
-    t_end = time.time() + SUBSCRIBE_WAIT_SECS
-    t_wait = SUBSCRIBE_WAIT_SECS
+    deadline = time.monotonic() + SUBSCRIBE_WAIT_SECS
 
-    while t_wait > 0:
-        selector.select(t_wait)
-        t_wait = int(t_end - time.time())
-        while True:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        selector.select(math.ceil(remaining * 1000))
+        while time.monotonic() < deadline:
             key, op, val = subs.pop()
             if not key:
                 break
@@ -431,34 +441,78 @@ def fetch_routes(ipv6=False, namespace=multi_asic.DEFAULT_NAMESPACE):
             failing_routes.append(prefix)
 
     try:
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0) as proc:
+        # Deliberately not used as a context manager: Popen.__exit__ ends in an
+        # unbounded wait(), which is the hang this whole change removes. Every
+        # wait() below is bounded.
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0)
+        completed = False
+        return_code = None
+        try:
+            # Use ijson to parse the JSON stream incrementally
+            # kvitems('') iterates over key-value pairs at the root level
+            # This gives us each prefix and its route entries as they become available
+            for prefix, route_entries in ijson.kvitems(proc.stdout, ''):
+                # Process each route entry for this prefix
+                if isinstance(route_entries, list):
+                    for route_entry in route_entries:
+                        process_route_entry(prefix, route_entry)
+                else:
+                    # Handle case where route_entries is not a list (shouldn't happen with valid FRR output)
+                    print_message(syslog.LOG_WARNING, f"Unexpected route entry format for prefix {prefix}")
+            completed = True
+
+        except Exception as e:
+            # Parse errors are logged and swallowed, exactly as before: this
+            # returns whatever it managed to parse.
+            print_message(syslog.LOG_WARNING, f"Error while parsing vtysh JSON stream: {e}")
+        finally:
+            # Closing the read end is what releases the chain, and it has to
+            # happen before any wait(). An abandoned read leaves vtysh blocked
+            # in write() with megabytes still queued; closing makes that write
+            # fail with EPIPE, so vtysh, the /usr/bin/vtysh wrapper and the
+            # docker exec client all unwind and the exec session is released.
+            # Waiting first is the deadlock this change removes.
+            # A finally (not a flag) so KeyboardInterrupt takes this path too.
+            if proc.stdout:
+                proc.stdout.close()
             try:
-                # Use ijson to parse the JSON stream incrementally
-                # kvitems('') iterates over key-value pairs at the root level
-                # This gives us each prefix and its route entries as they become available
-                for prefix, route_entries in ijson.kvitems(proc.stdout, ''):
-                    # Process each route entry for this prefix
-                    if isinstance(route_entries, list):
-                        for route_entry in route_entries:
-                            process_route_entry(prefix, route_entry)
-                    else:
-                        # Handle case where route_entries is not a list (shouldn't happen with valid FRR output)
-                        print_message(syslog.LOG_WARNING, f"Unexpected route entry format for prefix {prefix}")
+                # In the same finally so the child is reaped even while a
+                # KeyboardInterrupt is propagating, which would otherwise skip
+                # this and leave the direct child a zombie. Bounded: nothing
+                # left to wait on, and fetch_routes runs on a worker thread the
+                # SIGALRM watchdog cannot interrupt, so it must not block here.
+                return_code = proc.wait(timeout=VTYSH_EXIT_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                # Closing only releases a process that goes on to write. One
+                # hung without writing needs the signal, and route_check runs
+                # on a timer, so walking away would leak a child per timeout.
+                #
+                # This reaches the direct child only: sudo does not propagate
+                # SIGKILL, so the /usr/bin/vtysh wrapper and the docker exec
+                # client below it are not covered. Reaching those would need
+                # the process group, which this function deliberately does not
+                # use - os.killpg() cannot signal the root-owned processes sudo
+                # spawns unless route_check is root, and kill(-pgid) reports
+                # success as long as it reached sudo, so the failure is silent.
+                # Whatever it does not cover still unwinds by itself the moment
+                # it writes into the pipe we closed above.
+                print_message(syslog.LOG_ERR,
+                              f"vtysh (pid {proc.pid}) did not exit; killing the direct child")
+                proc.kill()
+                try:
+                    # Leave return_code as None: the exit code from here on is
+                    # our own SIGKILL, not something vtysh should be judged by.
+                    proc.wait(timeout=SIGKILL_REAP_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    print_message(syslog.LOG_ERR,
+                                  f"vtysh (pid {proc.pid}) survived SIGKILL; abandoning")
+            # Never return from here: a return inside finally would swallow an
+            # in-flight KeyboardInterrupt.
 
-            except ijson.JSONError as e:
-                # Handle JSON parsing errors
-                print_message(syslog.LOG_WARNING, f"Failed to parse JSON stream: {e}")
-            except UnicodeDecodeError as e:
-                # Handle UTF-8 decoding errors
-                print_message(syslog.LOG_WARNING, f"UTF-8 decoding error: {e}")
-            except Exception as e:
-                # Handle any other unexpected errors during parsing
-                print_message(syslog.LOG_WARNING, f"Error during JSON parsing: {e}")
-
-            # Wait for the process to terminate and get the return code
-            return_code = proc.wait()
-            if return_code != 0:
-                print_message(syslog.LOG_WARNING, f"Subprocess exited with non-zero return code: {return_code}")
+        # After an abandoned read vtysh dies of SIGPIPE, which sudo reports as
+        # 141. That is this function's own doing, not a vtysh failure.
+        if completed and return_code not in (None, 0):
+            print_message(syslog.LOG_WARNING, f"Subprocess exited with non-zero return code: {return_code}")
 
     except FileNotFoundError:
         print_message(syslog.LOG_ERR, f"Error: Command '{cmd[0]}' not found.")
@@ -671,7 +725,7 @@ def filter_out_vnet_routes(namespace, routes):
 
     for vnet_route_db_key in vnet_routes_db_keys:
         vnet_route_attrs = vnet_route_db_key.split(':', 1)
-        vnet_route = vnet_route_attrs[1]
+        vnet_route = add_prefix_ifnot(vnet_route_attrs[1].lower())
         vnet_routes.append(vnet_route)
 
     updated_routes = []
@@ -892,7 +946,7 @@ def filter_out_vlan_neigh_route_miss(namespace, rt_appl_miss, rt_asic_miss):
     return rt_appl_miss, rt_asic_miss
 
 
-def check_routes_for_namespace(namespace):
+def get_route_db_mismatches(namespace):
     """
     Process a Single Namespace:
     The heart of this script which runs the checks.
@@ -906,11 +960,7 @@ def check_routes_for_namespace(namespace):
     If there are still some unjustifiable diffs, between APPL & ASIC DB,
     related to routes report failure, else all good.
 
-    If there are FRR routes that aren't marked offloaded but all APPL & ASIC DB
-    routes are in sync report failure and perform a mitigation action.
-
-    :return (0, None) on success, else (-1, results) where results holds
-    the unjustifiable entries.
+    :return Mismatches, subscriber additions/deletions, and APPL-DB routes.
     """
 
     results = {}
@@ -919,11 +969,6 @@ def check_routes_for_namespace(namespace):
     intf_appl_miss = []
     rt_appl_miss = []
     rt_asic_miss = []
-    rt_frr_miss = []
-    rt_frr_failed = []
-
-    rt_frr_miss, rt_frr_failed = check_frr_pending_routes(namespace)
-
     selector, subs, rt_asic = get_asicdb_routes(namespace)
 
     rt_appl = get_appdb_routes(namespace)
@@ -981,6 +1026,32 @@ def check_routes_for_namespace(namespace):
     if rt_asic_miss:
         results["Unaccounted_ROUTE_ENTRY_TABLE_entries"] = rt_asic_miss
 
+    return results, adds, deletes, rt_appl
+
+
+def check_routes_for_namespace(namespace):
+    """Confirm database mismatches without repeating FRR actions."""
+    rt_frr_miss, rt_frr_failed = check_frr_pending_routes(namespace)
+    results, adds, deletes, rt_appl = get_route_db_mismatches(namespace)
+    latest_db_results = results
+
+    if results:
+        print_message(syslog.LOG_INFO,
+                      "Confirming route database mismatches for namespace {}".format(namespace))
+        time.sleep(ROUTE_CONFIRM_WAIT_SECS)
+        confirmed, adds, deletes, rt_appl = get_route_db_mismatches(namespace)
+        latest_db_results = confirmed
+        results = {
+            category: sorted(set(prefixes).intersection(confirmed.get(category, [])))
+            for category, prefixes in results.items()
+        }
+        results = {category: prefixes for category, prefixes in results.items() if prefixes}
+
+    has_route_mismatch = (
+        "missed_ROUTE_TABLE_routes" in latest_db_results or
+        "Unaccounted_ROUTE_ENTRY_TABLE_entries" in latest_db_results
+    )
+
     if rt_frr_miss:
         results["missed_FRR_routes"] = rt_frr_miss
 
@@ -988,7 +1059,7 @@ def check_routes_for_namespace(namespace):
         results["failed_FRR_routes"] = rt_frr_failed
 
     if results:
-        if rt_frr_miss and not rt_appl_miss and not rt_asic_miss:
+        if rt_frr_miss and not has_route_mismatch:
             print_message(syslog.LOG_ERR, "Some routes are not set offloaded in FRR{} \
                           but all routes in APPL_DB and ASIC_DB are in sync".format(namespace))
             if is_suppress_fib_pending_enabled(namespace):

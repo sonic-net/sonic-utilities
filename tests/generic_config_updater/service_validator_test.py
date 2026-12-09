@@ -2,14 +2,13 @@ import unittest
 from unittest.mock import patch
 
 from generic_config_updater.services_validator import (
+    command_wrapper,
     vlan_validator,
-    rsyslog_validator,
     caclmgrd_validator,
     vlanintf_validator,
     port_speed_change_validator,
 )
-from generic_config_updater.services_validator import ntp_validator
-from generic_config_updater.services_validator import gnmi_validator, telemetry_validator
+from generic_config_updater.services_validator import gnmi_validator
 
 # Mimics subprocess.run call
 #
@@ -160,40 +159,6 @@ test_caclrule = [
     ]
 
 
-test_rsyslog_data = [
-        { "old": {}, "upd": {}, "cmd": "" },
-        {
-            "old": { "SYSLOG_SERVER": {
-                "10.13.14.17": {},
-                "2001:aa:aa::aa": {} } },
-            "upd": { "SYSLOG_SERVER": {
-                "10.13.14.17": {},
-                "2001:aa:aa::aa": {} } },
-            "cmd": ""
-        },
-        {
-            "old": { "SYSLOG_SERVER": {
-                "10.13.14.17": {} } },
-            "upd": { "SYSLOG_SERVER": {
-                "10.13.14.18": {} } },
-            "cmd": "systemctl reset-failed rsyslog-config rsyslog,systemctl restart rsyslog-config"
-        },
-        {
-            "old": { "SYSLOG_SERVER": {
-                "10.13.14.17": {} } },
-            "upd": { "SYSLOG_SERVER": {
-                "10.13.14.17": {},
-                "2001:aa:aa::aa": {} } },
-            "cmd": "systemctl reset-failed rsyslog-config rsyslog,systemctl restart rsyslog-config"
-        },
-        {
-            "old": { "SYSLOG_SERVER": {
-                "10.13.14.17": {} } },
-            "upd": {},
-            "cmd": "systemctl reset-failed rsyslog-config rsyslog,systemctl restart rsyslog-config"
-        }
-    ]
-
 test_vlanintf_data = [
         { "old": {}, "upd": {}, "cmd": "" },
         {
@@ -234,24 +199,6 @@ test_vlanintf_data = [
    ]
 
 
-test_ntp_data = [
-        {
-            "old": {
-                "NTP_SERVER": {
-                    "0.pool.ntp.org": {}
-                    }
-                },
-            "upd": {
-                "NTP_SERVER": {
-                    "0.pool.ntp.org": {},
-                    "1.pool.ntp.org": {}
-                    }
-                },
-            "cmd": "systemctl restart chrony"
-        }
-   ]
-
-
 test_vlanintf_failure_data = [
         {
             "old": {
@@ -288,6 +235,34 @@ test_vlanintf_failure_data = [
             "stderr": "Device \"Vlan9999\" does not exist.\n",
             "expected_result": False,
             "description": "Non-existent VLAN deletion fails with both stdout and stderr"
+        },
+        {
+            "old": {
+                "VLAN_INTERFACE": {
+                    "Vlan1000": {},
+                    "Vlan1000|192.168.0.1/21": {}
+                }
+            },
+            "upd": {},
+            "cmd": "ip neigh flush dev Vlan1000 192.168.0.1/21",
+            "rc": 2,
+            "stderr": "RTNETLINK answers: No such file or directory\n",
+            "expected_result": True,
+            "description": "Stale-neighbor race: kernel RTNETLINK ENOENT is tolerated"
+        },
+        {
+            "old": {
+                "VLAN_INTERFACE": {
+                    "Vlan1000": {},
+                    "Vlan1000|192.168.0.1/21": {}
+                }
+            },
+            "upd": {},
+            "cmd": "ip neigh flush dev Vlan1000 192.168.0.1/21",
+            "rc": 127,
+            "stderr": "sh: ip: No such file or directory\n",
+            "expected_result": False,
+            "description": "Generic ENOENT (missing binary) must not be tolerated"
         }
    ]
 
@@ -332,47 +307,52 @@ test_gnmi_data = [
     ]
 
 
-test_telemetry_data = [
-        {"old": {}, "upd": {}, "cmd": ""},
-        {
-            "old": {"TELEMETRY": {"gnmi": {"port": "50051"}}},
-            "upd": {"TELEMETRY": {"gnmi": {"port": "50052"}}},
-            "cmd": ""
-        },
-        {
-            "old": {"TELEMETRY": {"gnmi": {"port": "50051", "vrf": "default"}}},
-            "upd": {"TELEMETRY": {"gnmi": {"port": "50051", "vrf": "default"}}},
-            "cmd": ""
-        },
-        {
-            "old": {"TELEMETRY": {"gnmi": {"port": "50051", "vrf": "default"}}},
-            "upd": {"TELEMETRY": {"gnmi": {"port": "50051", "vrf": "mgmt"}}},
-            "cmd": "systemctl restart telemetry"
-        },
-        {
-            "old": {"TELEMETRY": {"gnmi": {"port": "50051"}}},
-            "upd": {"TELEMETRY": {"gnmi": {"port": "50051", "vrf": "mgmt"}}},
-            "cmd": "systemctl restart telemetry"
-        },
-        {
-            "old": {"TELEMETRY": {"gnmi": {"port": "50051", "vrf": "mgmt"}}},
-            "upd": {"TELEMETRY": {"gnmi": {"port": "50051"}}},
-            "cmd": "systemctl restart telemetry"
-        },
-        {
-            "old": {"TELEMETRY": {"gnmi": {"port": "50051", "vrf": "mgmt"}}},
-            "upd": {"TELEMETRY": {"gnmi": {"port": "50051", "vrf": "default"}}},
-            "cmd": "systemctl restart telemetry"
-        },
-        {
-            "old": {"TELEMETRY": {"gnmi": {"port": "50051", "vrf": "mgmt"}}},
-            "upd": {"TELEMETRY": {"gnmi": {"port": "50051", "vrf": "mgmt"}}},
-            "cmd": ""
-        }
-    ]
-
-
 class TestServiceValidator(unittest.TestCase):
+
+    @patch("generic_config_updater.services_validator.logger")
+    @patch("generic_config_updater.services_validator.subprocess.run")
+    def test_command_wrapper_logs_stable_command_format(self, mock_subprocess, mock_logger):
+        mock_subprocess.return_value = MockSubprocessResult(1)
+
+        result = command_wrapper(["systemctl", "restart", "dhcp_relay"])
+
+        self.assertEqual(result, 1)
+        mock_logger.log.assert_called_once_with(
+            mock_logger.LOG_PRIORITY_ERROR,
+            "Command failed: 'nsenter --target 1 --pid --mount --uts --ipc --net "
+            "systemctl restart dhcp_relay', returncode: 1",
+            False
+        )
+
+        mock_logger.reset_mock()
+        mock_subprocess.side_effect = OSError("execution error")
+
+        result = command_wrapper(["systemctl", "restart", "dhcp_relay"])
+
+        self.assertEqual(result, 1)
+        mock_logger.log.assert_called_once_with(
+            mock_logger.LOG_PRIORITY_ERROR,
+            "Command execution failed: 'nsenter --target 1 --pid --mount --uts --ipc --net "
+            "systemctl restart dhcp_relay', error: execution error",
+            False
+        )
+
+    @patch("generic_config_updater.services_validator.logger")
+    @patch("generic_config_updater.services_validator.subprocess.run")
+    def test_command_wrapper_handles_command_formatting_error(self, mock_subprocess, mock_logger):
+        with patch(
+            "generic_config_updater.services_validator.shlex.quote",
+            side_effect=TypeError("formatting error")
+        ):
+            result = command_wrapper(["echo", "value"])
+
+        self.assertEqual(result, 1)
+        mock_subprocess.assert_not_called()
+        mock_logger.log.assert_called_once_with(
+            mock_logger.LOG_PRIORITY_ERROR,
+            "Command execution failed: '['echo', 'value']', error: formatting error",
+            False
+        )
 
     @patch("generic_config_updater.services_validator.subprocess.run")
     def test_change_apply_subprocess_run(self, mock_subprocess):
@@ -389,31 +369,12 @@ class TestServiceValidator(unittest.TestCase):
 
         subprocess_calls = []
         subprocess_call_index = 0
-        for entry in test_rsyslog_data:
-            if entry["cmd"]:
-                for c in entry["cmd"].split(","):
-                    subprocess_calls.append({"cmd": c, "rc": 0})
-            msg = "case failed: {}".format(str(entry))
-
-            rsyslog_validator(entry["old"], entry["upd"], None)
-
-        subprocess_calls = []
-        subprocess_call_index = 0
         for entry in test_vlanintf_data:
             if entry["cmd"]:
                 subprocess_calls.append({"cmd": entry["cmd"], "rc": 0})
             msg = "case failed: {}".format(str(entry))
 
             vlanintf_validator(entry["old"], entry["upd"], None)
-
-        subprocess_calls = []
-        subprocess_call_index = 0
-        for entry in test_ntp_data:
-            if entry["cmd"]:
-                for c in entry["cmd"].split(","):
-                    subprocess_calls.append({"cmd": c, "rc": 0})
-
-            ntp_validator(entry["old"], entry["upd"], None)
 
     @patch("generic_config_updater.services_validator.subprocess.run")
     def test_port_speed_change_validator(self, mock_subprocess):
@@ -434,7 +395,7 @@ class TestServiceValidator(unittest.TestCase):
         old_config = {"PORT": {"Ethernet0": {"speed": "100000"}}}
         upd_config = {"PORT": {"Ethernet0": {"speed": "400000"}}}
         subprocess_calls = [{
-            "cmd": "nsenter --target 1 --pid --mount --uts --ipc --net systemctl restart telemetry",
+            "cmd": "nsenter --target 1 --pid --mount --uts --ipc --net systemctl restart gnmi",
             "rc": 0
         }]
         subprocess_call_index = 0
@@ -446,9 +407,9 @@ class TestServiceValidator(unittest.TestCase):
         old_config = {"PORT": {"Ethernet0": {"speed": "100000"}}}
         upd_config = {"PORT": {"Ethernet0": {"speed": "400000"}}}
         subprocess_calls = [
-            {"cmd": "nsenter --target 1 --pid --mount --uts --ipc --net systemctl restart telemetry", "rc": 1},
-            {"cmd": "nsenter --target 1 --pid --mount --uts --ipc --net systemctl reset-failed telemetry", "rc": 0},
-            {"cmd": "nsenter --target 1 --pid --mount --uts --ipc --net systemctl restart telemetry", "rc": 0}
+            {"cmd": "nsenter --target 1 --pid --mount --uts --ipc --net systemctl restart gnmi", "rc": 1},
+            {"cmd": "nsenter --target 1 --pid --mount --uts --ipc --net systemctl reset-failed gnmi", "rc": 0},
+            {"cmd": "nsenter --target 1 --pid --mount --uts --ipc --net systemctl restart gnmi", "rc": 0}
         ]
         subprocess_call_index = 0
         result = port_speed_change_validator(old_config, upd_config, None)
@@ -475,7 +436,7 @@ class TestServiceValidator(unittest.TestCase):
         old_config = {"PORT": {"Ethernet0": {"speed": "100000"}, "Ethernet1": {"speed": "400000"}}}
         upd_config = {"PORT": {"Ethernet0": {"speed": "400000"}, "Ethernet1": {"speed": "400000"}}}
         subprocess_calls = [{
-            "cmd": "nsenter --target 1 --pid --mount --uts --ipc --net systemctl restart telemetry",
+            "cmd": "nsenter --target 1 --pid --mount --uts --ipc --net systemctl restart gnmi",
             "rc": 0
         }]
         subprocess_call_index = 0
@@ -495,6 +456,20 @@ class TestServiceValidator(unittest.TestCase):
             msg = "case failed: {}".format(str(entry))
 
             caclmgrd_validator(entry["old"], entry["upd"], None)
+
+    @patch("generic_config_updater.services_validator.subprocess.run")
+    def test_vlanintf_validator_ignores_invalid_keys(self, mock_subprocess):
+        old_config = {
+            "VLAN_INTERFACE": {
+                "VlanNameThatIsTooLong|192.168.0.1/24": {},
+                "Vlan1000|invalid": {},
+            }
+        }
+
+        result = vlanintf_validator(old_config, {}, None)
+
+        self.assertTrue(result)
+        mock_subprocess.assert_not_called()
 
     @patch("generic_config_updater.services_validator.subprocess.run")
     def test_vlanintf_validator_failure_vlan_not_found(self, mock_subprocess):
@@ -538,20 +513,3 @@ class TestServiceValidator(unittest.TestCase):
 
             result = gnmi_validator(entry["old"], entry["upd"], None)
             assert result, "gnmi_validator failed: {}".format(str(entry))
-
-    @patch("generic_config_updater.services_validator.subprocess.run")
-    def test_telemetry_validator(self, mock_subprocess):
-        """Test telemetry_validator restarts telemetry service on VRF change"""
-        global subprocess_calls, subprocess_call_index
-
-        mock_subprocess.side_effect = mock_subprocess_run
-
-        for entry in test_telemetry_data:
-            subprocess_calls = []
-            subprocess_call_index = 0
-
-            if entry["cmd"]:
-                subprocess_calls.append({"cmd": entry["cmd"], "rc": 0})
-
-            result = telemetry_validator(entry["old"], entry["upd"], None)
-            assert result, "telemetry_validator failed: {}".format(str(entry))

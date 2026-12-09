@@ -37,6 +37,7 @@
   * [ASIC SDK health event clear commands](#asic-sdk-health-event-clear-commands)
 * [BMC](#bmc)
   * [BMC config commands](#bmc-config-commands)
+  * [BMC chassis module commands](#bmc-chassis-module-commands)
 * [BFD](#bfd)
   * [BFD show commands](#bfd-show-commands)
 * [BGP](#bgp)
@@ -47,6 +48,7 @@
   * [Console config commands](#console-config-commands)
   * [Console connect commands](#console-connect-commands)
   * [Console clear commands](#console-clear-commands)
+  * [Console mirror commands](#console-mirror-commands)
   * [DPU serial console utility](#dpu-serial-console-utility)
 * [CRM](#crm)
   * [CRM show commands](#crm-show-commands)
@@ -165,6 +167,9 @@
 * [NVGRE](#nvgre)
   * [NVGRE show commands](#nvgre-show-commands)
   * [NVGRE config commands](#nvgre-config-commands)
+* [Orchagent](#orchagent)
+  * [Orchagent show commands](#orchagent-show-commands)
+  * [Orchagent clear commands](#orchagent-clear-commands)
 * [PBH](#pbh)
   * [PBH show commands](#pbh-show-commands)
   * [PBH config commands](#pbh-config-commands)
@@ -173,13 +178,16 @@
   * [Platform Component Firmware show commands](#platform-component-firmware-show-commands)
   * [Platform Component Firmware config commands](#platform-component-firmware-config-commands)
   * [Platform Component Firmware vendor specific behaviour](#platform-component-firmware-vendor-specific-behaviour)
+* [Platform Security UEFI](#platform-security-uefi)
+  * [UEFI show commands](#uefi-show-commands)
+  * [UEFI config commands](#uefi-config-commands)
 * [Platform Specific Commands](#platform-specific-commands)
   * [Mellanox Platform Specific Commands](#mellanox-platform-specific-commands)
-  * [Barefoot Platform Specific Commands](#barefoot-platform-specific-commands)
 * [PINS](#pins-show commands)
 * [PortChannels](#portchannels)
   * [PortChannel Show commands](#portchannel-show-commands)
   * [PortChannel Config commands](#portchannel-config-commands)
+  * [Bridge-port protection](#bridge-port-protection)
 * [Packet Trimming](#packet-trimming)
   * [Packet Trimming Show commands](#packet-trimming-show-commands)
   * [Packet Trimming Config commands](#packet-trimming-config-commands)
@@ -203,6 +211,7 @@
   * [sFlow Config commands](#sflow-config-commands)
 * [SED](#sed)
   * [SED Config commands](#sed-config-commands)
+  * [SED Erase command](#sed-erase-command)
 * [SNMP](#snmp)
   * [SNMP Show commands](#snmp-show-commands)
   * [SNMP Config commands](#snmp-config-commands)
@@ -228,6 +237,7 @@
     * [VLAN Config commands](#vlan-config-commands)
   * [FDB](#fdb)
     * [FDB show commands](#fdb-show-commands)
+    * [FDB config commands](#fdb-config-commands)
 * [VxLAN & Vnet](#vxlan--vnet)
   * [VxLAN](#vxlan)
     * [VxLAN show commands](#vxlan-show-commands)
@@ -249,7 +259,6 @@
   * [Debug Dumps](#debug-dumps)
   * [Event Driven Techsupport Invocation](#event-driven-techsupport-invocation)
 * [Routing Stack](#routing-stack)
-* [Quagga BGP Show Commands](#Quagga-BGP-Show-Commands)
 * [ZTP Configuration And Show Commands](#ztp-configuration-and-show-commands)
   * [ZTP show commands](#ztp-show-commands)
   * [ZTP configuration commands](#ztp-configuration-commands)
@@ -261,6 +270,11 @@
   * [SFP Utilities show commands](#sfp-utilities-show-commands)
   * [SFP Utilities read command](#sfp-utilities-read-command)
   * [SFP Utilities write command](#sfp-utilities-write-command)
+* [CPO Utilities Commands](#cpo-utilities-commands)
+  * [CPO Utilities show commands](#cpo-utilities-show-commands)
+  * [CPO Utilities config commands](#cpo-utilities-config-commands)
+  * [CPO Utilities EEPROM commands](#cpo-utilities-eeprom-commands)
+  * [CPO Utilities firmware commands](#cpo-utilities-firmware-commands)
 * [Static DNS Commands](#static-dns-commands)
   * [Static DNS config command](#static-dns-config-command)
   * [Static DNS show command](#static-dns-show-command)
@@ -289,6 +303,8 @@
 
 | Version | Modification Date | Details |
 | --- | --- | --- |
+| v13 | Nov-12-2026 | Add platform security UEFI show and config commands |
+| v12 | Jul-16-2026 | Add console mirror commands |
 | v11 | May-13-2026 | Add multi-ASIC namespace support for `config vrf` and `sonic-clear flowcnt-trap` |
 | v10 | Mar-07-2026 | Update VxLAN and Vnet command reference for namespace-aware multi-ASIC behavior |
 | v9 | Sep-19-2024 | Add DPU serial console utility |
@@ -622,8 +638,6 @@ This command displays relevant information as the SONiC and Linux kernel version
   docker-router-advertiser   latest              b1a62023958c        255MB
   docker-platform-monitor    HEAD.32-21ea29a     40b40a4b2164        287MB
   docker-platform-monitor    latest              40b40a4b2164        287MB
-  docker-fpm-quagga          HEAD.32-21ea29a     546036fe6838        282MB
-  docker-fpm-quagga          latest              546036fe6838        282MB
   ```
 Go Back To [Beginning of the document](#) or [Beginning of this section](#basic-show-commands)
 
@@ -1181,9 +1195,28 @@ This command displays the status of the device's thermal sensors
      xSFP module 32 Temp           39.5       70.0       N/A            90.0            N/A      False  20200302 06:59:58
   ```
 
+**show platform bmc os**
+
+This command displays the BMC operating system (`openbmc` or `sonic`), as defined in
+`bmc_os.json` in the HwSKU directory.
+
+- Usage:
+  ```
+  show platform bmc os
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ show platform bmc os
+  sonic
+  ```
+
 **show platform bmc summary**
 
-This command displays BMC summary information including manufacturer, model, part number, serial number, power state, and firmware version
+This command displays BMC summary information including manufacturer, model, part number,
+serial number, power state, and firmware version. Supported for both BMC OS types; when
+BMC OS is `sonic`, `FirmwareVersion` is shown as `N/A` since it cannot be retrieved without
+Redfish.
 
 - Usage:
   ```
@@ -1193,7 +1226,7 @@ This command displays BMC summary information including manufacturer, model, par
 - Options:
   - `--json`: Output information in JSON format
 
-- Example:
+- Example (OpenBMC):
   ```
   admin@sonic:~$ show platform bmc summary
   Manufacturer: ASPEED
@@ -1202,6 +1235,17 @@ This command displays BMC summary information including manufacturer, model, par
   SerialNumber: 123456789
   PowerState: On
   FirmwareVersion: 1.0.0
+  ```
+
+- Example (SONiC BMC):
+  ```
+  admin@sonic:~$ show platform bmc summary
+  Manufacturer: NVIDIA
+  Model: P4102-A01
+  PartNumber: 699-24102-0100-EB1
+  SerialNumber: MT260560000K
+  PowerState: On
+  FirmwareVersion: N/A
   ```
 
 - Example (JSON format):
@@ -1219,7 +1263,10 @@ This command displays BMC summary information including manufacturer, model, par
 
 **show platform bmc eeprom**
 
-This command displays BMC EEPROM information
+This command displays BMC EEPROM information. When BMC OS is `openbmc`, fields come from
+Redfish. When BMC OS is `sonic`, Manufacturer, Model, PartNumber, and SerialNumber are read
+from the BMC remote STATE_DB; PowerState reflects the reachability of the BMC (`On` if it
+responds to ping, `Off` otherwise).
 
 - Usage:
   ```
@@ -1229,7 +1276,7 @@ This command displays BMC EEPROM information
 - Options:
   - `--json`: Output information in JSON format
 
-- Example:
+- Example (OpenBMC):
   ```
   admin@sonic:~$ show platform bmc eeprom
   Manufacturer: ASPEED
@@ -1237,6 +1284,16 @@ This command displays BMC EEPROM information
   PartNumber: 123-12345-1234-AB1
   PowerState: On
   SerialNumber: 123456789
+  ```
+
+- Example (SONiC BMC):
+  ```
+  admin@sonic:~$ show platform bmc eeprom
+  Manufacturer: NVIDIA
+  Model: P4102-A01
+  PartNumber: 699-24102-0100-EB1
+  PowerState: On
+  SerialNumber: MT260560000K
   ```
 
 - Example (JSON format):
@@ -1395,138 +1452,6 @@ Ethernet0: SFP EEPROM detected
                 VccLowWarning  : 3.15Volts
 ```
 
-- Example (Decode and display information stored on the EEPROM of CPO connected to Ethernet0):
-```
-admin@sonic:~$ show interfaces transceiver eeprom -d Ethernet0
-Ethernet0: SFP EEPROM detected
-        Active Firmware: N/A
-        Active application selected code assigned to host lane 1: 6
-        Active application selected code assigned to host lane 2: 6
-        Active application selected code assigned to host lane 3: 6
-        Active application selected code assigned to host lane 4: 6
-        Active application selected code assigned to host lane 5: 6
-        Active application selected code assigned to host lane 6: 6
-        Active application selected code assigned to host lane 7: 6
-        Active application selected code assigned to host lane 8: 6
-        Application Advertisement: 400GAUI-4-L C2M (Annex 120G) - Host Assign (0x11) - 400G-FR4/400GBASE-FR4 (Cl 151) - Media Assign (0x11)
-                                   200GAUI-4 C2M (Annex 120E) - Host Assign (0x11) - 200GBASE-FR4 (Cl 122) - Media Assign (0x11)
-                                   Bailly-Reserved-2 - Host Assign (0x11) - Bailly-Reserved-LC-2 - Media Assign (0x11)
-                                   CAUI-4 C2M (Annex 83E) with RS(528,514) FEC - Host Assign (0x11) - 100G CWDM4 MSA Spec - Media Assign (0x11)
-                                   Bailly-Reserved-1 - Host Assign (0x1) - Bailly-Reserved-LC-1 - Media Assign (0x1)
-                                   800GAUI-8 L C2M (Annex 120G) - Host Assign (0x1) - Bailly-800G-2xFR4 - Media Assign (0x1)
-        CMIS Rev: 5.2
-        Connector: LC
-        ELS Identifier: QSFP-DD Double Density 8X Pluggable Transceiver
-        ELS Laser Count: 8
-        ELS Maximum Power Consumption: 12.0
-        ELS Revision: 0.1
-        ELS Vendor Date Code(YYYY-MM-DD Lot): 2024-06-28
-        ELS Vendor Name: BROADCOM
-        ELS Vendor OUI: ec-01-e2
-        ELS Vendor PN: ARLM-96F8DMZ
-        ELS Vendor Rev: A0
-        ELS Vendor SN: FD2424VG006
-        Encoding: N/A
-        Extended Identifier: Power Class 8 (20.0W Max)
-        Extended RateSelect Compliance: N/A
-        Host Lane Count: 8
-        Identifier: CPO Bailly
-        Inactive Firmware: N/A
-        Length Cable Assembly(m): 0.0
-        Media Interface Technology: Others
-        Media Lane Count: 8
-        Module Hardware Rev: 0.0
-        Nominal Bit Rate(100Mbs): N/A
-        RLM Laser Lpower Mode Control: 0
-        RLM Laser Wavelength Grid: CWDM4
-        Specification compliance: sm_media_interface
-        Vendor Date Code(YYYY-MM-DD Lot): 2024-09-14
-        Vendor Name: BROADCOM
-        Vendor OUI: 38-ba-b0
-        Vendor PN: BCM789096FBB0KLG
-        Vendor Rev: A0
-        Vendor SN: SB243500200
-        is_replaceable: False
-        type_abbrv_name: QSFP-DD
-        vdm_supported: False
-        ChannelMonitorValues:
-                RX1Power: 1.757dBm
-                RX2Power: 1.898dBm
-                RX3Power: 2.279dBm
-                RX4Power: 2.458dBm
-                RX5Power: 0.9dBm
-                RX6Power: 1.475dBm
-                RX7Power: 1.678dBm
-                RX8Power: 1.159dBm
-                TX1Bias: 79.6mA
-                TX1Power: 1.952dBm
-                TX2Bias: 57.22mA
-                TX2Power: 1.994dBm
-                TX3Bias: 68.8mA
-                TX3Power: 1.879dBm
-                TX4Bias: 63.024mA
-                TX4Power: 2.101dBm
-                TX5Bias: 79.6mA
-                TX5Power: 1.939dBm
-                TX6Bias: 57.22mA
-                TX6Power: 1.927dBm
-                TX7Bias: 68.8mA
-                TX7Power: 1.874dBm
-                TX8Bias: 63.024mA
-                TX8Power: 2.037dBm
-        ChannelThresholdValues:
-                RxPowerHighAlarm  : 6.0dBm
-                RxPowerHighWarning: 4.003dBm
-                RxPowerLowAlarm   : -11.203dBm
-                RxPowerLowWarning : -8.202dBm
-                TxBiasHighAlarm   : 137.5mA
-                TxBiasHighWarning : 132.5mA
-                TxBiasLowAlarm    : 5.0mA
-                TxBiasLowWarning  : 7.5mA
-                TxPowerHighAlarm  : 6.0dBm
-                TxPowerHighWarning: 4.0dBm
-                TxPowerLowAlarm   : -7.201dBm
-                TxPowerLowWarning : -4.201dBm
-        ModuleMonitorValues:
-                Temperature: 81.363C
-                Vcc: 3.311Volts
-        ModuleThresholdValues:
-                TempHighAlarm  : 90.0C
-                TempHighWarning: 85.0C
-                TempLowAlarm   : 15.0C
-                TempLowWarning : 20.0C
-                VccHighAlarm   : 3.465Volts
-                VccHighWarning : 3.399Volts
-                VccLowAlarm    : 3.135Volts
-                VccLowWarning  : 3.201Volts
-        ELSMonitorValues:
-                RLM0_Laser4_current: 252.38 mA
-                RLM0_Laser4_power: 72.290 mW 18.591 dBm
-                RLM0_Laser5_current: 275.49 mA
-                RLM0_Laser5_power: 76.700 mW 18.848 dBm
-                RLM0_Laser6_current: 228.96 mA
-                RLM0_Laser6_power: 66.600 mW 18.235 dBm
-                RLM0_Laser7_current: 318.41 mA
-                RLM0_Laser7_power: 88.060 mW 19.448 dBm
-                ELS Temperature: 25.027C
-                ELS Vcc: 3.365Volts
-        ELSThresholdValues:
-                ELS TempHighAlarm: 0.0C
-                ELS TempHighWarning: 0.0C
-                ELS TempLowAlarm: 0.0C
-                ELS TempLowWarning: 0.0C
-                ELS TxBiasHighAlarm: 0.0mA
-                ELS TxBiasHighWarning: 0.0mA
-                ELS TxPowerHighAlarm: 0.0mW
-                ELS TxPowerHighWarning: 0.0mW
-                ELS TxPowerLowAlarm: 0.0mW
-                ELS TxPowerLowWarning: 0.0mW
-                ELS VccHighAlarm: 0.0Volts
-                ELS VccHighWarning: 0.0Volts
-                ELS VccLowAlarm: 0.0Volts
-                ELS VccLowWarning: 0.0Volts
-```
-
 - Example (Decode and display information stored on the EEPROM of SFP transceiver connected to Ethernet16):
   ```
   admin@sonic:~$ show interfaces transceiver info Ethernet16
@@ -1567,62 +1492,6 @@ Ethernet0: SFP EEPROM detected
           Vendor PN: DP04QSDD-E20-00E
           Vendor Rev: 01
           Vendor SN: 210753986
-  ```
-
-- Example (Decode and display information stored on the EEPROM of CPO connected to Ethernet0):
-  ```
-admin@sonic:~$ show interfaces transceiver info Ethernet0
-Ethernet0: SFP EEPROM detected
-        Active Firmware: N/A
-        Active application selected code assigned to host lane 1: 6
-        Active application selected code assigned to host lane 2: 6
-        Active application selected code assigned to host lane 3: 6
-        Active application selected code assigned to host lane 4: 6
-        Active application selected code assigned to host lane 5: 6
-        Active application selected code assigned to host lane 6: 6
-        Active application selected code assigned to host lane 7: 6
-        Active application selected code assigned to host lane 8: 6
-        Application Advertisement: 400GAUI-4-L C2M (Annex 120G) - Host Assign (0x11) - 400G-FR4/400GBASE-FR4 (Cl 151) - Media Assign (0x11)
-                                   200GAUI-4 C2M (Annex 120E) - Host Assign (0x11) - 200GBASE-FR4 (Cl 122) - Media Assign (0x11)
-                                   Bailly-Reserved-2 - Host Assign (0x11) - Bailly-Reserved-LC-2 - Media Assign (0x11)
-                                   CAUI-4 C2M (Annex 83E) with RS(528,514) FEC - Host Assign (0x11) - 100G CWDM4 MSA Spec - Media Assign (0x11)
-                                   Bailly-Reserved-1 - Host Assign (0x1) - Bailly-Reserved-LC-1 - Media Assign (0x1)
-                                   800GAUI-8 L C2M (Annex 120G) - Host Assign (0x1) - Bailly-800G-2xFR4 - Media Assign (0x1)
-        CMIS Rev: 5.2
-        Connector: LC
-        ELS Identifier: QSFP-DD Double Density 8X Pluggable Transceiver
-        ELS Laser Count: 8
-        ELS Maximum Power Consumption: 12.0
-        ELS Revision: 0.1
-        ELS Vendor Date Code(YYYY-MM-DD Lot): 2024-06-28
-        ELS Vendor Name: BROADCOM
-        ELS Vendor OUI: ec-01-e2
-        ELS Vendor PN: ARLM-96F8DMZ
-        ELS Vendor Rev: A0
-        ELS Vendor SN: FD2424VG006
-        Encoding: N/A
-        Extended Identifier: Power Class 8 (20.0W Max)
-        Extended RateSelect Compliance: N/A
-        Host Lane Count: 8
-        Identifier: CPO Bailly
-        Inactive Firmware: N/A
-        Length Cable Assembly(m): 0.0
-        Media Interface Technology: Others
-        Media Lane Count: 8
-        Module Hardware Rev: 0.0
-        Nominal Bit Rate(100Mbs): N/A
-        RLM Laser Lpower Mode Control: 0
-        RLM Laser Wavelength Grid: CWDM4
-        Specification compliance: sm_media_interface
-        Vendor Date Code(YYYY-MM-DD Lot): 2024-09-14
-        Vendor Name: BROADCOM
-        Vendor OUI: 38-ba-b0
-        Vendor PN: BCM789096FBB0KLG
-        Vendor Rev: A0
-        Vendor SN: SB243500200
-        is_replaceable: False
-        type_abbrv_name: QSFP-DD
-        vdm_supported: False
   ```
 
 - Example (Display status of low-power mode of SFP transceiver connected to Ethernet100):
@@ -1957,221 +1826,6 @@ Ethernet0: SFP EEPROM detected
           Rxtotpower low alarm flag: False
   ```
 
-- Example (Display status info of CPO connected to Ethernet0):
-  ```
-admin@sonic:~$ show interfaces transceiver status Ethernet0
-Ethernet0: 
-        CMIS State (SW): READY
-        Tx fault flag on media lane 1: False
-        Tx fault flag on media lane 2: False
-        Tx fault flag on media lane 3: False
-        Tx fault flag on media lane 4: False
-        Tx fault flag on media lane 5: False
-        Tx fault flag on media lane 6: False
-        Tx fault flag on media lane 7: False
-        Tx fault flag on media lane 8: False
-        Rx loss of signal flag on media lane 1: False
-        Rx loss of signal flag on media lane 2: False
-        Rx loss of signal flag on media lane 3: False
-        Rx loss of signal flag on media lane 4: False
-        Rx loss of signal flag on media lane 5: False
-        Rx loss of signal flag on media lane 6: False
-        Rx loss of signal flag on media lane 7: False
-        Rx loss of signal flag on media lane 8: False
-        TX disable status on lane 1: False
-        TX disable status on lane 2: False
-        TX disable status on lane 3: False
-        TX disable status on lane 4: False
-        TX disable status on lane 5: False
-        TX disable status on lane 6: False
-        TX disable status on lane 7: False
-        TX disable status on lane 8: False
-        Disabled TX channels: 0
-        Current module state: ModuleReady
-        Reason of entering the module fault state: No Fault detected
-        Datapath firmware fault: False
-        Module firmware fault: False
-        Module state changed: False
-        Data path state indicator on host lane 1: DataPathActivated
-        Data path state indicator on host lane 2: DataPathActivated
-        Data path state indicator on host lane 3: DataPathActivated
-        Data path state indicator on host lane 4: DataPathActivated
-        Data path state indicator on host lane 5: DataPathActivated
-        Data path state indicator on host lane 6: DataPathActivated
-        Data path state indicator on host lane 7: DataPathActivated
-        Data path state indicator on host lane 8: DataPathActivated
-        Tx output status on media lane 1: True
-        Tx output status on media lane 2: True
-        Tx output status on media lane 3: True
-        Tx output status on media lane 4: True
-        Tx output status on media lane 5: True
-        Tx output status on media lane 6: True
-        Tx output status on media lane 7: True
-        Tx output status on media lane 8: True
-        Rx output status on host lane 1: True
-        Rx output status on host lane 2: True
-        Rx output status on host lane 3: True
-        Rx output status on host lane 4: True
-        Rx output status on host lane 5: True
-        Rx output status on host lane 6: True
-        Rx output status on host lane 7: True
-        Rx output status on host lane 8: True
-        Tx loss of signal flag on host lane 1: False
-        Tx loss of signal flag on host lane 2: False
-        Tx loss of signal flag on host lane 3: False
-        Tx loss of signal flag on host lane 4: False
-        Tx loss of signal flag on host lane 5: False
-        Tx loss of signal flag on host lane 6: False
-        Tx loss of signal flag on host lane 7: False
-        Tx loss of signal flag on host lane 8: False
-        Tx clock and data recovery loss of lock on host lane 1: N/A
-        Tx clock and data recovery loss of lock on host lane 2: N/A
-        Tx clock and data recovery loss of lock on host lane 3: N/A
-        Tx clock and data recovery loss of lock on host lane 4: N/A
-        Tx clock and data recovery loss of lock on host lane 5: N/A
-        Tx clock and data recovery loss of lock on host lane 6: N/A
-        Tx clock and data recovery loss of lock on host lane 7: N/A
-        Tx clock and data recovery loss of lock on host lane 8: N/A
-        Rx clock and data recovery loss of lock on media lane 1: N/A
-        Rx clock and data recovery loss of lock on media lane 2: N/A
-        Rx clock and data recovery loss of lock on media lane 3: N/A
-        Rx clock and data recovery loss of lock on media lane 4: N/A
-        Rx clock and data recovery loss of lock on media lane 5: N/A
-        Rx clock and data recovery loss of lock on media lane 6: N/A
-        Rx clock and data recovery loss of lock on media lane 7: N/A
-        Rx clock and data recovery loss of lock on media lane 8: N/A
-        Configuration status for the data path of host line 1: ConfigSuccess
-        Configuration status for the data path of host line 2: ConfigSuccess
-        Configuration status for the data path of host line 3: ConfigSuccess
-        Configuration status for the data path of host line 4: ConfigSuccess
-        Configuration status for the data path of host line 5: ConfigSuccess
-        Configuration status for the data path of host line 6: ConfigSuccess
-        Configuration status for the data path of host line 7: ConfigSuccess
-        Configuration status for the data path of host line 8: ConfigSuccess
-        Data path configuration updated on host lane 1: True
-        Data path configuration updated on host lane 2: True
-        Data path configuration updated on host lane 3: True
-        Data path configuration updated on host lane 4: True
-        Data path configuration updated on host lane 5: True
-        Data path configuration updated on host lane 6: True
-        Data path configuration updated on host lane 7: True
-        Data path configuration updated on host lane 8: True
-        Temperature high alarm flag: False
-        Temperature high warning flag: False
-        Temperature low warning flag: False
-        Temperature low alarm flag: False
-        Vcc high alarm flag: False
-        Vcc high warning flag: False
-        Vcc low warning flag: False
-        Vcc low alarm flag: False
-        Tx power high alarm flag on lane 1: False
-        Tx power high alarm flag on lane 2: False
-        Tx power high alarm flag on lane 3: False
-        Tx power high alarm flag on lane 4: False
-        Tx power high alarm flag on lane 5: False
-        Tx power high alarm flag on lane 6: False
-        Tx power high alarm flag on lane 7: False
-        Tx power high alarm flag on lane 8: False
-        Tx power high warning flag on lane 1: False
-        Tx power high warning flag on lane 2: False
-        Tx power high warning flag on lane 3: False
-        Tx power high warning flag on lane 4: False
-        Tx power high warning flag on lane 5: False
-        Tx power high warning flag on lane 6: False
-        Tx power high warning flag on lane 7: False
-        Tx power high warning flag on lane 8: False
-        Tx power low warning flag on lane 1: False
-        Tx power low warning flag on lane 2: False
-        Tx power low warning flag on lane 3: False
-        Tx power low warning flag on lane 4: False
-        Tx power low warning flag on lane 5: False
-        Tx power low warning flag on lane 6: False
-        Tx power low warning flag on lane 7: False
-        Tx power low warning flag on lane 8: False
-        Tx power low alarm flag on lane 1: False
-        Tx power low alarm flag on lane 2: False
-        Tx power low alarm flag on lane 3: False
-        Tx power low alarm flag on lane 4: False
-        Tx power low alarm flag on lane 5: False
-        Tx power low alarm flag on lane 6: False
-        Tx power low alarm flag on lane 7: False
-        Tx power low alarm flag on lane 8: False
-        Rx power high alarm flag on lane 1: False
-        Rx power high alarm flag on lane 2: False
-        Rx power high alarm flag on lane 3: False
-        Rx power high alarm flag on lane 4: False
-        Rx power high alarm flag on lane 5: False
-        Rx power high alarm flag on lane 6: False
-        Rx power high alarm flag on lane 7: False
-        Rx power high alarm flag on lane 8: False
-        Rx power high warning flag on lane 1: False
-        Rx power high warning flag on lane 2: False
-        Rx power high warning flag on lane 3: False
-        Rx power high warning flag on lane 4: False
-        Rx power high warning flag on lane 5: False
-        Rx power high warning flag on lane 6: False
-        Rx power high warning flag on lane 7: False
-        Rx power high warning flag on lane 8: False
-        Rx power low warning flag on lane 1: False
-        Rx power low warning flag on lane 2: False
-        Rx power low warning flag on lane 3: False
-        Rx power low warning flag on lane 4: False
-        Rx power low warning flag on lane 5: False
-        Rx power low warning flag on lane 6: False
-        Rx power low warning flag on lane 7: False
-        Rx power low warning flag on lane 8: False
-        Rx power low alarm flag on lane 1: False
-        Rx power low alarm flag on lane 2: False
-        Rx power low alarm flag on lane 3: False
-        Rx power low alarm flag on lane 4: False
-        Rx power low alarm flag on lane 5: False
-        Rx power low alarm flag on lane 6: False
-        Rx power low alarm flag on lane 7: False
-        Rx power low alarm flag on lane 8: False
-        Tx bias high alarm flag on lane 1: False
-        Tx bias high alarm flag on lane 2: False
-        Tx bias high alarm flag on lane 3: False
-        Tx bias high alarm flag on lane 4: False
-        Tx bias high alarm flag on lane 5: False
-        Tx bias high alarm flag on lane 6: False
-        Tx bias high alarm flag on lane 7: False
-        Tx bias high alarm flag on lane 8: False
-        Tx bias high warning flag on lane 1: False
-        Tx bias high warning flag on lane 2: False
-        Tx bias high warning flag on lane 3: False
-        Tx bias high warning flag on lane 4: False
-        Tx bias high warning flag on lane 5: False
-        Tx bias high warning flag on lane 6: False
-        Tx bias high warning flag on lane 7: False
-        Tx bias high warning flag on lane 8: False
-        Tx bias low warning flag on lane 1: False
-        Tx bias low warning flag on lane 2: False
-        Tx bias low warning flag on lane 3: False
-        Tx bias low warning flag on lane 4: False
-        Tx bias low warning flag on lane 5: False
-        Tx bias low warning flag on lane 6: False
-        Tx bias low warning flag on lane 7: False
-        Tx bias low warning flag on lane 8: False
-        Tx bias low alarm flag on lane 1: False
-        Tx bias low alarm flag on lane 2: False
-        Tx bias low alarm flag on lane 3: False
-        Tx bias low alarm flag on lane 4: False
-        Tx bias low alarm flag on lane 5: False
-        Tx bias low alarm flag on lane 6: False
-        Tx bias low alarm flag on lane 7: False
-        Tx bias low alarm flag on lane 8: False
-        ELS temperature high alarm flag: False
-        ELS temperature low alarm flag: False
-        ELS temperature high warning flag: False
-        ELS temperature low warning flag: False
-        ELS Vcc high alarm flag: False
-        ELS Vcc low alarm flag: False
-        ELS Vcc high warning flag: False
-        ELS Vcc low warning flag: False
-        ELS module state: High power mode
-        ELS interrupt status: Interrupt event cleared
-  ```
-
 Go Back To [Beginning of the document](#) or [Beginning of this section](#basic-show-commands)
 
 ## AAA & TACACS+
@@ -2297,6 +1951,7 @@ This command displays the global configuration fields and the list of all tacacs
   TACPLUS global auth_type pap (default)
   TACPLUS global timeout 99
   TACPLUS global passkey <EMPTY_STRING> (default)
+  TACPLUS global traceid_authorization False (default)
 
   TACPLUS_SERVER address 10.11.12.14
                          priority 9
@@ -2317,9 +1972,10 @@ Some of the parameters like authtype, passkey and timeout can be either configur
 
 1) Add/Delete the tacacs+ server details.
 2) authtype - global configuration that is applied to all servers if there is no server specific configuration.
-3) default - reset the authtype or passkey or timeout to the default values.
+3) default - reset the authtype, passkey, timeout or traceid-authorization to the default values.
 4) passkey - global configuration that is applied to all servers if there is no server specific configuration.
 5) timeout - global configuration that is applied to all servers if there is no server specific configuration.
+6) traceid-authorization - control whether validated SSH_CLIENT_TRACEID values are sent in TACACS+ command authorization requests.
 
 **config tacacs add**
 
@@ -2393,12 +2049,12 @@ When user has not configured server specific authtype, this global value shall b
 
 **config tacacs default**
 
-This command is used to reset the global value for authtype or passkey or timeout to default value.
-Default for authtype is "pap", default for passkey is EMPTY_STRING and default for timeout is 5 seconds.
+This command is used to reset the global value for authtype, passkey, timeout or traceid-authorization to default value.
+Default for authtype is "pap", default for passkey is EMPTY_STRING, default for timeout is 5 seconds and default for traceid-authorization is disabled.
 
 - Usage:
   ```
-  config tacacs default (authtype | passkey | timeout)
+  config tacacs default (authtype | passkey | timeout | traceid-authorization)
   ```
 
 - Example (This will reset the global authtype back to the default value "pap"):
@@ -2440,6 +2096,28 @@ When user has not configured server specific timeout, this global value shall be
 - Example: To configure non-default timeout value
   ```
   admin@sonic:~$ sudo config tacacs timeout 60
+  ```
+
+**config tacacs traceid-authorization**
+
+This command controls whether validated `SSH_CLIENT_TRACEID` values are sent as the `traceid` attribute in TACACS+ command authorization requests. The feature is disabled by default.
+
+- Usage:
+  ```
+  config tacacs traceid-authorization (enable | disable | default)
+  config tacacs default traceid-authorization
+  ```
+
+  - Options:
+    - `enable`: Send valid `SSH_CLIENT_TRACEID` values in TACACS+ command authorization requests.
+    - `disable`: Explicitly disable sending `SSH_CLIENT_TRACEID` values.
+    - `default`: Remove the explicit configuration and use the default value, which is disabled.
+
+  The `config tacacs default traceid-authorization` command also restores the disabled default.
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config tacacs traceid-authorization enable
   ```
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#tacacs)
@@ -3008,11 +2686,27 @@ Go Back To [Beginning of the document](#) or [Beginning of this section](#arp--n
 
 ## BMC
 
+On Switch-Host platforms, the BMC peer on the USB/BMC link may run OpenBMC (Redfish) or
+SONiC-on-BMC (Redis). The type is defined per HwSKU by the `os` field (`openbmc` or
+`sonic`) in `bmc_os.json` in the HwSKU directory
+(`/usr/share/sonic/device/<platform>/<hwsku>/bmc_os.json`). When the file is missing or
+invalid, the default is `sonic`. To change the BMC OS, edit this file. Use
+`show platform bmc os` to display the current value.
+
+All BMC commands are supported only when run on the Switch-Host (not on the BMC
+itself). OpenBMC-only commands (Redfish session management: `reset-root-password`,
+`open-session`, `close-session`) additionally require `os` to be `openbmc`.
+`show platform bmc eeprom` and `show platform bmc summary` work for both: OpenBMC returns full Redfish
+EEPROM fields and firmware version; SONiC BMC returns Manufacturer, Model, PartNumber, and
+SerialNumber from remote STATE_DB, with PowerState derived from BMC reachability (ping) and
+FirmwareVersion shown as `N/A`.
+
 ### BMC config commands
 
 **config bmc open-session**
 
-This command opens a session with the BMC and returns session credentials
+This command opens a session with the BMC and returns session credentials. Supported only
+when BMC OS is `openbmc`.
 
 - Usage:
   ```
@@ -3028,7 +2722,8 @@ This command opens a session with the BMC and returns session credentials
 
 **config bmc close-session**
 
-This command closes a BMC session using the provided session ID
+This command closes a BMC session using the provided session ID. Supported only when BMC
+OS is `openbmc`.
 
 - Usage:
   ```
@@ -3046,7 +2741,8 @@ This command closes a BMC session using the provided session ID
 
 **config bmc reset-root-password**
 
-This command resets the BMC root password to default
+This command resets the BMC root password to default. Supported only when BMC OS is
+`openbmc`.
 
 - Usage:
   ```
@@ -3058,6 +2754,33 @@ This command resets the BMC root password to default
   admin@sonic:~$ sudo config bmc reset-root-password
   BMC root password reset successful
   ```
+
+### BMC chassis module commands
+
+**config chassis modules shutdown-timeout**
+
+Set the switch-host graceful shutdown timeout in seconds. The default is 120; 0 skips the graceful wait and requests forced power-off. Existing configured values are preserved. The command accepts nonnegative integers without an upper limit and checks nothing against the switch host, so the value has to be qualified against the host's budget by the platform owner:
+
+- Too low, and every shutdown is recorded `SUCCESS_FORCED` with reason `deadline` even when the host finished its teardown. The timeout must cover the request, the host's measured pre-shutdown time and the status polling. To keep a failed host check reported as `check_failed` rather than `deadline`, it must also cover the host's `switch_host_halt_services_timeout`, a switch-host `platform.json` key with no CLI that defaults to 60 seconds.
+- Too high, and the host watchdog armed by `reboot -p` (at least 180 seconds) can fire before the BMC removes power. The timeout plus polling and power-off latency must stay inside the watchdog, and the timeout must stay below the reboot backend's 260-second wait.
+
+Requalify both values whenever either changes. The reason behind a forced result is `op_reason` in STATE_DB `HOST_STATE|switch-host` and in the `OP_DONE` syslog line from `bmcctld`.
+
+- Usage:
+  ```bash
+  config chassis modules shutdown-timeout SWITCH-HOST <seconds>
+  ```
+
+To restart the switch host, shut it down and then start it again:
+
+```bash
+config chassis modules shutdown SWITCH-HOST
+config chassis modules startup SWITCH-HOST
+```
+
+The second command may be written while the shutdown is still in flight: it
+is queued and runs once the shutdown has completed. The `OP_DONE` syslog line
+from `bmcctld` reports each step's result.
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#bmc)
 
@@ -3105,27 +2828,17 @@ Go Back To [Beginning of the document](#) or [Beginning of this section](#bfd)
 
 ## BGP
 
-This section explains all the BGP show commands and BGP configuration commands in both "Quagga" and "FRR" routing software that are supported in SONiC.
-In 201811 and older versions "Quagga" was enabled by default. In current version "FRR" is enabled by default.
-Most of the FRR show commands start with "show bgp". Similar commands in Quagga starts with "show ip bgp". All sub-options supported in all these show commands are common for FRR and Quagga.
-Detailed show commands examples for Quagga are provided at the end of this document.This section captures only the commands supported by FRR.
+This section explains the BGP show and configuration commands supported by SONiC's FRR routing stack.
 
 ### BGP show commands
 
 
-**show bgp summary (Versions >= 201904 using default FRR routing stack)**
+**show ip bgp summary**
 
-**show ip bgp summary (Versions <= 201811 using Quagga routing stack)**
-
-This command displays the summary of all IPv4 & IPv6 bgp neighbors that are configured and the corresponding states.
+This command displays the summary of all configured IPv4 BGP neighbors and their states.
 
 - Usage:
 
-  *Versions >= 201904 using default FRR routing stack*
-  ```
-  show bgp summary
-  ```
-  *Versions <= 201811 using Quagga routing stack*
   ```
   show ip bgp summary
   ```
@@ -3149,72 +2862,34 @@ This command displays the summary of all IPv4 & IPv6 bgp neighbors that are conf
 
   Total number of neighbors 4
   ```
+**show ip bgp neighbors**
 
-- Example:
-  ```
-  admin@sonic:~$ show bgp summary
+This command displays IPv4 BGP neighbor details when no optional argument is specified.
 
-  IPv4 Unicast Summary:
-  BGP router identifier 10.1.0.32, local AS number 65100 vrf-id 0
-  BGP table version 6465
-  RIB entries 12807, using 2001 KiB of memory
-  Peers 4, using 83 KiB of memory
-  Peer groups 2, using 128 bytes of memory
-
-  Neighbor        V         AS MsgRcvd MsgSent   TblVer  InQ OutQ  Up/Down State/PfxRcd
-  10.0.0.57       4      64600    3995    4001        0    0    0 00:39:32         6400
-  10.0.0.59       4      64600    3995    3998        0    0    0 00:39:32         6400
-  10.0.0.61       4      64600    3995    4001        0    0    0 00:39:32         6400
-  10.0.0.63       4      64600    3995    3998        0    0    0 00:39:32         6400
-
-  Total number of neighbors 4
-
-  IPv6 Unicast Summary:
-  BGP router identifier 10.1.0.32, local AS number 65100 vrf-id 0
-  BGP table version 12803
-  RIB entries 12805, using 2001 KiB of memory
-  Peers 4, using 83 KiB of memory
-  Peer groups 2, using 128 bytes of memory
-
-  Neighbor        V         AS MsgRcvd MsgSent   TblVer  InQ OutQ  Up/Down State/PfxRcd
-  fc00::72        4      64600    3995    5208        0    0    0 00:39:30         6400
-  fc00::76        4      64600    3994    5208        0    0    0 00:39:30         6400
-  fc00::7a        4      64600    3993    5208        0    0    0 00:39:30         6400
-  fc00::7e        4      64600    3993    5208        0    0    0 00:39:30         6400
-
-  Total number of neighbors 4
-  ```
-  Click [here](#Quagga-BGP-Show-Commands) to see the example for "show ip bgp summary" for Quagga.
-
-
-
-**show bgp neighbors (Versions >= 201904 using default FRR routing stack)**
-
-**show ip bgp neighbors (Versions <= 201811 using Quagga routing stack)**
-
-This command displays all the details of IPv4 & IPv6 BGP neighbors when no optional argument is specified.
-
-When the optional argument IPv4_address is specified, it displays the detailed neighbor information about that specific IPv4 neighbor.
+When an optional IPv4 address or configured interface name is specified, it displays detailed information about that neighbor. Interface names identify unnumbered neighbors and must preserve the case of the configured key, for example `Ethernet16`.
 
 Command has got additional optional arguments to display only the advertised routes, or the received routes, or all routes.
 
-In order to get details for an IPv6 neigbor, use "show bgp ipv6 neighbor <ipv6_address>" command.
+Use `show ipv6 bgp neighbors <ipv6-address>` to display details for an IPv6 neighbor.
 
 
 - Usage:
 
-  *Versions >= 201904 using default FRR routing stack*
   ```
-  show bgp neighbors [<ipv4-address> [advertised-routes | received-routes | routes]]
+  show ip bgp neighbors [(<ipv4-address> | <interface-name>) [advertised-routes | received-routes | routes]]
   ```
-  *Versions <= 201811 using Quagga routing stack*
-  ```
-  show ip bgp neighbors [<ipv4-address> [advertised-routes | received-routes | routes]]
-  ```
+
+Interface-based examples:
+
+```
+show ip bgp neighbors Ethernet16
+show ip bgp neighbors Ethernet16 advertised-routes
+show ip bgp vrf Vrf-red neighbors Ethernet16 routes
+```
 
 - Example:
   ```
-  admin@sonic:~$ show bgp neighbors
+  admin@sonic:~$ show ip bgp neighbors
   BGP neighbor is 10.0.0.57, remote AS 64600, local AS 65100, external link
   Description: ARISTA01T1
   BGP version 4, remote router ID 100.1.0.29, local router ID 10.1.0.32
@@ -3268,20 +2943,18 @@ In order to get details for an IPv6 neigbor, use "show bgp ipv6 neighbor <ipv6_a
    Read thread: on  Write thread: on
   ```
 
-Optionally, you can specify an IP address in order to display only that particular neighbor. In this mode, you can optionally specify whether you want to display all routes advertised to the specified neighbor, all routes received from the specified neighbor or all routes (received and accepted) from the specified neighbor.
+Optionally, you can specify an IPv4 address or configured interface name to display only that particular neighbor. In this mode, you can optionally specify whether you want to display all routes advertised to the specified neighbor, all routes received from the specified neighbor or all routes (received and accepted) from the specified neighbor.
 
 - Example:
   ```
-  admin@sonic:~$ show bgp neighbors 10.0.0.57
+  admin@sonic:~$ show ip bgp neighbors 10.0.0.57
 
-  admin@sonic:~$ show bgp neighbors 10.0.0.57 advertised-routes
+  admin@sonic:~$ show ip bgp neighbors 10.0.0.57 advertised-routes
 
-  admin@sonic:~$ show bgp neighbors 10.0.0.57 received-routes
+  admin@sonic:~$ show ip bgp neighbors 10.0.0.57 received-routes
 
-  admin@sonic:~$ show bgp neighbors 10.0.0.57 routes
+  admin@sonic:~$ show ip bgp neighbors 10.0.0.57 routes
   ```
-
-  Click [here](#Quagga-BGP-Show-Commands) to see the example for "show ip bgp neighbors" for Quagga.
 
 **show ip bgp network [[<ipv4-address>|<ipv4-prefix>] [(bestpath | multipath | longer-prefixes | json)]]**
 
@@ -3316,26 +2989,19 @@ This command displays all the details of IPv4 Border Gateway Protocol (BGP) pref
   admin@sonic:~$ show ip bgp network 10.1.0.32/32 longer-prefixes
   ```
 
-**show bgp ipv6 summary (Versions >= 201904 using default FRR routing stack)**
-
-**show ipv6 bgp summary (Versions <= 201811 using Quagga routing stack)**
+**show ipv6 bgp summary**
 
 This command displays the summary of all IPv6 bgp neighbors that are configured and the corresponding states.
 
 - Usage:
 
-  *Versions >= 201904 using default FRR routing stack*
-  ```
-  show bgp ipv6 summary
-  ```
-  *Versions <= 201811 using Quagga routing stack*
   ```
   show ipv6 bgp summary
   ```
 
 - Example:
   ```
-  admin@sonic:~$ show bgp ipv6 summary
+  admin@sonic:~$ show ipv6 bgp summary
   BGP router identifier 10.1.0.32, local AS number 65100 vrf-id 0
   BGP table version 12803
   RIB entries 12805, using 2001 KiB of memory
@@ -3350,38 +3016,33 @@ This command displays the summary of all IPv6 bgp neighbors that are configured 
 
   Total number of neighbors 4
   ```
-  Click [here](#Quagga-BGP-Show-Commands) to see the example for "show ipv6 bgp summary" for Quagga.
+**show ipv6 bgp neighbors**
 
-
-
-**show bgp ipv6 neighbors (Versions >= 201904 using default FRR routing stack)**
-
-**show ipv6 bgp neighbors (Versions <= 201811 using Quagga routing stack)**
-
-This command displays all the details of one particular IPv6 Border Gateway Protocol (BGP) neighbor. Option is also available to display only the advertised routes, or the received routes, or all routes.
+This command displays IPv6 BGP neighbor information. A neighbor can be selected by IPv6 address or by the case-sensitive configured interface name of an unnumbered neighbor. Options are available to display advertised routes, received routes, or routes. The interface must be a configured BGP neighbor; arbitrary interface names are not accepted.
 
 
 - Usage:
 
-  *Versions >= 201904 using default FRR routing stack*
   ```
-  show bgp ipv6 neighbors [<ipv6-address> [(advertised-routes | received-routes | routes)]]
-  ```
-  *Versions <= 201811 using Quagga routing stack*
-  ```
-  show ipv6 bgp neighbors [<ipv6-address> [(advertised-routes | received-routes | routes)]]
+  show ipv6 bgp neighbors [(<ipv6-address> | <interface-name>) [advertised-routes | received-routes | routes]]
   ```
 
 - Example:
   ```
-  admin@sonic:~$ show bgp ipv6 neighbors fc00::72 advertised-routes
+  admin@sonic:~$ show ipv6 bgp neighbors fc00::72 advertised-routes
 
-  admin@sonic:~$ show bgp ipv6 neighbors fc00::72 received-routes
+  admin@sonic:~$ show ipv6 bgp neighbors fc00::72 received-routes
 
-  admin@sonic:~$ show bgp ipv6 neighbors fc00::72 routes
+  admin@sonic:~$ show ipv6 bgp neighbors fc00::72 routes
   ```
-  Click [here](#Quagga-BGP-Show-Commands) to see the example for "show ip bgp summary" for Quagga.
 
+Interface-based examples:
+
+```
+show ipv6 bgp neighbors Ethernet16
+show ipv6 bgp neighbors Ethernet16 advertised-routes
+show ipv6 bgp vrf Vrf-red neighbors Ethernet16 routes
+```
 
 **show ipv6 bgp network [[<ipv6-address>|<ipv6-prefix>] [(bestpath | multipath | longer-prefixes | json)]]
 
@@ -3574,11 +3235,11 @@ When the session is shutdown using this command, BGP state in "show ip bgp summa
 
 **config bgp shutdown neighbor**
 
-This command is to shut down a BGP session with a neighbor by that neighbor's IP address or hostname
+This command shuts down a BGP session by the neighbor's IP address, interface name (for an unnumbered neighbor), or hostname. The dedicated interface lookup is case-sensitive and checks both the neighbor key and the corresponding `INTERFACE`, `PORTCHANNEL_INTERFACE`, `VLAN_INTERFACE`, or `VLAN_SUB_INTERFACE` table. If it does not match, the existing lowercase neighbor-key and hostname lookups are retained. Hostname lookup still applies to all neighbors with that name.
 
 - Usage:
   ```
-  sudo config bgp shutdown neighbor (<ip_address> | <hostname>)
+  sudo config bgp shutdown neighbor (<ip_address> | <interface_name> | <hostname>)
   ```
 
 - Examples:
@@ -3587,6 +3248,9 @@ This command is to shut down a BGP session with a neighbor by that neighbor's IP
   ```
   ```
   admin@sonic:~$ sudo config bgp shutdown neighbor SONIC02SPINE
+  ```
+  ```
+  admin@sonic:~$ sudo config bgp shutdown neighbor Ethernet16
   ```
 
 
@@ -3607,11 +3271,11 @@ This command is used to start up all the IPv4 & IPv6 BGP neighbors
 
 **config bgp startup neighbor**
 
-This command is used to start up the particular IPv4 or IPv6 BGP neighbor using either the IP address or hostname.
+This command starts up a BGP session by the neighbor's IP address, interface name (for an unnumbered neighbor), or hostname. The dedicated interface lookup is case-sensitive and checks both the neighbor key and the corresponding `INTERFACE`, `PORTCHANNEL_INTERFACE`, `VLAN_INTERFACE`, or `VLAN_SUB_INTERFACE` table. If it does not match, the existing lowercase neighbor-key and hostname lookups are retained. Hostname lookup still applies to all neighbors with that name.
 
 - Usage:
   ```
-  config bgp startup neighbor (<ip-address> | <hostname>)
+  config bgp startup neighbor (<ip-address> | <interface_name> | <hostname>)
   ```
 
 - Examples:
@@ -3621,11 +3285,14 @@ This command is used to start up the particular IPv4 or IPv6 BGP neighbor using 
   ```
   admin@sonic:~$ sudo config bgp startup neighbor SONIC02SPINE
   ```
+  ```
+  admin@sonic:~$ sudo config bgp startup neighbor Ethernet16
+  ```
 
 
 **config bgp remove neighbor**
 
-This command is used to remove particular IPv4 or IPv6 BGP neighbor configuration using either the IP address or hostname.
+This command is used to remove particular BGP neighbor configuration using the IP address, interface name (for an unnumbered neighbor), or hostname.
 
 - Usage:
   ```
@@ -3641,6 +3308,9 @@ This command is used to remove particular IPv4 or IPv6 BGP neighbor configuratio
   ```
   ```
   admin@sonic:~$ sudo config bgp remove neighbor SONIC02SPINE
+  ```
+  ```
+  admin@sonic:~$ sudo config bgp remove neighbor Ethernet16
   ```
 
 **config suppress-fib-pending**
@@ -3937,6 +3607,121 @@ Optionally, you can clear with a remote device name by specifying the `-d` or `-
   admin@sonic:~$ sonic-clear --devicename switch1
   ```
 
+### Console mirror commands
+
+The `consutil mirror` commands manage console traffic recording sessions without
+interrupting an active interactive console connection. Starting, stopping,
+updating, and showing mirror sessions require root privileges.
+
+By default, `<target>` is interpreted as a console line number. Specify `-d` or
+`--devicename` to interpret it as the configured remote device name instead.
+
+**consutil mirror start**
+
+This command starts a mirror recording session for a console line. Only one
+mirror session can be active for a line at a time.
+
+- Usage:
+  ```
+  consutil mirror start <target> [-d|--devicename] [--direction {rx|tx|both}] [--timeout <duration>] [--max-file-size <MB>]
+  ```
+
+The recording direction defaults to `both`. The timeout must be a positive
+integer followed by `s`, `m`, `h`, or `d` and defaults to `24h`. The maximum
+file size is a positive integer in MB and defaults to `64`; when the limit is
+reached, recording continues in a new part file.
+
+- Example:
+  ```
+  admin@sonic:~$ sudo consutil mirror start 1 --direction both
+  Started mirror on line [1]
+  Recording file: /var/log/sonic/console-mirror/line1/console-mirror-line1-both-20260613T141200Z-part0001.log
+  Auto-stop timeout: 24h
+  Remaining: 24h
+  ```
+
+The target can also be selected by remote device name, and the recording
+timeout and part size can be overridden:
+
+- Example:
+  ```
+  admin@sonic:~$ sudo consutil mirror start switch1 --devicename --direction rx --timeout 2h --max-file-size 128
+  Started mirror on line [1]
+  Recording file: /var/log/sonic/console-mirror/line1/console-mirror-line1-rx-20260613T141200Z-part0001.log
+  Auto-stop timeout: 2h
+  Remaining: 2h
+  ```
+
+**consutil mirror stop**
+
+This command stops an active mirror session. By default, all recording part
+files are retained.
+
+- Usage:
+  ```
+  consutil mirror stop <target> [-d|--devicename] [-a|--archive]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo consutil mirror stop 1
+  Stopped mirror on line [1]
+  Recording files retained with prefix:
+  /var/log/sonic/console-mirror/line1/console-mirror-line1-both-20260613T141200Z
+  ```
+
+Specify `-a` or `--archive` to package all part files into a ZIP archive. Source
+log files are removed only after packaging completes successfully. After the
+initial packaging response, the CLI waits up to 10 minutes for the final
+response.
+
+- Example:
+  ```
+  admin@sonic:~$ sudo consutil mirror stop 1 --archive
+  Stopped mirror on line [1]; packaging recording
+  Expected archive: /var/log/sonic/console-mirror/line1/console-mirror-line1-both-20260613T141200Z.zip
+  Waiting for packaging to complete...
+
+  Recording archive: /var/log/sonic/console-mirror/line1/console-mirror-line1-both-20260613T141200Z.zip
+  ```
+
+**consutil mirror timeout**
+
+This command replaces the timeout of an active mirror session. The remaining
+time is reset from the moment the command is processed.
+
+- Usage:
+  ```
+  consutil mirror timeout <target> <duration> [-d|--devicename]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo consutil mirror timeout 1 2h
+  Updated mirror timeout on line [1]
+  Timeout: 2h
+  Remaining: 2h
+  ```
+
+**consutil mirror show**
+
+This command displays the mirror status for one console line. If `<target>` is
+omitted, it displays the status of all configured console lines.
+
+- Usage:
+  ```
+  consutil mirror show [<target>] [-d|--devicename]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo consutil mirror show
+    Line  State    Start Time            Direction    Timeout    Remaining    File
+  ------  -------  --------------------  -----------  ---------  -----------  -------------------------------------------------------------------------------------------
+       1  active   2026-06-13T14:12:00Z  both         24h        12h15m       /var/log/sonic/console-mirror/line1/console-mirror-line1-both-20260613T141200Z-part0001.log
+       2  idle     -                     -            -          -            -
+  ```
+
 Go Back To [Beginning of the document](#) or [Beginning of this section](#console)
 
 ### DPU serial console utility
@@ -4130,9 +3915,18 @@ The sfputil command shows the current major and minor versions of active/inactiv
   Inactive Firmware: 0.3.5
   ```
 
+**sfputil firmware show**
+
+Alias of `sfputil show fwversion`. Usage and output are identical to `sfputil show fwversion` above.
+
+- Usage:
+  ```
+  sfputil firmware show PORT_NAME
+  ```
+
 ### CMIS firmware upgrade commands
 
-The sfputil commands are used to download/upgrade firmware on transciver modules. The download/upgrade actually happens using set of CMIS CDB commands. The module may replace the exisiting image or copy into the inactive bank of the module. The host issues a download complete CDB command when the entire firmware image has been written to LPL or EPL pages. Each steps can be verified using the 'sfputil show fwversion PORT_NAME'
+The sfputil commands are used to download/upgrade firmware on transciver modules. The download/upgrade actually happens using set of CMIS CDB commands. The module may replace the exisiting image or copy into the inactive bank of the module. The host issues a download complete CDB command when the entire firmware image has been written to LPL or EPL pages. Each steps can be verified using `sfputil show fwversion PORT_NAME` (or its alias `sfputil firmware show PORT_NAME`).
 
 **sfputil firmware download**
 
@@ -5861,6 +5655,7 @@ Shows the config of given feature or all if no feature is given. The "fallback" 
   bgp             enabled   enabled        local
   database        enabled   disabled       local
   dhcp_relay      enabled   enabled        kube
+  gnmi            enabled   enabled        kube
   lldp            enabled   enabled        kube     true
   mgmt-framework  enabled   enabled        local
   nat             disabled  enabled        local
@@ -5871,7 +5666,6 @@ Shows the config of given feature or all if no feature is given. The "fallback" 
   swss            enabled   enabled        local
   syncd           enabled   enabled        local
   teamd           enabled   enabled        local
-  telemetry       enabled   enabled        kube
   ```
 
 **show feature status**
@@ -5892,6 +5686,7 @@ The subset of features are configurable for remote management and only those rep
   bgp             enabled   enabled        up                                                                     local       local           none
   database        enabled   disabled                                                                              local
   dhcp_relay      enabled   enabled        up             2020-11-15 18:21:09  249e70102f55   20201230.100        kube        local
+  gnmi            enabled   enabled        down           2020-11-15 18:24:59                 20201230.100        kube        none
   lldp            enabled   enabled        up             2020-11-15 18:21:09  779c2d55ee12   20201230.100        kube        local
   mgmt-framework  enabled   enabled        up                                                                     local       local           none
   nat             disabled  enabled                                                                               local
@@ -5902,7 +5697,6 @@ The subset of features are configurable for remote management and only those rep
   swss            enabled   enabled        up                                                                     local       local           none
   syncd           enabled   enabled        up                                                                     local       local           none
   teamd           enabled   enabled        up                                                                     local       local           none
-  telemetry       enabled   enabled        down           2020-11-15 18:24:59                 20201230.100        kube        none
   ```
 
 **config feature owner**
@@ -5946,6 +5740,7 @@ This command will display the status of auto-restart for feature container.
   bgp         enabled
   database    always_enabled
   dhcp_relay  enabled
+  gnmi        enabled
   lldp        enabled
   pmon        enabled
   radv        enabled
@@ -5953,7 +5748,6 @@ This command will display the status of auto-restart for feature container.
   swss        enabled
   syncd       enabled
   teamd       enabled
-  telemetry   enabled
   ```
 
 Optionally, you can specify a feature name in order to display
@@ -6261,7 +6055,7 @@ This command displays information about the gearbox phy interface lanes, speeds 
 
 - Usage:
   ```
-  show gearbox interfaces status
+  show gearbox [-n <namespace>] interfaces status
   ```
 
 - Example:
@@ -6282,7 +6076,7 @@ This command displays basic information about the gearbox phys configured on the
 
 - Usage:
   ```
-  show gearbox phys status
+  show gearbox [-n <namespace>] phys status
   ```
 
 - Example:
@@ -6299,9 +6093,16 @@ This command displays basic information about the gearbox phys configured on the
 
 This command displays FEC statistics for gearbox interfaces from the GB_COUNTERS_DB. Statistics are shown separately for each port's system side and line side. An optional port name argument filters output to a single port.
 
+`sonic-clear counters` saves a baseline for both sides of each gearbox port.
+`FEC_CORR`, `FEC_UNCORR`, and `FEC_SYMBOL_ERR` show counts since the same user's
+last clear. `FEC_MAX_T` is derived from histogram bins that counted codewords
+since that clear, when histogram data is available. `FEC_PRE_BER_MAX` restarts
+from the next polling interval; the current `FEC_PRE_BER` and `FEC_POST_BER`
+rates are unaffected.
+
 - Usage:
   ```
-  show gearbox interfaces fec-stats [<port_name>]
+  show gearbox [-n <namespace>] interfaces fec-stats [<port_name>]
   ```
 
 - Example (all ports):
@@ -6334,9 +6135,12 @@ This command displays FEC statistics for gearbox interfaces from the GB_COUNTERS
 
 This command displays the FEC codeword error histogram for gearbox interfaces. Histogram bins (BIN0–BIN15) count codewords with a given number of symbol errors. An optional port name argument filters output to a single port.
 
+The histogram shows codewords since the same user's last `sonic-clear counters`.
+Before a baseline is saved, it displays the cumulative counters.
+
 - Usage:
   ```
-  show gearbox interfaces fec-histogram [<port_name>]
+  show gearbox [-n <namespace>] interfaces fec-histogram [<port_name>]
   ```
 
 - Example (single port):
@@ -6872,6 +6676,7 @@ Subsequent pages explain each of these commands in detail.
   switchport   Show Interface switchport information
   tpid         Show Interface tpid information
   transceiver  Show SFP Transceiver information
+  label-port   Show label-port mapping information
   ```
 
 **show interfaces autoneg**
@@ -6959,7 +6764,7 @@ Optional argument "-p" specify a period (in seconds) with which to gather counte
   show interfaces counters errors
   show interfaces counters rates
   show interfaces counters rif [-p|--period <period>] [-i <interface_name>]
-  show interfaces counters fec-histogram [-i <interface_name>]
+  show interfaces counters fec-histogram <interface_name>
   show interfaces counters fec-stats
   show interfaces counters detailed <interface_name>
   show interfaces counters trim [interface_name] [-p|--period <sec>] [-j|--json]
@@ -7122,11 +6927,33 @@ The "detailed" subcommand is used to display more detailed interface counters. A
     Time Since Counters Last Cleared............... None
   ```
 
+- NOTE: "Overruns Received" counts packets the port dropped on ingress because no buffer was available (`SAI_PORT_STAT_IN_DROPPED_PKTS`). It is polled by the `PORT_BUFFER_DROP` flex counter group, every 60 seconds by default (see `counterpoll port-buffer-drop`), so it can lag behind the other counters. It shows N/A on platforms that don't support this counter.
+
 - NOTE: Interface counters can be cleared by the user with the following command:
 
   ```
   admin@sonic:~$ sonic-clear counters
   ```
+
+  On multi-ASIC platforms, this clears interface counters, FEC histogram
+  baselines, and FEC_PRE_BER_MAX on all ASICs, including internal ports.
+  Use `-n` or `--namespace` to clear only one ASIC:
+
+  ```
+  admin@sonic:~$ sonic-clear counters --namespace asic0
+  ```
+
+  A namespace-specific clear preserves the counter baselines and FEC_PRE_BER_MAX
+  for other ASICs. The displayed last cached time records the most
+  recent clear operation in the shared cache.
+
+  This also saves separate system-side and line-side gearbox FEC baselines for
+  `show gearbox ... interfaces fec-stats` and `fec-histogram`, and resets
+  `FEC_PRE_BER_MAX` in GB_COUNTERS_DB for the selected ASICs. Cumulative hardware
+  and Redis counters continue counting. Display baselines are per user; the
+  running maximum reset affects all users. Gearbox baselines use the latest
+  published counters, so errors not yet published at clear time can appear
+  after the next polling update.
 
 - NOTE: Layer 3 interface counters can be cleared by the user with the following command:
 
@@ -7141,26 +6968,28 @@ In a FEC histogram, "bins" represent ranges of errors or specific categories of 
 
 - Example:
   ```
-  admin@str-s6000-acs-11:/usr/bin$ show interface counters fec-histogram -i <PORT>
-  Symbol Errors Per Codeword  Codewords
-  --------------------------  ---------
-  BIN0:                       1000000
-  BIN1:                       900000
-  BIN2:                       800000
-  BIN3:                       700000
-  BIN4:                       600000
-  BIN5:                       500000
-  BIN6:                       400000
-  BIN7:                       300000
-  BIN8:                       0
-  BIN9:                       0
-  BIN10:                      0
-  BIN11:                      0
-  BIN12:                      0
-  BIN13:                      0
-  BIN14:                      0
-  BIN15:                      0
+  admin@str-s6000-acs-11:/usr/bin$ show interfaces counters fec-histogram Ethernet0
+  Symbol Errors Per Codeword      Codewords
+  ----------------------------  -----------
+  BIN0                              1000000
+  BIN1                               900000
+  BIN2                               800000
+  BIN3                               700000
+  BIN4                               600000
+  BIN5                               500000
+  BIN6                               400000
+  BIN7                               300000
+  BIN8                                    0
+  BIN9                                    0
+  BIN10                                   0
+  BIN11                                   0
+  BIN12                                   0
+  BIN13                                   0
+  BIN14                                   0
+  BIN15                                   0
   ```
+
+  After `sonic-clear counters`, the codewords are shown relative to the time of the clear, and the output is preceded by a `Last cached time was ...` line.
 
 The "fec-stats" subcommand is used to disply the interface fec related statistic.
 
@@ -7175,6 +7004,12 @@ The "fec-stats" subcommand is used to disply the interface fec related statistic
   ```
 
   FEC_MAX_T - Is the maximum NON-ZERO FEC histogram BIN (starting from Bin0). -1 indicates the value is invalid (For eg during link down)
+
+- NOTE: `sonic-clear counters` affects the FEC statistics as follows:
+  - FEC_CORR, FEC_UNCORR and FEC_SYMBOL_ERR are shown relative to the time of the clear, like the other interface counters.
+  - FEC_MAX_T is computed from the FEC histogram BINs that counted codewords since the clear (-1 if none did). With `-p <period>` it is computed over the period instead.
+  - FEC_PRE_BER_MAX is a running maximum, so it is reset in COUNTERS_DB and starts tracking again from the next polling interval. Like `sonic-clear ... watermark`, this reset is global and is seen by all users. It is not reset when counters are saved under a tag (`portstat -c -t <tag>`).
+  - FEC_PRE_BER, FEC_POST_BER, FLR(O) and FLR(P) are computed over the most recent polling interval and are not affected.
 
 For debugging link related issues where you need to clear the FEC histogram and monitor the link again, use the following command
 
@@ -7196,13 +7031,27 @@ For debugging link related issues where you need to clear the FEC histogram and 
   ```
   root@sonic:~# portstat -fh -i Ethernet504
   Last cached time was 2025-10-02T16:43:57.934081
-        IFACE         BIN0    BIN1    BIN2    BIN3    BIN4    BIN5    BIN6    BIN7    BIN8    BIN9    BIN10    BIN11    BIN12    BIN13    BIN14    BIN15
-  -----------  -----------  ------  ------  ------  ------  ------  ------  ------  ------  ------  -------  -------  -------  -------  -------  -------
-  Ethernet504  624,891,017  13,331     172       0       0       0       0       0       0       0        0        0        0        0        0        0
-  root@str-7060x6-c09-u25:~#
-  ``` 
+  Symbol Errors Per Codeword      Codewords
+  ----------------------------  -----------
+  BIN0                            624891017
+  BIN1                                13331
+  BIN2                                  172
+  BIN3                                    0
+  BIN4                                    0
+  BIN5                                    0
+  BIN6                                    0
+  BIN7                                    0
+  BIN8                                    0
+  BIN9                                    0
+  BIN10                                   0
+  BIN11                                   0
+  BIN12                                   0
+  BIN13                                   0
+  BIN14                                   0
+  BIN15                                   0
+  ```
 
-  To clear the FEC histogram use `portstat -c`. NOTE: This will clear all counters. 
+  To clear the FEC histogram use `sonic-clear counters` (or `portstat -c`). NOTE: This will clear all interface counters.
 
 The "trim" subcommand is used to display the interface packet trimming related statistic.
 
@@ -7668,8 +7517,19 @@ This command displays some more fields such as Lanes, Speed, MTU, Type, Asymmetr
 
 - Usage:
   ```
-  show interfaces status [<interface_name>]
+  show interfaces status [<interface_name>] [-l <location>]
   ```
+
+On a chassis-packet supervisor, the default frontend view displays line-card
+interfaces using the normal display filtering. Use `-d all` to include the
+supervisor's internal interfaces. Use `-l SUPERVISOR` or the matching
+`-l SUPERVISOR<n>` name to select the local supervisor, `-l LINE-CARD<n>` for
+one line card, or `-l all` for all chassis locations. A numbered supervisor
+location that does not match the local supervisor is rejected.
+Aggregate output labels each section with its chassis location. When internal
+interfaces are filtered from a supervisor view, the command prints a reminder
+to use `-d all`. Other supervisor and non-supervisor platforms retain their
+existing behavior.
 
 - Example (show interface status of all interfaces):
   ```
@@ -7752,6 +7612,93 @@ is command.
 **show interfaces transceiver**
 
 This command is already explained [here](#Transceivers)
+
+**show interfaces label-port status**
+
+This command displays a standardized mapping of front-panel label ports to SONiC interface names, their lanes, and operational status under the current breakout configuration. Each table cell shows the mapped interface name and status for the corresponding lane (for example, `Ethernet0(UP)`). On multi-ASIC systems, the interface name also includes the ASIC namespace (for example, `Ethernet0|asic0(UP)`).
+
+The purpose of this command is to correlate the fibers of a passive connector (such as MPO or MMC) with the SONiC ports wired through that connector, and to report the status of each one. In this context a label port identifies the panel position where such a connector is plugged in, and its lanes are the fibers inside it. Each lane column corresponds to a fiber of the connector, so the table tells which interface a given fiber carries, and the operational status of the port.
+
+- Usage:
+  ```
+  show interfaces label-port status
+  ```
+
+- Example (single-ASIC, 2 x 4x breakout):
+  ```
+  admin@sonic:~$ show interfaces label-port status
+  +--------------+-----------------+-----------------+-----------------+-----------------+
+  |   Label Port | Lane 1          | Lane 2          | Lane 3          | Lane 4          |
+  +==============+=================+=================+=================+=================+
+  |            1 | Ethernet0(UP)   | Ethernet0(UP)   | Ethernet0(UP)   | Ethernet0(UP)   |
+  |            2 | Ethernet4(UP)   | Ethernet4(UP)   | Ethernet4(UP)   | Ethernet4(UP)   |
+  |            3 | Ethernet8(UP)   | Ethernet8(UP)   | Ethernet8(UP)   | Ethernet8(UP)   |
+  |          ... | ...             | ...             | ...             | ...             |
+  |          128 | Ethernet508(UP) | Ethernet508(UP) | Ethernet508(DOWN) | Ethernet508(UP) |
+  +--------------+-----------------+-----------------+-----------------+-----------------+
+  ```
+
+- Example (single-ASIC, 4 x 2x breakout):
+  ```
+  admin@sonic:~$ show interfaces label-port status
+  +--------------+-----------------+-----------------+------------------+------------------+
+  |   Label Port | Lane 1          | Lane 2          | Lane 3           | Lane 4           |
+  +==============+=================+=================+==================+==================+
+  |            1 | Ethernet0(UP)   | Ethernet0(UP)   | Ethernet2(UP)    | Ethernet2(UP)    |
+  |            2 | Ethernet4(UP)   | Ethernet4(UP)   | Ethernet6(UP)    | Ethernet6(UP)    |
+  |            3 | Ethernet8(UP)   | Ethernet8(UP)   | Ethernet10(UP)   | Ethernet10(UP)   |
+  |          ... | ...             | ...             | ...              | ...              |
+  |          128 | Ethernet508(UP) | Ethernet508(UP) | Ethernet510(DOWN) | Ethernet510(UP)   |
+  +--------------+-----------------+-----------------+------------------+------------------+
+  ```
+
+- Example (multi-ASIC):
+  ```
+  admin@sonic:~$ show interfaces label-port status
+  +--------------+---------------------+-----------------------+------------------------+------------------------+
+  |   Label Port | Lane 1              | Lane 2                | Lane 3                 | Lane 4                 |
+  +==============+=====================+=======================+========================+========================+
+  |            1 | Ethernet0|asic0(UP) | Ethernet512|asic1(UP) | Ethernet1024|asic2(UP) | Ethernet1536|asic3(UP) |
+  |            2 | Ethernet1|asic0(UP) | Ethernet513|asic1(UP) | Ethernet1025|asic2(UP) | Ethernet1537|asic3(UP) |
+  |            3 | Ethernet2|asic0(UP) | Ethernet514|asic1(UP) | Ethernet1026|asic2(UP) | Ethernet1538|asic3(UP) |
+  |          ... | ...                 | ...                   | ...                    | ...                    |
+  |          512 | Ethernet511|asic0(UP) | Ethernet1023|asic1(UP) | Ethernet1535|asic2(DOWN) | Ethernet2047|asic3(UP) |
+  +--------------+---------------------+-----------------------+------------------------+------------------------+
+  ```
+
+- Platform requirements (`platform.json`):
+
+  All supported platforms must define `label_port_lanes_mapping`:
+
+  - **Key**: label-port identifier (string), for example `"1"`, `"2"`.
+  - **Value**: list of global lane numbers (strings), for example `["0", "1", "2", "3"]`.
+
+  Multi-ASIC platforms must also define `number_of_lanes_per_asic`. This value is used to compute global lane offsets:
+
+  `global_lane = local_lane + (asic_index x number_of_lanes_per_asic)`
+
+  Single-ASIC example:
+  ```json
+  "label_port_lanes_mapping": {
+     "1": ["0", "1", "2", "3"],
+     "2": ["4", "5", "6", "7"],
+     ...
+     "127": ["504", "505", "506", "507"],
+     "128": ["508", "509", "510", "511"]
+  }
+  ```
+
+  Multi-ASIC example:
+  ```json
+  "number_of_lanes_per_asic": "512",
+  "label_port_lanes_mapping": {
+     "1": ["0", "512", "1024", "1536"],
+     "2": ["1", "513", "1025", "1537"],
+     ...
+     "511": ["510", "1022", "1534", "2046"],
+     "512": ["511", "1023", "1535", "2047"]
+  }
+  ```
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#interfaces)
 
@@ -8598,7 +8545,7 @@ The type of interfaces include the following.
 #### show ip protocol
 
 This command displays the route-map that is configured for the routing protocol.
-Refer the routing stack [Quagga Command Reference](https://www.nongnu.org/quagga/docs/quagga.pdf) or [FRR Command Reference](https://buildmedia.readthedocs.org/media/pdf/frrouting/latest/frrouting.pdf) to know more about this command.
+See the [FRR Command Reference](https://buildmedia.readthedocs.org/media/pdf/frrouting/latest/frrouting.pdf) for more information about this command.
 
 - Usage:
   ```
@@ -8738,7 +8685,7 @@ The type of interfaces include the following.
 **show ipv6 protocol**
 
 This command displays the route-map that is configured for the IPv6 routing protocol.
-Refer the routing stack [Quagga Command Reference](https://www.nongnu.org/quagga/docs/quagga.pdf) or [FRR Command Reference](https://buildmedia.readthedocs.org/media/pdf/frrouting/latest/frrouting.pdf) to know more about this command.
+See the [FRR Command Reference](https://buildmedia.readthedocs.org/media/pdf/frrouting/latest/frrouting.pdf) for more information about this command.
 
 
 - Usage:
@@ -10385,13 +10332,13 @@ This command displays all the mirror sessions that are configured.
   ```
   admin@sonic:~$ show mirror_session
   ERSPAN Sessions
-  Name       Status    SRC IP     DST IP    GRE    DSCP    TTL    Queue    Policer    Monitor Port    SRC Port    Direction
-  ------     --------  --------   --------  -----  ------  -----  -------  ---------  --------------  ----------  -----------
+  Name       Status    SRC IP     DST IP    GRE    DSCP    TTL    Queue    Monitor Port    SRC Port    Direction    Label    Policer
+  ---------  --------  ---------  --------  -----  ------  -----  -------  --------------  ----------  -----------  -------  ---------
   everflow0  active    10.1.0.32  10.0.0.7
 
   SPAN Sessions
-  Name    Status    DST Port    SRC Port       Direction
-  ------  --------  ----------  -------------  -----------
+  Name    Status    DST Port    SRC Port       Direction    Queue    Label    Policer
+  ------  --------  ----------  -------------  -----------  -------  -------  ---------
   port0   active    Ethernet0   PortChannel10  rx
   ```
 
@@ -10403,6 +10350,7 @@ This command is used to add or remove mirroring sessions. Mirror session is iden
 This command supports configuring both SPAN/ERSPAN sessions.
 In SPAN user can configure mirroring of list of source ports/LAG to destination port in ingress/egress/both directions.
 In ERSPAN user can configure mirroring of list of source ports/LAG to a destination IP.
+The ERSPAN tunnel endpoints must be two IPv4 addresses or two IPv6 addresses. Specify host addresses without a prefix length or zone identifier.
 Both SPAN/ERSPAN support ACL based mirroring and can be used in ACL configurations.
 
 While adding a new ERSPAN session, users need to configure the following fields that are used while forwarding the mirrored packets.
@@ -10416,42 +10364,49 @@ While adding a new ERSPAN session, users need to configure the following fields 
 7) optional - Policer which will be used to control the rate at which frames are mirrored.
 8) optional - List of source ports which can have both Ethernet and LAG ports.
 9) optional - Direction - Mirror session direction when configured along with Source port. (Supported rx/tx/both. default direction is both)
-10) optional - Sample rate for sampled mirroring. N means mirror 1-in-N packets. When not specified (or set to 0), full mirroring is used. Valid values: 0 or 2..4294967295 (uint32 max).
-11) optional - Truncate size in bytes for mirrored packets. When not specified (or set to 0), no truncation is applied. Valid values: 0 or 64..9216.
+10) optional - Stable mirror-session label used across warm reboot. Valid values contain 1 to 31 letters, digits, underscores, or hyphens. The option is rejected unless STATE_DB `SWITCH_CAPABILITY|switch` `MIRROR_SESSION_LABEL_CAPABLE` is `true`.
+
+Configure sampling rate and optional truncation using `config mirror_session sample add`.
+These settings are stored in `PORT_MIRROR_SAMPLE`, separately from the ERSPAN export session.
 
 - Usage:
   ```
-  config mirror_session erspan add <session_name> <src_ip> <dst_ip> <dscp> <ttl> [gre_type] [queue] [policer <policer_name>] [source-port-list] [direction] [--sample_rate <value>] [--truncate_size <value>]
+  config mirror_session erspan add <session_name> <src_ip> <dst_ip> <dscp> <ttl> [gre_type] [queue] [source-port-list] [direction] [--label <label>] [--policer <policer_name>]
   ```
 
   The following command is also supported to be backward compatible.
   This command will be deprecated in future releases.
   ```
-  config mirror_session add <session_name> <src_ip> <dst_ip> <dscp> <ttl> [gre_type] [queue]
+  config mirror_session add <session_name> <src_ip> <dst_ip> <dscp> <ttl> [gre_type] [queue] [--label <label>] [--policer <policer_name>]
   ```
 
 - Example:
   ```
   root@T1-2:~# config mirror_session add mrr_legacy 1.2.3.4 20.21.22.23 8 100 0x6558 0
   root@T1-2:~# show mirror_session
-  Name         Status    SRC IP     DST IP       GRE     DSCP    TTL    Queue    Policer    Monitor Port    SRC Port    Direction
-  ---------    --------  --------   -----------  ------  ------  -----  -------  ---------  --------------  ----------  -----------
-  mrr_legacy   inactive  1.2.3.4    20.21.22.23  0x6558  8       100    0
+  Name        Status    SRC IP    DST IP       GRE       DSCP    TTL    Queue  Monitor Port    SRC Port    Direction    Label    Policer
+  ----------  --------  --------  -----------  ------  ------  -----  -------  --------------  ----------  -----------  -------  ---------
+  mrr_legacy  inactive  1.2.3.4   20.21.22.23  0x6558       8    100        0
 
 
-  root@T1-2:~# config mirror_session erspan add mrr_abcd 1.2.3.4 20.21.22.23 8 100 0x6558 0
+  root@T1-2:~# config mirror_session erspan add mrr_abcd 1.2.3.4 20.21.22.23 8 100 0x6558 0 --label erspan_label
   root@T1-2:~# show mirror_session
-  Name       Status    SRC IP     DST IP       GRE     DSCP    TTL    Queue    Policer    Monitor Port    SRC Port    Direction
-  ---------  --------  --------   -----------  ------  ------  -----  -------  ---------  --------------  ----------  -----------
-  mrr_abcd   inactive  1.2.3.4    20.21.22.23  0x6558  8       100    0
+  Name      Status    SRC IP    DST IP       GRE       DSCP    TTL    Queue  Monitor Port    SRC Port    Direction    Label         Policer
+  --------  --------  --------  -----------  ------  ------  -----  -------  --------------  ----------  -----------  ------------  ---------
+  mrr_abcd  inactive  1.2.3.4   20.21.22.23  0x6558       8    100        0                                           erspan_label
   root@T1-2:~#
 
   root@T1-2:~# config mirror_session erspan add mrr_port 1.2.3.4 20.21.22.23 8 100 0x6558 0 Ethernet0
   root@T1-2:~# show mirror_session
-  Name       Status    SRC IP     DST IP       GRE     DSCP    TTL    Queue    Policer    Monitor Port    SRC Port    Direction
-  ---------  --------  --------   -----------  ------  ------  -----  -------  ---------  --------------  ----------  -----------
-  mrr_port   inactive  1.2.3.4    20.21.22.23  0x6558  8       100    0                                   Ethernet0   both
+  Name      Status    SRC IP    DST IP       GRE       DSCP    TTL    Queue  Monitor Port    SRC Port    Direction    Label    Policer
+  --------  --------  --------  -----------  ------  ------  -----  -------  --------------  ----------  -----------  -------  ---------
+  mrr_port  inactive  1.2.3.4   20.21.22.23  0x6558       8    100        0                  Ethernet0   both
   root@T1-2:~#
+  ```
+
+  Example with IPv6 tunnel endpoints:
+  ```
+  config mirror_session erspan add mrr_v6 2001:db8::1 2001:db8::2 8 64 0x8949
   ```
 
 While adding a new SPAN session, users need to configure the following fields that are used while forwarding the mirrored packets.
@@ -10460,21 +10415,178 @@ While adding a new SPAN session, users need to configure the following fields th
 3) optional - Direction - Mirror session direction when configured along with Source port. (Supported rx/tx/both. default direction is both)
 4) optional - Queue in which packets shall be sent out of the device. Valid values 0 to 7 for most of the devices. Users need to know their device and the number of queues supported in that device.
 5) optional - Policer which will be used to control the rate at which frames are mirrored.
+6) optional - Stable mirror-session label used across warm reboot. Valid values contain 1 to 31 letters, digits, underscores, or hyphens. The option is rejected unless STATE_DB `SWITCH_CAPABILITY|switch` `MIRROR_SESSION_LABEL_CAPABLE` is `true`.
 
 - Usage:
   ```
-  config mirror_session span add <session_name> <dst_port> [source-port-list] [direction] [queue] [policer <policer_name>]
+  config mirror_session span add <session_name> <dst_port> [source-port-list] [direction] [queue] [--label <label>] [--policer <policer_name>]
   ```
 
 - Example:
   ```
-  root@T1-2:~# config mirror_session span add port0 Ethernet0 Ethernet4,PortChannel001,Ethernet8
+  root@T1-2:~# config mirror_session span add port0 Ethernet0 Ethernet4,PortChannel001,Ethernet8 --label span_label
   root@T1-2:~# show mirror_session
-  Name    Status    DST Port    SRC Port                           Direction
-  ------  --------  ----------  ---------------------------------  -----------
-  port0   active    Ethernet0   Ethernet4,PortChannel10,Ethernet8  both
+  Name    Status    DST Port    SRC Port                           Direction    Queue    Label       Policer
+  ------  --------  ----------  ---------------------------------  -----------  -------  ----------  ---------
+  port0   active    Ethernet0   Ethernet4,PortChannel10,Ethernet8  both                  span_label
   root@T1-2:~#
   ```
+
+**config mirror_session hwsflow**
+
+The ASIC builds and sends the sFlow datagrams of an HWSFLOW session. The session sets
+the collector, the sample rate and the truncate size. Bind source ports with
+`config mirror_session sample add`.
+
+- Usage:
+  ```
+  config mirror_session hwsflow add <session_name> <src_ip> <dst_ip> <dscp> <ttl> --sample_rate <N> [--truncate_size <bytes>] [--udp_src_port <port>] [--udp_dst_port <port>]
+  ```
+
+1) source IP address. It is also the agent address in the sFlow datagram.
+2) destination IP address of the collector.
+3) DSCP value of the datagrams.
+4) TTL value of the datagrams.
+5) Sample rate - Required. All bindings of the session sample one in every N packets. Valid range: 2..4294967295.
+6) optional - Truncate size in bytes. Valid range: 64..9216. Default: 128.
+7) optional - UDP source port of the datagrams. Default: 6343.
+8) optional - UDP destination port of the datagrams. Default: 6343.
+
+- Example:
+  ```
+  config mirror_session hwsflow add hws0 10.1.0.32 10.0.0.3 8 64 --sample_rate 1024 --truncate_size 128
+  config mirror_session sample add hws0 Ethernet0,PortChannel1001 rx
+  ```
+
+- An HWSFLOW session is not supported as an ACL mirror action.
+- HWSFLOW bindings and `SFLOW|global` cannot be configured together.
+- Where the ASIC samples at the PortChannel, bind the PortChannel and not its member ports.
+- To change the sample rate or the truncate size, remove the bindings and the session,
+  then add them again.
+
+`show mirror_session` lists HWSFLOW sessions in their own table when at least one exists:
+
+```text
+HWSFLOW Sessions
+Name    Status    SRC IP     DST IP      DSCP    TTL    UDP SRC Port    UDP DST Port    Sample Rate  Truncate Size    Monitor Port
+------  --------  ---------  --------  ------  -----  --------------  --------------  -------------  ---------------  --------------
+hws0    active    10.1.0.32  10.0.0.3       8     64            6343            6343           1024  128              Ethernet8
+```
+
+**config mirror_session sample**
+
+Create a destination-only ERSPAN export (no source port), then bind a front-panel
+Ethernet port or a PortChannel:
+
+```text
+config mirror_session erspan add export1 10.0.0.1 10.0.0.2 8 64
+config mirror_session sample add export1 Ethernet0 both --sample_rate 5000 --truncate_size 128
+config mirror_session sample add export1 PortChannel1001 rx --sample_rate 1000 --disabled
+config mirror_session sample enable export1 PortChannel1001 rx
+config mirror_session sample disable export1 Ethernet0 both
+show mirror_session sample
+config mirror_session sample remove export1 Ethernet0 both
+```
+
+While adding sampled bindings, users need to configure the following fields:
+
+1) Session name - An existing ERSPAN/HWSFLOW export session without source port configuration.
+2) Source port list - One or more front-panel Ethernet ports or PortChannels, separated by commas.
+3) Direction - Mirror session direction for the specified source ports. (Supported rx/tx/both)
+4) Sample rate - Sampling rate shared by the specified sources. Valid range: 2..4294967295. Required for an ERSPAN session.
+5) optional - Truncate size in bytes. Valid range: 64..9216. When omitted, no truncation is requested.
+6) optional - Disabled. Create bindings with admin_state down instead of the CLI default up.
+
+- Usage:
+  ```
+  config mirror_session sample add <session_name> <source-port-list> <direction> [--sample_rate <N>] [--truncate_size <bytes>] [--disabled]
+  config mirror_session sample remove <session_name> <source-port-list> <direction>
+  config mirror_session sample enable <session_name> <source-port-list> <direction>
+  config mirror_session sample disable <session_name> <source-port-list> <direction>
+  ```
+
+- `--sample_rate` is required for an ERSPAN session, in range 2..4294967295. Zero and one are invalid.
+- A binding on an HWSFLOW session takes neither `--sample_rate` nor `--truncate_size`.
+  `show mirror_session sample` reports the rate and the truncate size of its session.
+- All sources in `<source-port-list>` (for example, `Ethernet0,Ethernet4`) receive the same policy.
+  Each source/direction is stored as a separate entry; a list is never stored in a key.
+  Empty list elements, duplicate sources after alias resolution, and overlapping
+  PortChannel/member sources within the request are rejected.
+- `add` (including `--disabled`) and `enable` reject internal ports such as `Ethernet-IB0`
+  and `Ethernet-Rec0`, even when specified by alias. Existing bindings on these ports
+  can still be disabled or removed.
+- `--truncate_size` is optional, in range 64..9216. Omit it for no truncation.
+- Bindings default to `admin_state=up`; `--disabled` stores `down`.
+- `enable` and `disable` update only `admin_state` on existing bindings, preserving
+  their sampling policy and export reference. Repeating the same state is a no-op.
+  Every selected binding must exist and reference the specified session; `both`
+  requires both directional entries. All targets are checked before any writes.
+  Policy changes still require removing and recreating the binding. Disabled
+  bindings remain mutually exclusive with explicit `SFLOW|global` configuration
+  in the same namespace.
+- `both` creates separate `rx` and `tx` entries. Both are checked before writes;
+  duplicate keys and overlapping PortChannel/member ownership are rejected.
+- PortChannels are stored as logical bindings, not expanded into member entries.
+- A binding must reference an existing ERSPAN or HWSFLOW session without a `src_port` field.
+- Removal checks references before deleting. `both` removes whichever matching
+  directional entries exist, but rejects any mismatched reference without deletion.
+  Every requested source must have at least one matching entry in the selected
+  direction(s), otherwise nothing is deleted.
+- All requested sources are resolved and checked for references, conflicts, and
+  applicable capabilities before writes. With YANG validation enabled, bindings
+  are submitted in one GCU patch per namespace. Cross-namespace writes are sequential,
+  not an atomic transaction.
+- Remove and re-add a binding to change its policy. Removing bindings retains the
+  export; export deletion is rejected while sampled or ACL references remain.
+- Explicit `SFLOW|global` configuration and sampled bindings are mutually exclusive
+  within each namespace, even when disabled. This CLI/GCU validation checks CONFIG_DB
+  only; accepting a configuration does not guarantee that SWSS can program it.
+  Global sFlow commands (including `disable`,
+  polling interval, sample direction, drop monitor limit and agent ID) reject writes
+  while bindings exist in the database they update. The global sFlow CLI updates the
+  host database. Disabling sFlow does not remove its global configuration; remove
+  that configuration, for example with a valid GCU patch, before adding bindings
+  in the same namespace.
+  SFLOW_SESSION and collector configuration alone do not trigger this exclusion.
+  Sample add/remove/enable/disable and sFlow global writers share `/etc/sonic/sampling.lock`
+  across their conflict checks and writes in all affected namespaces. If another
+  protected command holds the lock, the command fails before changing configuration
+  and can be retried. GCU operations and direct Redis writes do not take this lock.
+- **SWSS limitation:** Namespace-local validation accepts `SFLOW|global` in one
+  namespace and sampled bindings in another, but current SWSS does not support
+  running these modes together across the chassis. With global DB configuration
+  loaded, `orchagent` scans all namespaces, detects this as a sampling-mode conflict,
+  and refuses to program sampled bindings. Do not deploy mixed modes across namespaces.
+- **Switching modes:** A successful GCU patch updates CONFIG_DB; even an atomic patch
+  that removes one mode and adds the other does not switch the running `orchagent`
+  to the new mode. Remove the old mode's configuration first, including disabled
+  `PORT_MIRROR_SAMPLE` bindings when leaving sampled ERSPAN, or sFlow configuration
+  including `SFLOW|global` when leaving sFlow. Wait for `orchagent` to detach the old
+  sampling resources from the affected ports and remove its SamplePacket objects,
+  restart `orchagent`, and only then configure the new mode.
+- Run GCU apply-patch, replace and rollback with exclusive access to sampling configuration.
+  Concurrent sampling updates through other CLI commands, GCU operations or direct
+  Redis writes are unsupported: they can invalidate the configuration snapshot
+  after conflict validation and leave conflicting modes in the same namespace.
+  Per-namespace validation is not a concurrency guarantee for GCU operations.
+
+`show mirror_session sample` reports configuration, one row per source/direction:
+
+```text
+Sampled Mirror Bindings
+Source Port      Direction    Mirror Session    Admin State      Sample Rate  Truncate Size
+---------------  -----------  ----------------  -------------  -------------  ---------------
+Ethernet0        rx           export1           up                      5000  128
+Ethernet0        tx           export1           up                      5000  128
+PortChannel1001  rx           export1           down                    1000  Disabled
+```
+
+Multi-ASIC output includes a Namespace column. The `sample` argument selects this
+binding display; use `show mirror_session --session-name sample` to inspect an existing export
+whose name is literally `sample`. Plain `show mirror_session` retains the existing
+session display. Capability checks reject explicit unsupported sampling directions
+or truncation. Absent capability fields are tolerated for older images;
+STATE_DB access failures are reported before writing configuration.
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#mirroring)
 
@@ -11000,7 +11112,6 @@ This command is used to add a NTP server IP address to the NTP server list.  Not
   ```
   admin@sonic:~$ sudo config ntp add 9.9.9.9
   NTP server 9.9.9.9 added to configuration
-  Restarting ntp-config service...
   ```
 
 **config ntp delete**
@@ -11016,13 +11127,108 @@ This command is used to delete a configured NTP server IP address.
   ```
   admin@sonic:~$ sudo config ntp del 9.9.9.9
   NTP server 9.9.9.9 removed from configuration
-  Restarting ntp-config service...
   ```
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#NTP)
 
+## Orchagent
+
+This section explains the orchagent runtime introspection commands.
+
+`orchagent` is the SONiC orchestration agent that processes APPL_DB updates and drives the hardware via SAI. Each Executor in orchagent represents a self-scheduled task (per-table consumers, periodic timers, etc.); the commands below surface how long each task is taking and how long it waits between invocations so operators can identify select-loop starvation without rebuilding orchagent.
+
+### Orchagent show commands
+
+**show orchagent tasks**
+
+This command displays the per-Executor execution-time statistics that orchagent maintains internally. Each row corresponds to one orchagent task (an `Orch` subclass or named periodic). Rows are sorted by total run time descending; ties break by task name.
+
+Ordinary users can run this command without changing its syntax or output.
+
+Columns:
+
+- `TASK` — Executor name.
+- `RUN TIME` — `median/q1/q3/max` of per-invocation wall-clock duration, in milliseconds. Median is the headline, Q1/Q3 give spread, max exposes the worst tail.
+- `RUNS` — total number of completed invocations.
+- `OUTLIERS` — Tukey 1.5×IQR sum (high + low) — invocations whose duration fell outside the bulk of the distribution.
+- `SCHED LATENCY` — `median/q1/q3/max` of the gap between when the task finished and when it was next scheduled, in milliseconds. Exposes select-loop starvation.
+- `TOTAL` — cumulative `<run>/<sched>` wall-clock spent inside the task vs waiting before it, in milliseconds.
+
+Slots that have never run print `-` in place of the quartet/total values; `RUNS` / `OUTLIERS` remain integers.
+
+The CLI talks to orchagent over two APPL_DB notification channels (`ORCH_TASK_STATS_QUERY` / `ORCH_TASK_STATS_REPLY`); the command exits non-zero with an error message if orchagent does not reply within 10 seconds.
+
+On multi-ASIC platforms orchagent runs per-ASIC, each instance inside its own `asicN` namespace with a separate APPL_DB. By default the command queries every ASIC namespace and aggregates the results into a single table with a leading `ASIC` column identifying the owning namespace. Use `-n/--namespace asicN` to restrict the output to one ASIC. On a single-ASIC platform the `ASIC` column is omitted and the output is unchanged. On a fabric-only supervisor (no route-processing orchagent) the command is a graceful no-op.
+
+- Usage:
+  ```
+  show orchagent tasks [-n|--namespace <asic_namespace>]
+  ```
+
+- Example (single-ASIC):
+  ```
+  admin@sonic:~$ show orchagent tasks
+  TASK         RUN TIME                          RUNS  OUTLIERS  SCHED LATENCY                    TOTAL
+               median/q1/q3/max                                  median/q1/q3/max                 run/sched
+               (in msec)                                         (in msec)                        (in msec)
+  ROUTE_TABLE  1745.53/1391.34/2242.07/3913.36     43         5  1.06/0.41/48.40/1436.01          77619.63/5.04
+  ```
+
+- Example (multi-ASIC — all namespaces aggregated, note the leading `ASIC` column):
+  ```
+  admin@sonic:~$ show orchagent tasks
+  ASIC   TASK         RUN TIME                          RUNS  OUTLIERS  SCHED LATENCY                    TOTAL
+                      median/q1/q3/max                                  median/q1/q3/max                 run/sched
+                      (in msec)                                         (in msec)                        (in msec)
+  asic0  ROUTE_TABLE  1745.53/1391.34/2242.07/3913.36     43         5  1.06/0.41/48.40/1436.01          77619.63/5.04
+  asic1  ROUTE_TABLE  1502.11/1200.02/1980.55/3401.20     41         3  0.98/0.39/44.10/1201.55          61586.51/4.87
+  ```
+
+- Example (multi-ASIC — single namespace):
+  ```
+  admin@sonic:~$ show orchagent tasks -n asic0
+  ASIC   TASK         RUN TIME                          RUNS  OUTLIERS  SCHED LATENCY                    TOTAL
+                      median/q1/q3/max                                  median/q1/q3/max                 run/sched
+                      (in msec)                                         (in msec)                        (in msec)
+  asic0  ROUTE_TABLE  1745.53/1391.34/2242.07/3913.36     43         5  1.06/0.41/48.40/1436.01          77619.63/5.04
+  ```
+
+### Orchagent clear commands
+
+**sonic-clear orchagent tasks**
+
+This command resets orchagent's per-Executor execution-time counters in place. Subsequent `show orchagent tasks` output starts accumulating from zero.
+
+On multi-ASIC platforms the counters are reset for every ASIC's orchagent by default (one `OK (asicN)` line per namespace); pass `-n/--namespace asicN` to reset a single ASIC. On a single-ASIC platform the output is a plain `OK`.
+
+- Usage:
+  ```
+  sonic-clear orchagent tasks [-n|--namespace <asic_namespace>]
+  ```
+
+- Example (single-ASIC):
+  ```
+  admin@sonic:~$ sonic-clear orchagent tasks
+  OK
+  ```
+
+- Example (multi-ASIC):
+  ```
+  admin@sonic:~$ sonic-clear orchagent tasks
+  OK (asic0)
+  OK (asic1)
+  ```
+
+Go Back To [Beginning of the document](#) or [Beginning of this section](#orchagent)
+
 # PFC Watchdog Commands
 Detailed description of the PFC Watchdog can be found on [this wiki page](https://github.com/sonic-net/SONiC/wiki/PFC-Watchdog)
+
+When the platform runs the PFC watchdog in hardware (`RECOVERY_MECHANISM` is `HARDWARE` in STATE_DB `PFC_WD_STATE_TABLE|PFC_WD`):
+- `config pfcwd start` rejects detection and restoration times outside the range the hardware reports, narrowed to the 100-5000 ms and 100-60000 ms the configuration allows. Without `--restoration-time`, the default of twice the detection time is capped at the hardware maximum. It also rejects an action that differs from the hardware's (`drop` when `--action` is not given) unless no port is configured or the only configured port is being reconfigured, since the hardware uses one action for all ports.
+- `config pfcwd stop` is refused while any of the selected queues is stormed.
+- `config pfcwd interval` and `config pfcwd big_red_switch` are not supported.
+- `config pfcwd start_default` uses 200 ms detection and restoration times on every port, without scaling by port count, and removes a polling interval left by the software watchdog. Like `config pfcwd start`, it is refused when the hardware uses an action other than `drop` and ports are configured.
 
 **config pfcwd start \<arguments\>**
 
@@ -11098,28 +11304,44 @@ Default values are the following:
    - restoration time - 200ms
    - polling interval - 200ms
    - action - 'drop'
-   - pfc stat history - disable
+   - pfc stat history - disable (a port that already has a setting keeps it)
 
-Additionally if number of ports in the system exceeds 32, all times will be multiplied by roughly <num_ports\>/32.
+Additionally if the number of ports the watchdog is enabled on exceeds 32, all times will be multiplied by roughly <num_ports\>/32. Only ports that PFC watchdog is actually configured on are counted, i.e. ports that have `pfc_enable` set in `PORT_QOS_MAP`; ports that are skipped because PFC is not enabled on them do not affect these times.
 
 
 **show pfcwd config**
 
-This command shows current PFC Watchdog configuration
+This command shows current PFC Watchdog configuration. In hardware mode it prints `Recovery mode: hardware` above the table. `--json` prints the configuration in JSON format, with the recovery mode (on multi-ASIC systems the polling interval and BIG_RED_SWITCH are given per ASIC namespace), and in hardware mode the supported timer ranges and the per-port values and status programmed in hardware.
 
 - Usage:
   ```
-  show pfcwd config
+  show pfcwd config [--json]
   ```
 
 **show pfcwd stats**
 
-This command shows current PFC Watchdog statistics (storms detected, packets dropped, etc)
+This command shows current PFC Watchdog statistics (storms detected, packets dropped, etc). In hardware mode the RX columns show `N/A`, since the hardware watchdog does not count RX.
 
 - Usage:
   ```
-  show pfcwd stats
+  show pfcwd stats [--history [--count <n>] [--json]] [<queue>|<port> ...]
   ```
+
+  With `--history`, the command lists recent PFC storms, newest first (ordered by detection time; a storm still in progress shows `-` in RESTORED, and a storm whose handling was ended by a swss cold start, such as `config reload`, shows `interrupted`), instead of the cumulative statistics. Without arguments it shows the 5 most recent storms on the switch. Given queues (`Ethernet0:3`) or ports (`Ethernet0`), it shows every stored storm of those queues. `--count <n>` sets the number of storms shown in either case. The storms are read from the STATE_DB table `PFC_WD_STORM_HISTORY`, which has one entry per `<port>|<queue>` in which orchagent keeps the last 10 storms of that queue. Each row gives the queue, the storm number on that queue, detection time, restoration time, duration and the TX/TX-DROP and RX/RX-DROP packet counts of that storm. Storm numbers count from 1 per queue and restart when the queue's history is cleared, which happens when the watchdog is removed from the port (`config pfcwd stop`). `--history` cannot be combined with `-e` or `--check-storm`. Explicitly named queues or ports are shown even when `-d frontend` would filter their port out, matching the precedence of the regular stats. `--json` (valid only with `--history`) prints the same entries as a flat `storms` list in JSON format. Each storm carries the recovery mechanism that handled it, as orchagent recorded it at detection (`software`, `hardware`, or `unknown` for a record that does not carry one); the top-level `recovery_mechanism` is their common value, or `mixed` when the listed storms were handled differently, for example across a recovery mode change or ASICs in different modes.
+
+- Example:
+  ```
+  admin@sonic:~$ show pfcwd stats --history
+        QUEUE    #                     DETECTED                     RESTORED    DURATION(ms)    TX/TX-DROP    RX/RX-DROP
+  -----------  ---  ---------------------------  ---------------------------  --------------  ------------  ------------
+  Ethernet0:3    1  2025-10-21T03:33:49.123456Z                            -               -           -/-           -/-
+  Ethernet4:3    2  2025-10-21T02:26:40.000000Z  2025-10-21T02:26:40.310000Z             310       640/640       512/512
+  Ethernet8:4    4  2025-10-21T02:00:00.000000Z  2025-10-21T02:00:00.120000Z             120         80/80         40/40
+  Ethernet8:4    3  2025-10-21T01:43:20.000000Z  2025-10-21T01:43:20.150000Z             150       100/100         50/50
+  Ethernet4:3    1  2025-10-21T01:26:40.000000Z  2025-10-21T01:26:40.475000Z             475     1200/1200       980/980
+  ```
+
+  Timestamps are ISO-8601 UTC with microsecond resolution and record when orchagent observed the detection/restoration, not the hardware's own instant; in hardware mode this trails the ASIC's detection by up to one watchdog scan interval.
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#pfc-watchdog-commands)
 
@@ -11404,6 +11626,124 @@ Note: the update will have the same effect if any of CPLD1/CPLD2/CPLD3/CPLD4 wil
 Go Back To [Beginning of the document](#) or [Beginning of this section](#platform-component-firmware)
 
 
+## Platform Security UEFI
+
+UEFI Secure Boot key management for PK, KEK, db, and dbx. Design: [SONiC HLD PR 1451](https://github.com/sonic-net/SONiC/pull/1451).
+
+The CLI is apply-only. AUTH2 and ESL files are built on the owner host (`openssl`, `cert-to-efi-sig-list`, `sign-efi-sig-list`). The switch never takes a private key and does not retry a firmware reject. Default backend is efitools (`efi-readvar` / `efi-updatevar`) plus efivarfs. A platform package may replace that backend.
+
+There is no `secureboot enable` / `disable`. Enforcement follows ownership claim and unclaim.
+
+### UEFI show commands
+
+**show platform security uefi status**
+
+Show `SetupMode` and `SecureBoot`.
+
+- Usage:
+  ```
+  show platform security uefi status
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ show platform security uefi status
+  SetupMode: 0 (User Mode)
+  SecureBoot: 1 (enforcing)
+  ```
+
+**show platform security uefi variables**
+
+Show PK, KEK, db, and/or dbx via `efi-readvar`. A named variable uses `efi-readvar -v`.
+
+- Usage:
+  ```
+  show platform security uefi variables [all|pk|kek|db|dbx]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ show platform security uefi variables pk
+  Variable PK, length 1234
+  PK: list 0, type X509
+  ```
+
+**show platform security uefi inspect**
+
+Dump AUTH2/ESL layout (EFI_TIME, PKCS#7, certificates or hashes). Does not apply the file. Empty ESL is the unclaim payload.
+
+- Usage:
+  ```
+  show platform security uefi inspect <file.auth|file.esl>
+  ```
+
+**show platform security uefi compare**
+
+Compare the current store to an AUTH2/ESL file. Does not apply the file.
+
+- Usage:
+  ```
+  show platform security uefi compare [pk|kek|db|dbx] <file.auth|file.esl>
+  ```
+
+**show platform security uefi health**
+
+Certificate hygiene warnings (Setup Mode leftover keys, expiry, db/dbx overlap). Firmware may still trust expired certificates.
+
+- Usage:
+  ```
+  show platform security uefi health
+  ```
+
+### UEFI config commands
+
+Writes need `sudo` / config privilege. `-y` skips the confirm prompt.
+
+**config platform security uefi enroll**
+
+Setup Mode enrollment. `kek` / `db` / `dbx` take an unsigned ESL (`efi-updatevar -e`). `pk` takes a self-signed AUTH2 (`efi-updatevar -f`) and is the ownership claim.
+
+- Usage:
+  ```
+  sudo config platform security uefi enroll [-y] [pk|kek|db|dbx] <file.esl|file.auth>
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config platform security uefi enroll -y kek KEK.esl
+  admin@sonic:~$ sudo config platform security uefi enroll -y pk PK.auth
+  ```
+
+**config platform security uefi append**
+
+User Mode AUTH2 append (`efi-updatevar -a`). The AUTH2 must be built with `sign-efi-sig-list -a`. Revoke is `append dbx`.
+
+- Usage:
+  ```
+  sudo config platform security uefi append [-y] [pk|kek|db|dbx] <file.auth>
+  ```
+
+**config platform security uefi update**
+
+User Mode AUTH2 replace (`efi-updatevar -f`). Certificates omitted from the ESL are removed. `update pk` with a new certificate stays in User Mode.
+
+- Usage:
+  ```
+  sudo config platform security uefi update [-y] [pk|kek|db|dbx] <file.auth>
+  ```
+
+**config platform security uefi unclaim**
+
+Empty-PK AUTH2; returns to Setup Mode. This is not `update pk` with a new certificate.
+
+- Usage:
+  ```
+  sudo config platform security uefi unclaim [-y] PK.empty.auth
+  ```
+
+Go Back To [Beginning of the document](#) or [Beginning of this section](#platform-security-uefi)
+
+
 ## Platform Specific Commands
 
 ### Mellanox Platform Specific Commands
@@ -11413,41 +11753,6 @@ config platform mlnx
 This command is valid only on mellanox devices. The sub-commands for "config platform" gets populated only on mellanox platforms. There are no other subcommands on non-Mellanox devices and hence this command appears empty and useless in other platforms. 
 
 The platform mellanox command currently includes no sub command.
-
-### Barefoot Platform Specific Commands
-
-**show platform barefoot profile**
-
-This command displays active P4 profile and lists available ones.
-
-- Usage:
-  ```
-  show platform barefoot profile
-  ```
-
-- Example:
-  ```
-  admin@sonic:~$ show platform barefoot profile
-  Current profile: x1
-  Available profile(s):
-  x1
-  x2
-  ```
-
-**config platform barefoot profile**
-
-This command sets P4 profile.
-
-- Usage:
-  ```
-  config platform barefoot profile <p4_profile> [-y|--yes]
-  ```
-
-- Example:
-  ```
-  admin@sonic:~$ sudo config platform barefoot profile x1
-  Swss service will be restarted, continue? [y/N]: y
-  ```
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#platform-specific-commands)
 
@@ -11522,6 +11827,50 @@ This command adds or deletes a member port to/from the already created portchann
   ```
   admin@sonic:~$ sudo config portchannel member add PortChannel0011 Ethernet4
   ```
+
+### Bridge-port protection
+
+**config portchannel protection**
+
+Configure software bridge-port protection on an existing PortChannel. Physical interfaces and subinterfaces are not supported. Remove protection configuration before deleting the PortChannel.
+
+- Usage:
+  ```bash
+  config portchannel [-n <namespace>] protection <PortChannel> <setting> <value>
+  config portchannel [-n <namespace>] protection <PortChannel> delete
+  ```
+
+| Setting | Accepted values | Effective default in this software implementation |
+| --- | --- | --- |
+| `protection_mode` | `software` | `SOFTWARE` |
+| `admin_mode` | `auto`, `primary`, `protection` | `AUTO` |
+| `revertive` | `true`, `false` | `false` |
+| `wait_to_restore_time_ms` | Integer `0..4294967295`, milliseconds | `0` |
+
+Each command stores the selected field and preserves previously configured fields. Unspecified fields are left absent from CONFIG_DB; the model and SWSS supply their effective defaults. Hardware protection configuration is not supported by this CLI implementation.
+
+`auto` follows aggregate PortChannel operational state. `primary` pins the local path; `protection` requests the backup path. With `auto` and `revertive=true`, restoration waits for a continuous link-up interval of `wait_to_restore_time_ms`; zero means no delay. Updates are accepted while the existing PortChannel is down.
+
+- Example:
+  ```bash
+  sudo config portchannel protection PortChannel0 protection_mode software
+  sudo config portchannel protection PortChannel0 admin_mode auto
+  sudo config portchannel protection PortChannel0 revertive true
+  sudo config portchannel protection PortChannel0 wait_to_restore_time_ms 5000
+  sudo config portchannel protection PortChannel0 delete
+  ```
+
+**show bridge-port-protection**
+
+Display protection state from STATE_DB for all protected interfaces or one interface:
+
+```bash
+show bridge-port-protection [<PortChannel>] [-n <namespace>] [--verbose]
+```
+
+`STATE` is the last confirmed SAI-observed `PRIMARY`/`PROTECTION` path, distinct from configured `ADMIN_MODE`. Before the first valid observation it is shown as an em dash. For software protection, `RECONCILIATION` is `STEADY` only after matching successful readback; otherwise it is `INCONSISTENT`. `LAST_RESYNC` is the latest successful SAI readback time. `--verbose` adds reconciliation timing, arbitration-source and cache diagnostics; hardware-only fields display `n/a` in software mode.
+
+On multi-ASIC systems use the existing PortChannel `-n` option to select the configuration namespace. Show defaults to all front-end namespaces and adds a NAMESPACE column. These options do not establish multi-ASIC feature qualification.
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#portchannels)
 
@@ -12981,6 +13330,22 @@ This command takes global sflow sample direction. If not configured, default is 
   ```
   admin@sonic:~# sudo config sflow sample-direction tx
   ```
+**config sflow drop-monitor-limit**
+
+This command is used to enable or disable the drop notification and configure the maximum rate at which such notifications are sent. By default, drop monitoring is disabled.
+
+- Usage:
+  ```
+  config sflow drop-monitor-limit <limit>
+  ```
+
+  - Parameters:
+    - limit: specify the maximum number of drop notifications to be sent per second. The valid range is 0 to 500. 0 means disable drop monitoring.
+
+- Example:
+  ```
+  admin@sonic:~# sudo config sflow drop-monitor-limit 100
+  ```
 **config sflow interface**
 
 Enable/disable sflow at an interface level. By default, sflow is enabled on all interfaces at the interface level. Use this command to explicitly disable sFlow for a specific interface. An interface is sampled if sflow is enabled globally as well as at the interface level. Note that this configuration deals only with sFlow flow samples and not counter samples.
@@ -13065,7 +13430,7 @@ Go Back To [Beginning of the document](#) or [Beginning of this section](#sflow)
 
 ## SED
 
-SED (Self-Encrypting Drive) commands are used to manage password changes for self-encrypting drives in the system.
+SED (Self-Encrypting Drive) commands are used to manage passwords for self-encrypting drives in the system, and to securely erase the boot drive.
 
 ### SED Config commands
 
@@ -13101,6 +13466,42 @@ This command resets the SED password to the default value.
   Handling SED password reset started...
   SED password reset process completed successfully
   ```
+
+### SED Erase command
+
+**ssd-erase**
+
+This command performs a graceful SSD erase: SED PSID revert (crypto erase) followed by NVMe sanitize (block erase). The operation is **irreversible** - after erase the switch cannot boot until re-imaged (ONIE / rescue image).
+
+It is a standalone one-shot command rather than a `config` subcommand, because it does not change configuration; it destroys the contents of the boot drive.
+
+The erase runs from a RAM-disk after the OS root is pivoted, so it survives an SSH disconnect. Follow progress in syslog via `journalctl -f -t ssd_erase.sh`.
+
+- Usage:
+
+  ```console
+  ssd-erase [-y | --yes]
+  ```
+
+- Options:
+  - `-y, --yes` : skip the interactive confirmation prompt (for automation).
+
+- Example (interactive):
+
+  ```console
+  admin@sonic:~$ sudo ssd-erase
+  This will PERMANENTLY erase the SSD. Continue? [y/N]: y
+  =========================================================================
+   SSD ERASE STARTED
+     * Do NOT power off the switch or interrupt this session.
+     * The erase runs from a RAM-disk and will keep going even if SSH drops.
+     * Follow progress in syslog: journalctl -f -t ssd_erase.sh
+     * When it finishes, reboot with: sudo /sbin/reboot
+  =========================================================================
+  SSD erase completed successfully. Reboot now with `sudo /sbin/reboot`.
+  ```
+
+After the erase completes, reboot with `sudo /sbin/reboot` (or via BMC / power cycle). The full SONiC `/usr/local/bin/reboot` script is not supported after erase because it depends on `/host` and Redis, which no longer exist.
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#sed)
 
@@ -13428,7 +13829,7 @@ This command is used to display the startup configuration for the BGP module.
 - Example:
   ```
   admin@sonic:~$ show startupconfiguration bgp
-  Routing-Stack is: quagga
+  Routing-Stack is: frr
   !
   ! =========== Managed by sonic-cfggen DO NOT edit manually! ====================
   ! generated by templates/quagga/bgpd.conf.j2 with config DB data
@@ -13907,6 +14308,7 @@ This command displays rate limit configuration for containers.
   --------------  ----------  -------
   bgp             0           0
   database        300         20000
+  gnmi            300         20000
   lldp            300         20000
   mgmt-framework  300         20000
   pmon            300         20000
@@ -13915,7 +14317,6 @@ This command displays rate limit configuration for containers.
   swss            300         20000
   syncd           300         20000
   teamd           300         20000
-  telemetry       300         20000
 
   admin@sonic:~$ show syslog rate-limit-container bgp
   SERVICE         INTERVAL    BURST
@@ -13977,8 +14378,6 @@ Note that more that one syslog server can be added in the device.
 - Example:
   ```
   admin@sonic:~$ sudo config syslog add 2.2.2.2 --source 1.1.1.1 --port 514 --vrf default
-  Running command: systemctl reset-failed rsyslog-config
-  Running command: systemctl restart rsyslog-config
   ```
 
 **config syslog del**
@@ -13996,8 +14395,6 @@ This command is used to delete the configured syslog server.
 - Example:
   ```
   admin@sonic:~$ sudo config syslog del 2.2.2.2
-  Running command: systemctl reset-failed rsyslog-config
-  Running command: systemctl restart rsyslog-config
   ```
 
 **config syslog rate-limit-host**
@@ -14840,6 +15237,23 @@ This command displays the default mac aging time on the switch
   Aging time for switch is 600 seconds
   ```
 
+**show mac sync-mode**
+
+This command displays how MAC (FDB) state is synchronized with FRR: `kernel` (through the Linux kernel bridge FDB) or `fpm` (over the FPM channel). It displays the configured mode, which is `kernel` when the mode is not configured and always `fpm` on a device with the `L3EvpnMH` subtype, and the running mode that fpmsyncd published in STATE_DB, which is `unknown` until fpmsyncd has published it. The two differ after a mode change until the bgp container restarts, and the command then says so. On a multi-ASIC device each ASIC namespace has its own mode: `-n` selects one, and without it the modes of each namespace are displayed under its name.
+
+- Usage:
+  ```
+  show mac [-n <namespace>] sync-mode
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ show mac sync-mode
+  Configured: fpm
+  Running: kernel
+  The configured mode takes effect when the bgp container restarts.
+  ```
+
 **sonic-clear fdb all**
 
 Clear the FDB table. On multi-ASIC platforms, clears FDB entries in all namespaces. The fdbclear script (when run directly) supports -n <namespace> or -n all to clear a specific namespace or all namespaces.
@@ -14852,6 +15266,23 @@ Clear the FDB table. On multi-ASIC platforms, clears FDB entries in all namespac
   ```
   admin@sonic:~$ sonic-clear fdb all
   FDB entries are cleared.
+  ```
+
+#### FDB config commands
+
+**config fdb mac-sync-mode**
+
+This command selects how MAC (FDB) state is synchronized with FRR. `kernel`, the default, synchronizes it through the Linux kernel bridge FDB; `fpm` synchronizes it over the FPM channel. zebra and fpmsyncd pick up the mode when the bgp container restarts. A device with the `L3EvpnMH` subtype always uses `fpm`, so `kernel` is refused there. On a multi-ASIC device the mode is set per ASIC namespace, which `-n` selects.
+
+- Usage:
+  ```
+  config fdb [-n <namespace>] mac-sync-mode <kernel|fpm>
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config fdb mac-sync-mode fpm
+  admin@sonic:~$ sudo config save -y
   ```
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#vlan--FDB)
@@ -15551,6 +15982,7 @@ SONiC package status can be *Installed*, *Not installed* or *Built-In*. "Built-I
   database        docker-database              SONiC database package        1.0.0      Built-In
   dhcp-relay      azure/docker-dhcp-relay      SONiC dhcp-relay package      1.0.0      Installed
   fpm-frr         docker-fpm-frr               SONiC fpm-frr package         1.0.0      Built-In
+  gnmi            docker-sonic-gnmi            SONiC gnmi package            1.0.0      Built-In
   lldp            docker-lldp                  SONiC lldp package            1.0.0      Built-In
   macsec          docker-macsec                SONiC macsec package          1.0.0      Built-In
   mgmt-framework  docker-sonic-mgmt-framework  SONiC mgmt-framework package  1.0.0      Built-In
@@ -15562,7 +15994,6 @@ SONiC package status can be *Installed*, *Not installed* or *Built-In*. "Built-I
   swss            docker-orchagent             SONiC swss package            1.0.0      Built-In
   syncd           docker-syncd-mlnx            SONiC syncd package           1.0.0      Built-In
   teamd           docker-teamd                 SONiC teamd package           1.0.0      Built-In
-  telemetry       docker-sonic-telemetry       SONiC telemetry package       1.0.0      Built-In
   ```
 
 **sonic-package-manager repository add**
@@ -16339,231 +16770,11 @@ Go Back To [Beginning of the document](#) or [Beginning of this section](#troubl
 
 ## Routing Stack
 
-SONiC software is agnostic of the routing software that is being used in the device. For example, users can use either Quagga or FRR routing stack as per their requirement.
-A separate shell (vtysh) is provided to configure such routing stacks.
-Once if users go to "vtysh", they can use the routing stack specific commands as given in the following example.
-
-- Example (Quagga Routing Stack):
-  ```
-  admin@sonic:~$ vtysh
-
-  Hello, this is Quagga (version 0.99.24.1).
-  Copyright 1996-2005 Kunihiro Ishiguro, et al.
-
-  sonic# show route-map (This command displays the route-map that is configured for the routing protocol.)
-  ZEBRA:
-  route-map RM_SET_SRC, permit, sequence 10
-    Match clauses:
-    Set clauses:
-      src 10.12.0.102
-    Call clause:
-    Action:
-      Exit routemap
-  ```
-
-Refer the routing stack [Quagga Command Reference](https://www.nongnu.org/quagga/docs/quagga.pdf) or [FRR Command Reference](https://buildmedia.readthedocs.org/media/pdf/frrouting/latest/frrouting.pdf) to know more about about the routing stack configuration.
+SONiC uses FRR as its routing stack. Use `vtysh` to access the FRR CLI and configure routing protocols. See the [FRR Command Reference](https://buildmedia.readthedocs.org/media/pdf/frrouting/latest/frrouting.pdf) for the available commands.
 
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#routing-stack)
 
-
-## Quagga BGP Show Commands
-
-**show ip bgp summary**
-
-This command displays the summary of all IPv4 bgp neighbors that are configured and the corresponding states.
-
-- Usage:
-  ```
-  show ip bgp summary
-  ```
-
-- Example:
-  ```
-  admin@sonic:~$ show ip bgp summary
-  BGP router identifier 1.2.3.4, local AS number 65061
-  RIB entries 6124, using 670 KiB of memory
-  Peers 2, using 143 KiB of memory
-
-  Neighbor        V         AS MsgRcvd MsgSent   TblVer  InQ OutQ Up/Down  State/PfxRcd
-  192.168.1.161    4 65501   88698  102781        0    0    0 08w5d14h        2
-  192.168.1.163    4 65502   88698  102780        0    0    0 08w5d14h        2
-
-  Total number of neighbors 2
-  ```
-
-**show ip bgp neighbors**
-
-This command displays all the details of IPv4 & IPv6 BGP neighbors when no optional argument is specified.
-
-When the optional argument IPv4_address is specified, it displays the detailed neighbor information about that specific IPv4 neighbor.
-
-Command has got additional optional arguments to display only the advertised routes, or the received routes, or all routes.
-
-In order to get details for an IPv6 neigbor, use "show ipv6 bgp neighbor <ipv6_address>" command.
-
-- Usage:
-  ```
-  show ip bgp neighbors [<ipv4-address> [advertised-routes | received-routes | routes]]
-  ```
-
-- Example:
-  ```
-  admin@sonic:~$ show ip bgp neighbors
-  BGP neighbor is 192.168.1.161, remote AS 65501, local AS 65061, external link
-   Description: ARISTA01T0
-    BGP version 4, remote router ID 1.2.3.4
-    BGP state = Established, up for 08w5d14h
-    Last read 00:00:46, hold time is 180, keepalive interval is 60 seconds
-    Neighbor capabilities:
-      4 Byte AS: advertised and received
-      Dynamic: received
-      Route refresh: advertised and received(old & new)
-      Address family IPv4 Unicast: advertised and received
-      Graceful Restart Capabilty: advertised and received
-        Remote Restart timer is 120 seconds
-        Address families by peer:
-          IPv4 Unicast(not preserved)
-    Graceful restart informations:
-      End-of-RIB send: IPv4 Unicast
-      End-of-RIB received: IPv4 Unicast
-    Message statistics:
-      Inq depth is 0
-      Outq depth is 0
-                           Sent       Rcvd
-      Opens:                  1          1
-      Notifications:          0          0
-      Updates:            14066          3
-      Keepalives:         88718      88698
-      Route Refresh:          0          0
-      Capability:             0          0
-      Total:             102785      88702
-    Minimum time between advertisement runs is 30 seconds
-
-   For address family: IPv4 Unicast
-    Community attribute sent to this neighbor(both)
-    2 accepted prefixes
-
-    Connections established 1; dropped 0
-    Last reset never
-  Local host: 192.168.1.160, Local port: 32961
-  Foreign host: 192.168.1.161, Foreign port: 179
-  Nexthop: 192.168.1.160
-  Nexthop global: fe80::f60f:1bff:fe89:bc00
-  Nexthop local: ::
-  BGP connection: non shared network
-  Read thread: on  Write thread: off
-  ```
-
-Optionally, you can specify an IP address in order to display only that particular neighbor. In this mode, you can optionally specify whether you want to display all routes advertised to the specified neighbor, all routes received from the specified neighbor or all routes (received and accepted) from the specified neighbor.
-
-
-- Examples:
-  ```
-  admin@sonic:~$ show ip bgp neighbors 192.168.1.161
-
-  admin@sonic:~$ show ip bgp neighbors 192.168.1.161 advertised-routes
-
-  admin@sonic:~$ show ip bgp neighbors 192.168.1.161 received-routes
-
-  admin@sonic:~$ show ip bgp neighbors 192.168.1.161 routes
-  ```
-
-**show ipv6 bgp summary**
-
-This command displays the summary of all IPv4 bgp neighbors that are configured and the corresponding states.
-
-- Usage:
-  ```
-  show ipv6 bgp summary
-  ```
-
-- Example:
-  ```
-  admin@sonic:~$ show ipv6 bgp summary
-  BGP router identifier 10.1.0.32, local AS number 65100
-  RIB entries 12809, using 1401 KiB of memory
-  Peers 8, using 36 KiB of memory
-
-  Neighbor        V         AS MsgRcvd MsgSent   TblVer  InQ OutQ Up/Down  State/PfxRcd
-  fc00::72        4 64600   12588   12591        0    0    0 06:51:17     6402
-  fc00::76        4 64600   12587    6190        0    0    0 06:51:28     6402
-  fc00::7a        4 64600   12587    9391        0    0    0 06:51:23     6402
-  fc00::7e        4 64600   12589   12592        0    0    0 06:51:25     6402
-
-  Total number of neighbors 4
-  ```
-
-**show ipv6 bgp neighbors**
-
-This command displays all the details of one particular IPv6 Border Gateway Protocol (BGP) neighbor. Option is also available to display only the advertised routes, or the received routes, or all routes.
-
-- Usage:
-  ```
-  show ipv6 bgp neighbors <ipv6-address> (advertised-routes | received-routes | routes)
-  ```
-
-- Examples:
-  ```
-  admin@sonic:~$ show ipv6 bgp neighbors fc00::72 advertised-routes
-
-  admin@sonic:~$ show ipv6 bgp neighbors fc00::72 received-routes
-
-  admin@sonic:~$ show ipv6 bgp neighbors fc00::72 routes
-  ```
-
-**show route-map**
-
-This command displays the routing policy that takes precedence over the other route processes that are configured.
-
-- Usage:
-  ```
-  show route-map
-  ```
-
-- Example:
-  ```
-  admin@sonic:~$ show route-map
-  ZEBRA:
-  route-map RM_SET_SRC, permit, sequence 10
-    Match clauses:
-    Set clauses:
-      src 10.12.0.102
-    Call clause:
-    Action:
-      Exit routemap
-  ZEBRA:
-  route-map RM_SET_SRC6, permit, sequence 10
-    Match clauses:
-    Set clauses:
-      src fc00:1::102
-    Call clause:
-    Action:
-      Exit routemap
-  BGP:
-  route-map FROM_BGP_SPEAKER_V4, permit, sequence 10
-    Match clauses:
-    Set clauses:
-    Call clause:
-    Action:
-      Exit routemap
-  BGP:
-  route-map TO_BGP_SPEAKER_V4, deny, sequence 10
-    Match clauses:
-    Set clauses:
-    Call clause:
-    Action:
-      Exit routemap
-  BGP:
-  route-map ISOLATE, permit, sequence 10
-    Match clauses:
-    Set clauses:
-      as-path prepend 65000
-    Call clause:
-    Action:
-      Exit routemap
-  ```
-Go Back To [Beginning of the document](#) or [Beginning of this section](#quagga-bgp-show-commands)
 
 ## ZTP Configuration and Show Commands
 
@@ -16966,6 +17177,11 @@ Go Back To [Beginning of the document](#) or [Beginning of this section](#macsec
 # SFP Utilities Commands
  This sub-section explains the list of commands available for SFP utilities feature.
 
+Use `sfputil` for SFP ports and `cpoutil` for CPO ports.
+Queries such as `sfputil show eeprom` and `sfputil show lpmode` filter out CPO ports
+when no port is specified. Explicitly selecting a CPO port for these queries reports
+`Error: Port '<port>' is a CPO port; please use cpoutil instead` and exits with status 1.
+
 ## SFP Utilities show commands
  
 - Show SFP EEPROM hex dump
@@ -17131,6 +17347,27 @@ admin@sonic:~$ sudo sfputil lpmode off Ethernet0 --use-lpmode-pin
 Disabling low-power mode for port Ethernet0 ... OK
 ```
 
+# SFP Utilities lpmode commands
+
+These commands control and inspect the low-power mode of SFP transceivers.
+
+**sfputil lpmode show**
+
+Display the low-power mode status of one or all SFP transceivers. Equivalent to `sfputil show lpmode`.
+
+- Usage:
+  ```
+  sfputil lpmode show [-p <port_name>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sfputil lpmode show -p Ethernet0
+  Port       Low-power Mode
+  ---------  ----------------
+  Ethernet0  On
+  ```
+
 # SFP Utilities read command
 
 - Read SFP EEPROM data
@@ -17198,6 +17435,329 @@ Error: Write data failed! Write: 4a44, read: 0000.
 ```
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#sfp-utilities-commands)
+
+# CPO Utilities Commands
+
+This sub-section explains the commands available for Co-Packaged Optics (CPO) devices through `cpoutil`.
+
+Run `cpoutil` subcommands as root, using `sudo cpoutil ...` from a regular account. Like `sfputil`, a non-root invocation prints `Root privileges are required for this operation` and exits with status 1 before platform initialization. Top-level `cpoutil -h` and `cpoutil --help` remain available without root privileges.
+
+A CPO port is served by an Optical Engine (OE) and an External Laser Source (ELS). The platform describes the mapping between ports, OEs and ELS in `cpo.json`, and exposes each port as a CPO virtual module through `Chassis.get_cpo()`.
+
+The topology uses the community `devices` and `interfaces.associated_devices` format.
+`platform_data` may supply zero-based, whole-interface `laser_ids` when precise laser-to-ASIC wiring is unavailable;
+these groups cannot resolve a breakout subport. `legacy_bailly_reference` is ignored by the parser.
+OE banks are local to each device and must be within its supported range; global bank numbering is not accepted.
+
+`cpoutil` reads the hardware directly and controls it through the platform's CPO objects; it is a debug and manual-provisioning tool. The values that xcvrd publishes to STATE_DB for CPO ports remain available through `show interfaces transceiver`. On platforms without `cpo.json`, every hardware command exits with `Error: CPO topology is unavailable for this platform`; help remains available.
+
+Most `show` commands accept `-j, --json` for machine-readable output. For OE and ELS `show` commands, indexes may be given as a number (`0`) or a name (`oe0`, `els0`); when omitted, all are shown.
+
+Select front-panel interfaces with `-p, --port`; positional port arguments are not accepted. The option is optional for `show interface` commands and required for `config interface` and `read-eeprom/write-eeprom interface` commands.
+
+## CPO Utilities show commands
+
+When a presence read fails during a bulk query, the command prints the error to
+stderr, marks the affected result as unavailable, and continues with the other
+targets. With `--json`, stdout contains the JSON result. A presence read
+failure for a single selected target returns a nonzero exit status.
+
+`cpoutil show interface dom` combines the API's cable length descriptor and
+value in both text and JSON output, for example `Length(km): 2` in text
+and `"Length(km)": 2` in JSON.
+
+A query for all interfaces keeps available DOM sections and reports failed
+reads without failing the command. A failed read for an explicitly selected
+interface returns an error.
+
+**cpoutil show interface presence**
+
+Display CPO virtual-module presence by interface through the platform CPO object's
+`get_presence()` method. With no `-p/--port`, all CPO interfaces are listed; ordinary SFP
+interfaces are skipped. An explicitly selected SFP interface directs users to
+sfputil. The ELS column identifies the associated ELS from the CPO topology;
+presence still describes the CPO virtual module. JSON uses interface names as
+keys, each containing an `els` name and a boolean `present` value. In a query
+for all interfaces, a presence read failure is `N/A` in text and `null` in
+JSON. An unimplemented presence API returns an error for both query modes.
+
+- Usage:
+  ```
+  cpoutil show interface presence [-p PORT] [--json]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo cpoutil show interface presence -p Ethernet32
+  Interface    ELS    Presence
+  -----------  -----  ----------
+  Ethernet32   ELS1   Present
+  ```
+
+**cpoutil show interface map|dom|tx-disable|speed|lane-status**
+
+These commands display per-interface CPO information. When `-p/--port` is omitted, all CPO interfaces are shown. `tx-disable` displays `Tx Disable Status` per lane: `true` means TX is disabled, and `false` means TX is enabled. JSON output keeps these values as booleans.
+
+For all-interface `tx-disable`, `speed application`, and `lane-status`
+queries, an unavailable readback displays `N/A` for the affected interface
+or endpoint. Other interfaces and endpoints continue to be listed.
+
+`show interface speed application` displays four columns: Interface, Lane, Configured Application, and Active Application. Each application is displayed as `AppSel: Host interface / Media interface`, using the complete descriptions returned by the public API. It does not infer a numeric link speed. JSON preserves the complete `Application Advertisement` and the per-lane AppSel IDs under `Application Select Controls` and `Active Application Control Set`. Breakout subports display only their own lanes.
+
+`show interface lane-status` displays two tables: OE datapath state per interface lane, and ELS lane state per interface laser. It does not query or display ELS module status. JSON retains `Data Path State Indicator`, `ELS Lane State`, and topology metadata, without an `ELS Status` section. A laser shared by multiple OE lanes appears once per interface in the ELS table; the two tables do not imply a one-to-one lane-to-laser association. OE and ELS are queried independently. An unsupported reader is marked `Not supported` in its table, while the other reader's results are retained.
+
+An all-interface query marks an unavailable or invalid readback, such as an
+empty OE datapath result, as `N/A` for the affected endpoint and exits with
+status 0 if only these reads fail. A read error for an explicitly selected
+interface returns an error. Topology errors fail either query. JSON leaves
+the affected result map empty and records the reason in
+`OE Datapath State Error` or `ELS Lane State Error`. An absent ELS
+is reported as `Not Present` in both the table and the JSON error field.
+
+For a breakout subport, `map` and `lane-status` identify its ELS lasers only when `cpo.json` provides `laser_to_asic_lane_mapping`; otherwise the lasers are shown as `N/A (needs laser_to_asic_lane_mapping)`. OE datapath rows are still shown when the interface's laser selection is unresolved; ELS lane states are not guessed.
+
+- Usage:
+  ```
+  cpoutil show interface map [-p PORT] [--json]          # OE, bank, lanes, ELS and lasers of each interface
+  cpoutil show interface dom [-p PORT] [--json]          # OE and ELS information, monitors and thresholds
+  cpoutil show interface tx-disable [-p PORT] [--json]   # per-lane Tx disable status
+  cpoutil show interface speed application [-p PORT] [--json]  # full configured and active applications per lane
+  cpoutil show interface lane-status [-p PORT] [--json]  # OE datapath state and ELS lane state
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo cpoutil show interface tx-disable -p Ethernet0
+  Interface    Lane    Tx Disable Status
+  -----------  ------  -------------------
+  Ethernet0    Lane 1  false
+  Ethernet0    Lane 2  true
+  ```
+
+- Lane-status example:
+  ```
+  admin@sonic:~$ sudo cpoutil show interface lane-status -p Ethernet0
+  OE datapath state:
+  Interface    Lane    Data Path State
+  -----------  ------  -----------------
+  Ethernet0    Lane 1  DataPathActivated
+  Ethernet0    Lane 2  DataPathActivated
+
+  ELS lane state:
+  Interface    ELS    Laser  ELS Lane State
+  -----------  -----  -----  ----------------
+  Ethernet0    ELS0       0  Output on
+  Ethernet0    ELS0       1  Output on
+  ```
+
+**cpoutil show oe lpmode|status|temperature**
+
+These commands display Optical Engine state.
+
+When querying all OEs, a read failure displays `N/A` in text or `null` in JSON
+for the affected OE. The command keeps the other results and exits with
+status 0 if only these reads fail. A read error for a selected OE or an
+unimplemented required API returns an error.
+
+- Usage:
+  ```
+  cpoutil show oe {lpmode|status|temperature} [OE_INDEX] [--json]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo cpoutil show oe status 7
+  OE    Module State
+  ----  --------------
+  OE7   ModuleReady
+  ```
+
+**cpoutil show els lpmode|status|temperature**
+
+These commands display External Laser Source state.
+
+When querying all ELS devices, a read failure displays `N/A` in text or
+`null` in JSON for the affected ELS. The command keeps the other results
+and exits with status 0 if only these reads fail. An absent ELS displays
+`Not Present` in text and `null` in JSON. A read error for a selected ELS
+or an unimplemented required API returns an error.
+
+- Usage:
+  ```
+  cpoutil show els {lpmode|status|temperature} [ELS_INDEX] [--json]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo cpoutil show els temperature 1
+  ELS      Temperature (C)
+  -----  -----------------
+  ELS1                21.973
+  ```
+
+**cpoutil show oe|els fwversion**
+
+This command displays the firmware versions of an OE or ELS, or of every OE or ELS when no index is given; like the other `cpoutil show oe` and `cpoutil show els` commands, it does not take `all`. When the device supports CDB firmware management, it shows the image A, image B and factory image versions, the running and committed images, and the active and inactive firmware versions, as `sfputil show fwversion` does, with the image (A or B) that holds each of the active and inactive firmware: the running image holds the active firmware, the other image the inactive firmware. Otherwise it shows only the active and inactive firmware versions read from the EEPROM; a version that the EEPROM does not report is N/A. When the running image is not known, as with the EEPROM versions, the image is not shown in the text output and is N/A in the JSON output (`Active Image`, `Inactive Image`). Targets are processed in turn; a failure on one, including an OE or ELS that is unavailable or that returns no data, does not stop the others, and the command exits non-zero naming the failed targets. While a firmware operation is in progress, a platform that serializes firmware operations reports the targets as busy.
+
+- Usage:
+  ```
+  cpoutil show oe fwversion  [OE_INDEX] [--json]
+  cpoutil show els fwversion [ELS_INDEX] [--json]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo cpoutil show els fwversion 0
+  ELS0:
+    Image A Version: 1.2.0
+    Image B Version: 1.1.0
+    Factory Image Version: 1.0.0
+    Running Image: A
+    Committed Image: A
+    Active Firmware: 1.2.0 (Image A)
+    Inactive Firmware: 1.1.0 (Image B)
+
+  admin@sonic:~$ sudo cpoutil show oe fwversion
+  OE0:
+    Active Firmware: 2.1
+    Inactive Firmware: 2.0
+  OE1:
+    Active Firmware: 2.1
+    Inactive Firmware: 2.1
+
+  admin@sonic:~$ sudo cpoutil show oe fwversion 0 --json
+  {
+      "oe0": {
+          "Active Firmware": "2.1",
+          "Active Image": "N/A",
+          "Inactive Firmware": "2.0",
+          "Inactive Image": "N/A"
+      }
+  }
+  ```
+
+## CPO Utilities config commands
+
+**cpoutil config interface tx-disable**
+
+This command enables or disables Tx-disable on every lane of the mapped OE bank through the platform CPO object's `tx_disable()` method. The value `true` disables TX, and `false` enables TX. Unsupported platform controls report that they are not implemented.
+
+The required `-p, --port` option selects one interface or a comma-separated list. All interfaces sharing the selected OE bank are affected, including breakout subports; the command lists the affected interfaces.
+
+- Usage:
+  ```
+  cpoutil config interface tx-disable -p PORT {true|false}
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo cpoutil config interface tx-disable -p Ethernet448 true
+  Enabling Tx-disable for Ethernet448 (Ethernet448) ... OK
+  ```
+
+**cpoutil config oe|els lpmode|reset**
+
+These commands control an Optical Engine or External Laser Source through the selected endpoint's `OeBase`/`ElsfpBase` hooks. Support depends on the platform; unsupported operations report that they are not implemented. After an OE reset, the OE's ports may need application and datapath re-provisioning.
+
+- Usage:
+  ```
+  cpoutil config oe lpmode OE_INDEX {full|low}
+  cpoutil config oe reset OE_INDEX
+  cpoutil config els lpmode ELS_INDEX {full|low}
+  cpoutil config els reset ELS_INDEX
+  ```
+
+- Example (unsupported endpoint):
+  ```
+  admin@sonic:~$ sudo cpoutil config oe lpmode 7 low
+  Enabling low-power mode for OE7 (Ethernet448, Ethernet456, Ethernet464, Ethernet472, Ethernet480, Ethernet488, Ethernet496, Ethernet504) ... Failed
+  Error: OE set_lpmode is not implemented for this platform
+  ```
+
+## CPO Utilities EEPROM commands
+
+**cpoutil read-eeprom|write-eeprom**
+
+These commands read or write raw EEPROM data of an OE, an ELS, or the OE/ELS mapped to an interface. Without page, offset and size, `read-eeprom` dumps the standard pages; `cpoutil read-eeprom` with no target dumps every OE and ELS.
+
+The `-i, --index` option requires an integer OE or ELS index, for example `-i 0`. Device names such as `oe0` and `els0` are not accepted.
+
+Offsets 0-127 address lower memory and are valid only with page 0. Nonzero pages accept offsets 0x80-0xFF. Each operation must stay within one memory half of a CMIS page.
+
+OE and ELS raw EEPROM access is limited to the pages and memory ranges declared in their respective memory maps. Where both endpoints address the same hardware page, any range allowed by these checks can be accessed through either endpoint, including fields used by the other endpoint.
+
+`write-eeprom` prints `OK` when the platform's EEPROM write method returns a successful result. The command does not read the data back, so `OK` does not confirm that the device stored the new value. A write to a read-only address can report `OK` if the platform reports success even though the device ignores the write.
+
+- Usage:
+  ```
+  cpoutil read-eeprom oe [-i OE_INDEX] [-b BANK] [-n PAGE -o OFFSET -s SIZE]
+  cpoutil read-eeprom els [-i ELS_INDEX] [-n PAGE -o OFFSET -s SIZE]
+  cpoutil read-eeprom interface -p PORT {--oe|--els} [-n PAGE -o OFFSET -s SIZE]
+  cpoutil write-eeprom oe -i OE_INDEX [-b BANK] -n PAGE -o OFFSET -d DATA
+  cpoutil write-eeprom els -i ELS_INDEX -n PAGE -o OFFSET -d DATA
+  cpoutil write-eeprom interface -p PORT {--oe|--els} -n PAGE -o OFFSET -d DATA
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo cpoutil read-eeprom oe -i 0 -b 0 -n 0x11 -o 0x80 -s 16
+  EEPROM hexdump for OE0 bank 0h page 11h offset 80h size 16
+          00000080 44 44 44 44 ff 00 00 00  00 00 00 00 00 00 00 00 |DDDD............|
+
+  admin@sonic:~$ sudo cpoutil read-eeprom oe -i 0 -b 0 -n 0x11 -o 2 -s 1
+  Error: Invalid offset 0x02 for page 11h; valid range: 80h-FFh
+  ```
+
+## CPO Utilities firmware commands
+
+**cpoutil firmware upgrade|download|run|commit**
+
+These commands manage OE and ELS firmware from a raw firmware binary through the platform's OE and ELS endpoints. An OE or ELS is selected by its index; `all` selects every OE or every ELS in the system. `upgrade` downloads the image to the inactive firmware image, runs it and commits it: its progress bar covers the download, and a line follows while it runs and commits the image; `download`, `run` and `commit` perform one step each. Targets are processed in turn; a failure on one, including an OE or ELS that is unavailable, does not stop the others, and the command exits non-zero naming the failed and completed targets. Running new firmware may disrupt traffic on the ports the OE or ELS serves. A platform that does not implement a firmware operation reports it as not implemented. Each operation is logged to syslog with the target and, for `upgrade` and `download`, the image file name and size; an operation interrupted by Ctrl-C, SIGTERM or SIGHUP (for example a lost SSH session) is aborted and logged as aborted (a session started with `nohup` keeps running), with the targets that completed. `cpoutil` does not inspect the image; validating it is left to the OE or ELS during the download. Each step can be verified with `cpoutil show {oe|els} fwversion`.
+
+- Usage:
+  ```
+  cpoutil firmware upgrade  {oe|els} <index>|all --raw <fw.bin>
+  cpoutil firmware download {oe|els} <index>|all --raw <fw.bin>
+  cpoutil firmware run      {oe|els} <index>|all
+  cpoutil firmware commit   {oe|els} <index>|all
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo cpoutil firmware upgrade els 0 --raw els_fw.bin
+  Upgrading ELS0 firmware  [####################################]  100%
+  Upgrading ELS0 firmware: running and committing the new image ...
+  Upgrading ELS0 firmware ... OK (262144 bytes)
+
+  admin@sonic:~$ sudo cpoutil firmware upgrade oe all --raw oe_fw.bin
+  Upgrading OE0 firmware  [####################################]  100%
+  Upgrading OE0 firmware: running and committing the new image ...
+  Upgrading OE0 firmware ... OK (524288 bytes)
+  Upgrading OE1 firmware  [####################################]  100%
+  Upgrading OE1 firmware: running and committing the new image ...
+  Upgrading OE1 firmware ... OK (524288 bytes)
+
+  admin@sonic:~$ sudo cpoutil firmware download els all --raw els_fw.bin
+  Downloading ELS0 firmware  [####################################]  100%
+  Downloading ELS0 firmware ... OK (262144 bytes)
+  Downloading ELS1 firmware  [####################################]  100%
+  Downloading ELS1 firmware ... OK (262144 bytes)
+
+  admin@sonic:~$ sudo cpoutil firmware run els all
+  Running ELS0 firmware ... OK
+  Running ELS1 firmware ... OK
+
+  admin@sonic:~$ sudo cpoutil firmware commit els all
+  Committing ELS0 firmware ... OK
+  Committing ELS1 firmware ... OK
+
+  admin@sonic:~$ sudo cpoutil firmware run els 0
+  Running ELS0 firmware ... Failed
+  Error: Running ELS0 firmware failed: CDB status 0x45
+  Error: ELS firmware run failed for ELS0
+  ```
+
+Go Back To [Beginning of the document](#) or [Beginning of this section](#cpo-utilities-commands)
 
 # Static DNS Commands
 

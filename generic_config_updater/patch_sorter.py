@@ -754,7 +754,6 @@ class RemoveCreateOnlyDependencyMoveValidator:
         # Note: group is not used by this validator
         current_config = diff.current_config
         target_config = diff.target_config # Final config after applying whole patch
-        reload_config = True
 
         processed_tables = set()
         for path in self.create_only_filter.get_paths(current_config):
@@ -785,17 +784,12 @@ class RemoveCreateOnlyDependencyMoveValidator:
                     continue
 
                 if not self._validate_member(tokens, member_name,
-                                             current_config, target_config, simulated_config,
-                                             reload_config=reload_config):
+                                             current_config, target_config, simulated_config):
                     return False, None
-
-                # After first call, no need to reload again
-                reload_config = False
 
         return True, None
 
-    def _validate_member(self, tokens, member_name, current_config, target_config, simulated_config,
-                         reload_config: bool = True):
+    def _validate_member(self, tokens, member_name, current_config, target_config, simulated_config):
         table_to_check, create_only_field = tokens[0], tokens[-1]
 
         current_field = self._get_create_only_field(
@@ -824,8 +818,7 @@ class RemoveCreateOnlyDependencyMoveValidator:
 
         member_path = f"/{table_to_check}/{member_name}"
         try:
-            ref_paths = self.path_addressing.find_ref_paths(
-                member_path, simulated_config, reload_config=reload_config)
+            ref_paths = self.path_addressing.find_ref_paths(member_path, simulated_config)
         except (ValueError, KeyError) as e:
             # An unresolvable or malformed reference against the simulated intermediate config
             # raises here. The motivating case: a create-only field change (e.g. a PORT breakout
@@ -988,26 +981,24 @@ class NoDependencyMoveValidator:
         self.logger = genericUpdaterLogging.get_logger(title="Patch Sorter - NoDependency")
 
     def validate(self, group: JsonMoveGroup, diff, simulated_config) -> Tuple[bool, Optional[str]]:
-        reload_config = True
         # Note: all moves in a group are guaranteed to be the same operation type
         for move in group:
-            if not self.__validate_move(move, diff, simulated_config, reload_config=reload_config):
+            if not self.__validate_move(move, diff, simulated_config):
                 return False, None
-            reload_config = False
         return True, None
 
-    def __validate_move(self, move, diff, simulated_config, reload_config: bool = True):
+    def __validate_move(self, move, diff, simulated_config):
         operation_type = move.op_type
         path = move.path
 
         if operation_type == OperationType.ADD:
             # For add operation, we check the simulated config has no dependencies between nodes under the added path
-            if not self._validate_paths_config([path], simulated_config, reload_config,
+            if not self._validate_paths_config([path], simulated_config,
                                                reject_on_unresolvable_ref=True):
                 return False
         elif operation_type == OperationType.REMOVE:
             # For remove operation, we check the current config has no dependencies between nodes under the removed path
-            if not self._validate_paths_config([path], diff.current_config, reload_config):
+            if not self._validate_paths_config([path], diff.current_config):
                 return False
         elif operation_type == OperationType.REPLACE:
             if not self._validate_replace(move, diff, simulated_config):
@@ -1054,11 +1045,11 @@ class NoDependencyMoveValidator:
         # so _currently_loaded_hash will match and find_ref_paths skips loadData.
         # Then validate deleted_paths against current_config (requires a fresh loadData).
         # This ordering gives 2 loadData calls instead of 3 for REPLACE operations.
-        if not self._validate_paths_config(added_paths, simulated_config, reload_config=True,
+        if not self._validate_paths_config(added_paths, simulated_config,
                                            reject_on_unresolvable_ref=True):
             return False
 
-        if not self._validate_paths_config(deleted_paths, diff.current_config, reload_config=True):
+        if not self._validate_paths_config(deleted_paths, diff.current_config):
             return False
 
         return True
@@ -1125,7 +1116,7 @@ class NoDependencyMoveValidator:
 
         return deleted_paths, added_paths
 
-    def _validate_paths_config(self, paths, config, reload_config: bool = True,
+    def _validate_paths_config(self, paths, config,
                                reject_on_unresolvable_ref: bool = False):
         """
         validates all config under paths do not have config and its references
@@ -1138,11 +1129,14 @@ class NoDependencyMoveValidator:
         than aborting. When 'config' is diff.current_config (a valid committed state) the flag stays
         False: such an error there is genuine and must surface instead of being silently swallowed.
         Scope is limited to reference-resolution errors; a loadData failure
-        (sonic_yang.SonicYangException) is not caught because the config is already loaded into the sy
-        singleton by FullConfigMoveValidator, so find_ref_paths skips loadData for it.
+        (sonic_yang.SonicYangException) is never caught here. Both configs that reach this method
+        are ones that load: simulated_config has just been validated by FullConfigMoveValidator,
+        and diff.current_config is a committed state. Whether find_ref_paths reloads either of
+        them is its own business. A load that does fail is therefore genuine and must abort the
+        sort rather than be swallowed as a rejected move.
         """
         try:
-            refs = self.path_addressing.find_ref_paths(paths, config, reload_config=reload_config)
+            refs = self.path_addressing.find_ref_paths(paths, config)
         except (ValueError, KeyError) as e:
             if reject_on_unresolvable_ref:
                 self.logger.log_debug(
@@ -1354,7 +1348,12 @@ class BulkLeafListMoveGenerator:
 
             if isinstance(current_val, list) and isinstance(target_val, list):
                 # Only handle leaf-lists (lists of scalars)
+                # An empty target leaf-list is deliberately excluded: a bulk
+                # REPLACE with [] serializes to an empty string in CONFIG_DB,
+                # which is an invalid state. Those transitions are left to the
+                # granular removal generators, which remove the field instead.
                 if (current_val != target_val and
+                        len(target_val) > 0 and
                         self._is_leaf_list(current_val) and
                         self._is_leaf_list(target_val)):
                     yield JsonMoveGroup(
@@ -1393,9 +1392,12 @@ class BulkKeyLevelMoveGenerator:
             # If the number of separators changed, do not group these operations with the previous ones.
             num_separators = key.count("|")
             if group is not None and (prev_num_separators != num_separators or table != prev_table):
-                # Special case if we are deleting all the current keys in a table to emit a table delete too
-                if len(list(group)) == len(diff.current_config[table if prev_table == "" else prev_table]):
-                    group.append(JsonMove(diff, OperationType.REMOVE, [table]))
+                # Special case if we are deleting all the current keys in a table to emit a table delete too.
+                # NOTE: the group belongs to prev_table -- `table` is already the *next* table, the one
+                #       whose first key triggered this flush -- so both the count check and the table
+                #       delete must name prev_table.
+                if len(group) == len(diff.current_config[prev_table]):
+                    group.append(JsonMove(diff, OperationType.REMOVE, [prev_table]))
                 yield group
                 group = None
 
@@ -1408,9 +1410,12 @@ class BulkKeyLevelMoveGenerator:
 
         # Pending group, emit
         if group is not None:
-            # Special case if we are deleting all the current keys in a table to emit a table delete too
-            if len(list(group)) == len(diff.current_config[table]):
-                group.append(JsonMove(diff, OperationType.REMOVE, [table]))
+            # Special case if we are deleting all the current keys in a table to emit a table delete too.
+            # prev_table is the group's table here too: the loop above always assigns it, so on exit it
+            # holds the same value as table. Naming it at both emits keeps the note above true of the
+            # whole loop rather than of one site.
+            if len(group) == len(diff.current_config[prev_table]):
+                group.append(JsonMove(diff, OperationType.REMOVE, [prev_table]))
             yield group
 
         prev_num_separators = -1
@@ -1528,7 +1533,6 @@ class BulkLowLevelMoveGenerator:
     generator as the normal LowLevelMoveGenerator will generate the extendable moves.
     """
     def __init__(self, path_addressing):
-        self.diff = None
         self.path_addressing = path_addressing
         self.requiredval = RequiredValueIdentifier(path_addressing)
 
@@ -1546,26 +1550,23 @@ class BulkLowLevelMoveGenerator:
             yield move
 
     def generate_remove(self, diff, min_moves: int = 2, restricted_only: bool = False):
-        self.diff = diff
         tokens = []
 
-        for move in self.__traverse(OperationType.REMOVE, self.diff.current_config, self.diff.target_config, tokens,
+        for move in self.__traverse(diff, OperationType.REMOVE, diff.current_config, diff.target_config, tokens,
                                     min_moves, restricted_only):
             yield move
 
     def generate_replace(self, diff, min_moves: int = 2, restricted_only: bool = False):
-        self.diff = diff
         tokens = []
 
-        for move in self.__traverse(OperationType.REPLACE, self.diff.current_config, self.diff.target_config, tokens,
+        for move in self.__traverse(diff, OperationType.REPLACE, diff.current_config, diff.target_config, tokens,
                                     min_moves, restricted_only):
             yield move
 
     def generate_add(self, diff, min_moves: int = 2, restricted_only: bool = False):
-        self.diff = diff
         tokens = []
 
-        for move in self.__traverse(OperationType.ADD, self.diff.current_config, self.diff.target_config, tokens,
+        for move in self.__traverse(diff, OperationType.ADD, diff.current_config, diff.target_config, tokens,
                                     min_moves, restricted_only):
             yield move
 
@@ -1579,10 +1580,11 @@ class BulkLowLevelMoveGenerator:
             return True
         return rv
 
-    def __traverse(self, op, current_ptr, target_ptr, tokens, min_moves, restricted_only: bool = False):
+    def __traverse(self, diff, op, current_ptr, target_ptr, tokens, min_moves, restricted_only: bool = False):
         if isinstance(current_ptr, dict):
             if self.__children_are_leafs(current_ptr) and self.__children_are_leafs(target_ptr):
-                for move in self.__output_bulk_move(op, current_ptr, target_ptr, tokens, min_moves, restricted_only):
+                for move in self.__output_bulk_move(
+                        diff, op, current_ptr, target_ptr, tokens, min_moves, restricted_only):
                     yield move
                 return
 
@@ -1603,7 +1605,8 @@ class BulkLowLevelMoveGenerator:
                     continue
 
                 tokens.append(key)
-                for move in self.__traverse(op, current_ptr[key], target_ptr[key], tokens, min_moves, restricted_only):
+                for move in self.__traverse(
+                        diff, op, current_ptr[key], target_ptr[key], tokens, min_moves, restricted_only):
                     yield move
                 tokens.pop()
             return
@@ -1617,50 +1620,52 @@ class BulkLowLevelMoveGenerator:
                 return False
         return True
 
-    def __output_bulk_move(self, op, current_ptr, target_ptr, tokens, min_moves, restricted_only):
+    def __output_bulk_move(self, diff, op, current_ptr, target_ptr, tokens, min_moves, restricted_only):
         match op:
             case OperationType.REMOVE:
-                for move in self.__output_bulk_remove(current_ptr, target_ptr, tokens, min_moves, restricted_only):
+                for move in self.__output_bulk_remove(
+                        diff, current_ptr, target_ptr, tokens, min_moves, restricted_only):
                     yield move
             case OperationType.REPLACE:
-                for move in self.__output_bulk_replace(current_ptr, target_ptr, tokens, min_moves, restricted_only):
+                for move in self.__output_bulk_replace(
+                        diff, current_ptr, target_ptr, tokens, min_moves, restricted_only):
                     yield move
             case OperationType.ADD:
-                for move in self.__output_bulk_add(current_ptr, target_ptr, tokens, min_moves, restricted_only):
+                for move in self.__output_bulk_add(diff, current_ptr, target_ptr, tokens, min_moves, restricted_only):
                     yield move
 
-    def __output_bulk_add(self, current_ptr, target_ptr, tokens, min_moves, restricted_only):
+    def __output_bulk_add(self, diff, current_ptr, target_ptr, tokens, min_moves, restricted_only):
         group = JsonMoveGroup(self.__class__.__name__,)
         for key in target_ptr:
             if current_ptr.get(key) is None and not self.__restricted_key(tokens, key, invert=restricted_only):
                 tokens.append(key)
-                group.append(JsonMove(self.diff, OperationType.ADD, tokens, tokens))
+                group.append(JsonMove(diff, OperationType.ADD, tokens, tokens))
                 tokens.pop()
 
         # Not a bulk move if there's not more than one action to take
         if len(group) >= min_moves:
             yield group
 
-    def __output_bulk_remove(self, current_ptr, target_ptr, tokens, min_moves, restricted_only):
+    def __output_bulk_remove(self, diff, current_ptr, target_ptr, tokens, min_moves, restricted_only):
         group = JsonMoveGroup(self.__class__.__name__,)
         for key in current_ptr:
             if target_ptr.get(key) is None and not self.__restricted_key(tokens, key, invert=restricted_only):
                 tokens.append(key)
-                group.append(JsonMove(self.diff, OperationType.REMOVE, tokens))
+                group.append(JsonMove(diff, OperationType.REMOVE, tokens))
                 tokens.pop()
 
         # Not a bulk move if there's not more than one action to take
         if len(group) >= min_moves:
             yield group
 
-    def __output_bulk_replace(self, current_ptr, target_ptr, tokens, min_moves, restricted_only):
+    def __output_bulk_replace(self, diff, current_ptr, target_ptr, tokens, min_moves, restricted_only):
         group = JsonMoveGroup(self.__class__.__name__,)
         for key in current_ptr:
             target_val = target_ptr.get(key)
             if (target_val is not None and target_val != current_ptr.get(key) and
                     not self.__restricted_key(tokens, key, invert=restricted_only)):
                 tokens.append(key)
-                group.append(JsonMove(self.diff, OperationType.REPLACE, tokens, tokens))
+                group.append(JsonMove(diff, OperationType.REPLACE, tokens, tokens))
                 tokens.pop()
 
         # Not a bulk move if there's not more than one action to take
@@ -1679,35 +1684,33 @@ class RemoveCreateOnlyDependencyMoveGenerator:
     def generate(self, diff):
         current_config = diff.current_config
         target_config = diff.target_config # Final config after applying whole patch
-        reload_config = True
 
-        for path in self.create_only_filter.get_paths(current_config):
+        # Walk the target config to find both a field changing value and a field being added.
+        # A field deleted from the target is never visited, the rest of the sorter handles it.
+        for path in self.create_only_filter.get_paths(target_config):
             tokens = self.path_addressing.get_path_tokens(path)
             current_field = self.__fetch_path(current_config, tokens)
             target_field = self.__fetch_path(target_config, tokens)
 
-            # If field is deleted or created we don't care, we only care when it was
-            # already set and is changing value.
-            if current_field is None or target_field is None or current_field == target_field:
+            if current_field == target_field:
                 continue
 
             # Create only filters may reference an exact leaf, but it's really the parent that is the
             # object we're after.
             tokens.pop()
 
-            # First see if there are any dependents for the exact path
-            for move in self.__remove_dependents(diff, tokens, reload_config=reload_config,
-                                                 remove_parent=False):
-                yield move
+            # A field whose parent does not exist yet is created with it, nothing to tear down.
+            if self.__fetch_path(current_config, tokens) is None:
+                continue
 
-            # No need to reload config after first call
-            reload_config = False
+            # First see if there are any dependents for the exact path
+            for move in self.__remove_dependents(diff, tokens, remove_parent=False):
+                yield move
 
             yield self.__remove_nonempty(diff, tokens)
 
             # If that didn't work, likely the parents of the dependent path needs to be removed.
-            for move in self.__remove_dependents(diff, tokens, reload_config=reload_config,
-                                                 remove_parent=True):
+            for move in self.__remove_dependents(diff, tokens, remove_parent=True):
                 yield move
 
             # Remove self again after removing the parents of dependents
@@ -1743,7 +1746,6 @@ class RemoveCreateOnlyDependencyMoveGenerator:
         self,
         diff: Diff,
         tokens: List[str],
-        reload_config: bool,
         remove_parent: bool,
         recursion_depth: int = 0,
     ):
@@ -1752,14 +1754,14 @@ class RemoveCreateOnlyDependencyMoveGenerator:
 
         config = diff.current_config
         path = self.path_addressing.create_path(tokens)
-        ref_paths = self.path_addressing.find_ref_paths(path, config, reload_config)
+        ref_paths = self.path_addressing.find_ref_paths(path, config)
         for ref in ref_paths:
             ref_tokens = self.path_addressing.get_path_tokens(ref)
             if remove_parent:
                 ref_tokens.pop()
 
             # Recurse since there could be a dependency chain
-            for move in self.__remove_dependents(diff, ref_tokens, reload_config=False,
+            for move in self.__remove_dependents(diff, ref_tokens,
                                                  remove_parent=remove_parent, recursion_depth=recursion_depth+1):
                 yield move
 
@@ -1772,20 +1774,18 @@ class LowLevelMoveGenerator:
     where the path of the move does not have children.
     """
     def __init__(self, path_addressing):
-        self.diff = None
         self.path_addressing = path_addressing
 
     def generate(self, diff):
-        self.diff = diff
-        current_ptr = self.diff.current_config
-        target_ptr = self.diff.target_config
+        current_ptr = diff.current_config
+        target_ptr = diff.target_config
         current_tokens = []
         target_tokens = []
 
-        for move in self._traverse(current_ptr, target_ptr, current_tokens, target_tokens):
+        for move in self._traverse(diff, current_ptr, target_ptr, current_tokens, target_tokens):
             yield move
 
-    def _traverse(self, current_ptr, target_ptr, current_tokens, target_tokens):
+    def _traverse(self, diff, current_ptr, target_ptr, current_tokens, target_tokens):
         """
         Traverses the current/target config trees.
         The given ptrs can be:
@@ -1796,7 +1796,7 @@ class LowLevelMoveGenerator:
         list of dict is not allowed
         """
         if isinstance(current_ptr, list) or isinstance(target_ptr, list):
-            for move in self._traverse_list(current_ptr, target_ptr, current_tokens, target_tokens):
+            for move in self._traverse_list(diff, current_ptr, target_ptr, current_tokens, target_tokens):
                 yield move
             return
 
@@ -1805,22 +1805,22 @@ class LowLevelMoveGenerator:
                 current_tokens.append(key)
                 if key in target_ptr:
                     target_tokens.append(key)
-                    for move in self._traverse(current_ptr[key], target_ptr[key], current_tokens, target_tokens):
+                    for move in self._traverse(diff, current_ptr[key], target_ptr[key], current_tokens, target_tokens):
                         yield move
                     target_tokens.pop()
                 else:
-                    for move in self._traverse_current(current_ptr[key], current_tokens):
+                    for move in self._traverse_current(diff, current_ptr[key], current_tokens):
                         yield move
 
                 current_tokens.pop()
 
             for key in target_ptr:
                 if key in current_ptr:
-                    continue # Already tried in the previous loop
+                    continue  # Already tried in the previous loop
 
                 target_tokens.append(key)
                 current_tokens.append(key)
-                for move in self._traverse_target(target_ptr[key], current_tokens, target_tokens):
+                for move in self._traverse_target(diff, target_ptr[key], current_tokens, target_tokens):
                     yield move
                 current_tokens.pop()
                 target_tokens.pop()
@@ -1828,10 +1828,10 @@ class LowLevelMoveGenerator:
             return
 
         # The current/target ptr are neither dict nor list, so they might be string, int, float, bool
-        for move in self._traverse_value(current_ptr, target_ptr, current_tokens, target_tokens):
+        for move in self._traverse_value(diff, current_ptr, target_ptr, current_tokens, target_tokens):
             yield move
 
-    def _traverse_list(self, current_ptr, target_ptr, current_tokens, target_tokens):
+    def _traverse_list(self, diff, current_ptr, target_ptr, current_tokens, target_tokens):
         # if same elements different order, just sort by replacing whole list
         # Example:
         #   current: [1, 2, 3, 4]
@@ -1840,7 +1840,7 @@ class LowLevelMoveGenerator:
         current_dict_cnts = self._list_to_dict_with_count(current_ptr)
         target_dict_cnts = self._list_to_dict_with_count(target_ptr)
         if current_dict_cnts == target_dict_cnts:
-            for move in self._traverse_value(current_ptr, target_ptr, current_tokens, target_tokens):
+            for move in self._traverse_value(diff, current_ptr, target_ptr, current_tokens, target_tokens):
                 yield move
             return
 
@@ -1850,7 +1850,7 @@ class LowLevelMoveGenerator:
             for current_index, current_item in enumerate(current_ptr):
                 if current_dict_cnts[current_item] > target_dict_cnts.get(current_item, 0):
                     current_tokens.append(current_index)
-                    for move in self._traverse_current_value(current_item, current_tokens):
+                    for move in self._traverse_current_value(diff, current_item, current_tokens):
                         yield move
                     current_tokens.pop()
         # Try add
@@ -1861,7 +1861,7 @@ class LowLevelMoveGenerator:
                     index = min(current_cnt, target_index)
                     current_tokens.append(index)
                     target_tokens.append(target_index)
-                    for move in self._traverse_target_value(target_item, current_tokens, target_tokens):
+                    for move in self._traverse_target_value(diff, target_item, current_tokens, target_tokens):
                         yield move
                     target_tokens.pop()
                     current_tokens.pop()
@@ -1871,63 +1871,64 @@ class LowLevelMoveGenerator:
             for current_index, current_item in enumerate(current_ptr):
                 for target_index, target_item in enumerate(target_ptr):
                     if current_dict_cnts[current_item] > target_dict_cnts.get(current_item, 0) and \
-                    target_dict_cnts[target_item] > current_dict_cnts.get(target_item, 0):
+                            target_dict_cnts[target_item] > current_dict_cnts.get(target_item, 0):
                         current_tokens.append(current_index)
                         target_tokens.append(target_index)
-                        for move in self._traverse_value(current_item, target_item, current_tokens, target_tokens):
+                        for move in self._traverse_value(
+                                diff, current_item, target_item, current_tokens, target_tokens):
                             yield move
                         target_tokens.pop()
                         current_tokens.pop()
 
-    def _traverse_value(self, current_value, target_value, current_tokens, target_tokens):
+    def _traverse_value(self, diff, current_value, target_value, current_tokens, target_tokens):
         if current_value == target_value:
             return
 
         yield JsonMoveGroup(
             self.__class__.__name__,
-            JsonMove(self.diff, OperationType.REPLACE, current_tokens, target_tokens),
+            JsonMove(diff, OperationType.REPLACE, current_tokens, target_tokens),
         )
 
-    def _traverse_current(self, ptr, current_tokens):
+    def _traverse_current(self, diff, ptr, current_tokens):
         if isinstance(ptr, list):
-            for move in self._traverse_current_list(ptr, current_tokens):
+            for move in self._traverse_current_list(diff, ptr, current_tokens):
                 yield move
             return
 
         if isinstance(ptr, dict):
             if len(ptr) == 0:
-                yield JsonMoveGroup(self.__class__.__name__, JsonMove(self.diff, OperationType.REMOVE, current_tokens))
+                yield JsonMoveGroup(self.__class__.__name__, JsonMove(diff, OperationType.REMOVE, current_tokens))
                 return
 
             for key in ptr:
                 current_tokens.append(key)
-                for move in self._traverse_current(ptr[key], current_tokens):
+                for move in self._traverse_current(diff, ptr[key], current_tokens):
                     yield move
                 current_tokens.pop()
 
             return
 
         # ptr is not a dict nor a list, it can be string, int, float, bool
-        for move in self._traverse_current_value(ptr, current_tokens):
+        for move in self._traverse_current_value(diff, ptr, current_tokens):
             yield move
 
-    def _traverse_current_list(self, ptr, current_tokens):
+    def _traverse_current_list(self, diff, ptr, current_tokens):
         if len(ptr) <= 1:
-            yield JsonMoveGroup(self.__class__.__name__, JsonMove(self.diff, OperationType.REMOVE, current_tokens))
+            yield JsonMoveGroup(self.__class__.__name__, JsonMove(diff, OperationType.REMOVE, current_tokens))
             return
 
         for index, val in enumerate(ptr):
             current_tokens.append(index)
-            for move in self._traverse_current_value(val, current_tokens):
+            for move in self._traverse_current_value(diff, val, current_tokens):
                 yield move
             current_tokens.pop()
 
-    def _traverse_current_value(self, val, current_tokens):
-        yield JsonMoveGroup(self.__class__.__name__, JsonMove(self.diff, OperationType.REMOVE, current_tokens))
+    def _traverse_current_value(self, diff, val, current_tokens):
+        yield JsonMoveGroup(self.__class__.__name__, JsonMove(diff, OperationType.REMOVE, current_tokens))
 
-    def _traverse_target(self, ptr, current_tokens, target_tokens):
+    def _traverse_target(self, diff, ptr, current_tokens, target_tokens):
         if isinstance(ptr, list):
-            for move in self._traverse_target_list(ptr, current_tokens, target_tokens):
+            for move in self._traverse_target_list(diff, ptr, current_tokens, target_tokens):
                 yield move
             return
 
@@ -1935,14 +1936,14 @@ class LowLevelMoveGenerator:
             if len(ptr) == 0:
                 yield JsonMoveGroup(
                     self.__class__.__name__,
-                    JsonMove(self.diff, OperationType.ADD, current_tokens, target_tokens),
+                    JsonMove(diff, OperationType.ADD, current_tokens, target_tokens),
                 )
                 return
 
             for key in ptr:
                 current_tokens.append(key)
                 target_tokens.append(key)
-                for move in self._traverse_target(ptr[key], current_tokens, target_tokens):
+                for move in self._traverse_target(diff, ptr[key], current_tokens, target_tokens):
                     yield move
                 target_tokens.pop()
                 current_tokens.pop()
@@ -1950,14 +1951,14 @@ class LowLevelMoveGenerator:
             return
 
         # target configs are not dict nor list, so handle them as string, int, bool, float
-        for move in self._traverse_target_value(ptr, current_tokens, target_tokens):
+        for move in self._traverse_target_value(diff, ptr, current_tokens, target_tokens):
             yield move
 
-    def _traverse_target_list(self, ptr, current_tokens, target_tokens):
+    def _traverse_target_list(self, diff, ptr, current_tokens, target_tokens):
         if len(ptr) == 0:
             yield JsonMoveGroup(
                 self.__class__.__name__,
-                JsonMove(self.diff, OperationType.ADD, current_tokens, target_tokens),
+                JsonMove(diff, OperationType.ADD, current_tokens, target_tokens),
             )
             return
 
@@ -1966,15 +1967,15 @@ class LowLevelMoveGenerator:
             # in such case any item should be added at first location i.e. 0
             current_tokens.append(0)
             target_tokens.append(index)
-            for move in self._traverse_target_value(val, current_tokens, target_tokens):
+            for move in self._traverse_target_value(diff, val, current_tokens, target_tokens):
                 yield move
             target_tokens.pop()
             current_tokens.pop()
 
-    def _traverse_target_value(self, val, current_tokens, target_tokens):
+    def _traverse_target_value(self, diff, val, current_tokens, target_tokens):
         yield JsonMoveGroup(
             self.__class__.__name__,
-            JsonMove(self.diff, OperationType.ADD, current_tokens, target_tokens),
+            JsonMove(diff, OperationType.ADD, current_tokens, target_tokens),
         )
 
     def _list_to_dict_with_count(self, items):
@@ -2152,7 +2153,7 @@ class DeleteRefsMoveExtender:
         if operation_type != OperationType.REMOVE:
             return
 
-        for ref_path in self.path_addressing.find_ref_paths(move.path, diff.current_config, reload_config=True):
+        for ref_path in self.path_addressing.find_ref_paths(move.path, diff.current_config):
             yield JsonMove(diff, OperationType.REMOVE, self.path_addressing.get_path_tokens(ref_path))
 
 
@@ -2406,7 +2407,7 @@ class StrictPatchSorter:
         if not(self.patch_wrapper.validate_config_db_patch_has_yang_models(patch)):
             raise ValueError(f"Given patch is not valid because it has changes to tables without YANG models")
 
-        target_config = self.patch_wrapper.simulate_patch(patch, current_config)
+        target_config = self.patch_wrapper.simulate_config_db_patch(patch, current_config)
 
         # Validate target config
         self.logger.log_info("Validating target config according to YANG models.")
@@ -2596,7 +2597,7 @@ class NonStrictPatchSorter:
 
     def sort(self, patch, algorithm=Algorithm.DFS, trace_io: Optional[IO] = None):
         current_config = self.config_wrapper.get_config_db_as_json()
-        target_config = self.patch_wrapper.simulate_patch(patch, current_config)
+        target_config = self.patch_wrapper.simulate_config_db_patch(patch, current_config)
 
         # Splitting current/target config based on YANG covered vs non-YANG covered configs
         self.logger.log_info("Splitting current/target config based on YANG covered vs non-YANG covered configs.")
@@ -2658,7 +2659,7 @@ class PatchSorter:
 
     def sort(self, patch, algorithm=Algorithm.DFS, preloaded_current_config=None, trace_io: Optional[IO] = None):
         current_config = preloaded_current_config if preloaded_current_config else self.config_wrapper.get_config_db_as_json()
-        target_config = self.patch_wrapper.simulate_patch(patch, current_config)
+        target_config = self.patch_wrapper.simulate_config_db_patch(patch, current_config)
 
         diff = Diff(copy.deepcopy(current_config), target_config)
 

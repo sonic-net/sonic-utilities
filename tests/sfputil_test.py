@@ -71,6 +71,25 @@ EMPTY_DOM_VALUES = """        ChannelMonitorValues:
 
 """
 
+
+@pytest.fixture
+def pluggable_port_mapping(monkeypatch):
+    """Initialize port selection for callbacks invoked without their parent CLI."""
+    names = ("Ethernet0", "Ethernet4", "Ethernet8", "Ethernet12", "Ethernet16",
+             "Ethernet28", "Ethernet36", "Ethernet40", "Ethernet44")
+    physical_ports = {name: [index] for index, name in enumerate(names, start=1)}
+    ports = MagicMock()
+    ports.logical = list(names)
+    ports.is_logical_port.side_effect = lambda name: name in physical_ports
+    ports.get_logical_to_physical.side_effect = physical_ports.get
+    chassis = MagicMock()
+    chassis.get_cpo.return_value = None
+    monkeypatch.setattr(sfputil, "platform_sfputil", ports)
+    monkeypatch.setattr(sfputil, "platform_chassis", chassis)
+    monkeypatch.setattr(sfputil_debug.platform_sfputil_helper, "platform_sfputil", ports)
+    monkeypatch.setattr(sfputil_debug.platform_sfputil_helper, "platform_chassis", chassis)
+
+
 class TestSfputil(object):
     def test_format_dict_value_to_string(self):
         sorted_key_table = [
@@ -417,6 +436,8 @@ class TestSfputil(object):
             'CPO',
             True,
             {
+                'temperature': '42.0',
+                'RLM1Laser1Power': '7.0mW',
                 'els_temperature': '16.16',
                 'els_voltage': '3.396',
                 'els_temphighalarm': '80.0',
@@ -438,25 +459,8 @@ class TestSfputil(object):
         ChannelMonitorValues:
         ChannelThresholdValues:
         ModuleMonitorValues:
+                Temperature: 42.0C
         ModuleThresholdValues:
-        ELSMonitorValues:
-                ELS Temperature: 16.16C
-                ELS Vcc: 3.396Volts
-        ELSThresholdValues:
-                ELS TempHighAlarm: 80.0C
-                ELS TempHighWarning: 70.0C
-                ELS TempLowAlarm: -5.0C
-                ELS TempLowWarning: 0.0C
-                ELS TxBiasHighAlarm: 162.5mA
-                ELS TxBiasHighWarning: 156.248mA
-                ELS TxPowerHighAlarm: 7.0mW
-                ELS TxPowerHighWarning: 4.0mW
-                ELS TxPowerLowAlarm: -6.9mW
-                ELS TxPowerLowWarning: -2.9mW
-                ELS VccHighAlarm: 3.63Volts
-                ELS VccHighWarning: 3.465Volts
-                ELS VccLowAlarm: 2.97Volts
-                ELS VccLowWarning: 3.135Volts
 '''
         )])
     def test_convert_dom_to_output_string(self, sfp_type, is_sfp_cmis, dom_info_dict, expected_output):
@@ -479,7 +483,7 @@ class TestSfputil(object):
         assert result.output.rstrip() == 'sfputil version {}'.format(sfputil.VERSION)
 
     @patch('sfputil.main.is_port_type_rj45', MagicMock(return_value=False))
-    def test_error_status_from_db(self):
+    def test_error_status_from_db(self, pluggable_port_mapping):
         db = Db()
         expected_output = [['Ethernet0', 'Blocking Error|High temperature'],
                            ['Ethernet4', 'OK'],
@@ -498,7 +502,7 @@ class TestSfputil(object):
         assert output == expected_output_ethernet0
 
     @patch('sfputil.main.is_port_type_rj45', MagicMock(return_value=True))
-    def test_error_status_from_db_RJ45(self):
+    def test_error_status_from_db_RJ45(self, pluggable_port_mapping):
         db = Db()
         expected_output = [['Ethernet0', 'N/A'],
                            ['Ethernet4', 'N/A'],
@@ -563,6 +567,19 @@ class TestSfputil(object):
         mock_api.get_module_fw_info.return_value = {'info' : ""}
         runner = CliRunner()
         result = runner.invoke(sfputil.cli.commands['show'].commands['fwversion'], ["Ethernet0"])
+        assert result.exit_code == 0
+
+    @patch('sfputil.main.platform_chassis')
+    @patch('sfputil.main.logical_port_to_physical_port_index', MagicMock(return_value=1))
+    def test_firmware_show(self, mock_chassis):
+        mock_sfp = MagicMock()
+        mock_api = MagicMock()
+        mock_sfp.get_xcvr_api = MagicMock(return_value=mock_api)
+        mock_sfp.get_presence.return_value = True
+        mock_chassis.get_sfp = MagicMock(return_value=mock_sfp)
+        mock_api.get_module_fw_info.return_value = {'info': ""}
+        runner = CliRunner()
+        result = runner.invoke(sfputil.cli.commands['firmware'].commands['show'], ["Ethernet0"])
         assert result.exit_code == 0
 
     @patch('sfputil.main.platform_chassis')
@@ -715,6 +732,55 @@ Ethernet0  On
         assert "This functionality is currently not implemented for this platform" in result.output
 
     @patch('sfputil.main.platform_chassis')
+    @patch('sfputil.main.logical_port_name_to_physical_port_list', MagicMock(return_value=[1]))
+    @patch('sfputil.main.platform_sfputil', MagicMock(is_logical_port=MagicMock(return_value=1)))
+    def test_lpmode_show(self, mock_chassis):
+        mock_sfp = MagicMock()
+        mock_api = MagicMock()
+        mock_sfp.get_xcvr_api = MagicMock(return_value=mock_api)
+        mock_sfp.get_lpmode.return_value = True
+        mock_sfp.get_presence = MagicMock(return_value=True)
+        mock_chassis.get_sfp = MagicMock(return_value=mock_sfp)
+        runner = CliRunner()
+        result = runner.invoke(sfputil.cli.commands['lpmode'].commands['show'], ["-p", "Ethernet0"])
+        assert result.exit_code == 0
+        expected_output = """Port       Low-power Mode
+---------  ----------------
+Ethernet0  On
+"""
+        assert result.output == expected_output
+
+        mock_sfp.get_lpmode.return_value = False
+        result = runner.invoke(sfputil.cli.commands['lpmode'].commands['show'], ["-p", "Ethernet0"])
+        assert result.exit_code == 0
+        expected_output = """Port       Low-power Mode
+---------  ----------------
+Ethernet0  Off
+"""
+        assert result.output == expected_output
+
+        mock_sfp.get_presence.return_value = False
+        result = runner.invoke(sfputil.cli.commands['lpmode'].commands['show'], ["-p", "Ethernet0"])
+        assert result.exit_code == 0
+        expected_output = """Port       Low-power Mode
+---------  ----------------
+Ethernet0  Not Present
+"""
+        assert result.output == expected_output
+
+        mock_sfp.get_presence.return_value = True
+        mock_sfp.get_lpmode.return_value = False
+        mock_sfp.get_transceiver_info = MagicMock(return_value={'type': sfputil.RJ45_PORT_TYPE})
+        mock_chassis.get_port_or_cage_type = MagicMock(return_value=sfputil.SfpBase.SFP_PORT_TYPE_BIT_RJ45)
+        result = runner.invoke(sfputil.cli.commands['lpmode'].commands['show'], ["-p", "Ethernet0"])
+        assert result.exit_code == 0
+        expected_output = """Port       Low-power Mode
+---------  ----------------
+Ethernet0  N/A
+"""
+        assert result.output == expected_output
+
+    @patch('sfputil.main.platform_chassis')
     @patch('sfputil.main.logical_port_to_physical_port_index', MagicMock(return_value=1))
     @patch('sfputil.main.is_port_type_rj45', MagicMock(return_value=True))
     def test_power_RJ45(self, mock_chassis):
@@ -773,6 +839,43 @@ Ethernet0  On
         assert result.exit_code == 0
         expected_output = "Ethernet16: SFP EEPROM is not applicable for RJ45 port\n\n\n"
         assert result.output == expected_output
+
+    @patch('sfputil.main.logical_port_to_physical_port_index', MagicMock(return_value=1))
+    @patch('sfputil.main.logical_port_name_to_physical_port_list', MagicMock(return_value=[1]))
+    @patch('sfputil.main.platform_sfputil', MagicMock(is_logical_port=MagicMock(return_value=1)))
+    @patch('sfputil.main.is_port_type_rj45', MagicMock(return_value=False))
+    @patch('sfputil.main.platform_chassis')
+    def test_show_eeprom_transceiver_info_none(self, mock_chassis):
+        """Test that sfputil show eeprom handles get_transceiver_info() returning None
+        (e.g. SFP present but EEPROM unreadable due to I2C timeout)."""
+        mock_sfp = MagicMock()
+        mock_sfp.get_presence.return_value = True
+        mock_sfp.get_transceiver_info.return_value = None
+        mock_chassis.get_sfp.return_value = mock_sfp
+
+        runner = CliRunner()
+        result = runner.invoke(sfputil.cli.commands['show'].commands['eeprom'], ["-p", "Ethernet16"])
+        assert result.exit_code == 0
+        assert "Error: Failed to read EEPROM for this port" in result.output
+        assert "Ethernet16: SFP EEPROM detected" in result.output
+
+    @patch('sfputil.main.logical_port_to_physical_port_index', MagicMock(return_value=1))
+    @patch('sfputil.main.logical_port_name_to_physical_port_list', MagicMock(return_value=[1]))
+    @patch('sfputil.main.platform_sfputil', MagicMock(is_logical_port=MagicMock(return_value=1)))
+    @patch('sfputil.main.is_port_type_rj45', MagicMock(return_value=False))
+    @patch('sfputil.main.platform_chassis')
+    def test_show_eeprom_transceiver_info_none_with_dom(self, mock_chassis):
+        """Test that sfputil show eeprom -d handles get_transceiver_info() returning None
+        without crashing when trying to access DOM data."""
+        mock_sfp = MagicMock()
+        mock_sfp.get_presence.return_value = True
+        mock_sfp.get_transceiver_info.return_value = None
+        mock_chassis.get_sfp.return_value = mock_sfp
+
+        runner = CliRunner()
+        result = runner.invoke(sfputil.cli.commands['show'].commands['eeprom'], ["-p", "Ethernet16", "-d"])
+        assert result.exit_code == 0
+        assert "Error: Failed to read EEPROM for this port" in result.output
 
     @patch('sfputil.main.logical_port_to_physical_port_index', MagicMock(return_value=1))
     @patch('sfputil.main.logical_port_name_to_physical_port_list', MagicMock(return_value=[1]))
@@ -1466,6 +1569,20 @@ EEPROM hexdump for port Ethernet4
         mock_chassis.get_sfp = MagicMock(return_value=mock_sfp)
         runner = CliRunner()
         result = runner.invoke(sfputil.cli.commands['show'].commands['fwversion'], ["Ethernet0"])
+        assert result.output == 'Show firmware version is not applicable for RJ45 port Ethernet0.\n'
+        assert result.exit_code == EXIT_FAIL
+
+    @patch('sfputil.main.platform_chassis')
+    @patch('sfputil.main.logical_port_to_physical_port_index', MagicMock(return_value=1))
+    @patch('sfputil.main.is_port_type_rj45', MagicMock(return_value=True))
+    def test_firmware_show_Rj45(self, mock_chassis):
+        mock_sfp = MagicMock()
+        mock_api = MagicMock()
+        mock_sfp.get_xcvr_api = MagicMock(return_value=mock_api)
+        mock_sfp.get_presence.return_value = True
+        mock_chassis.get_sfp = MagicMock(return_value=mock_sfp)
+        runner = CliRunner()
+        result = runner.invoke(sfputil.cli.commands['firmware'].commands['show'], ["Ethernet0"])
         assert result.output == 'Show firmware version is not applicable for RJ45 port Ethernet0.\n'
         assert result.exit_code == EXIT_FAIL
 
@@ -2191,7 +2308,8 @@ EEPROM hexdump for port Ethernet4
 
     @patch('sfputil.debug.get_logical_list')
     @patch('sfputil.debug.get_sfp_object')
-    def test_debug_loopback_capability_all_ports(self, mock_get_sfp_object, mock_get_logical_list):
+    def test_debug_loopback_capability_all_ports(
+            self, mock_get_sfp_object, mock_get_logical_list, pluggable_port_mapping):
         mock_get_logical_list.return_value = ['Ethernet0', 'Ethernet4', 'Ethernet8', 'Ethernet12']
         runner = CliRunner()
         cmd = sfputil.cli.commands['debug'].commands['loopback-capability']
@@ -2315,7 +2433,8 @@ EEPROM hexdump for port Ethernet4
 
     @patch('sfputil.debug.get_logical_list')
     @patch('sfputil.debug.get_sfp_object')
-    def test_debug_loopback_status_all_ports(self, mock_get_sfp_object, mock_get_logical_list):
+    def test_debug_loopback_status_all_ports(
+            self, mock_get_sfp_object, mock_get_logical_list, pluggable_port_mapping):
         mock_get_logical_list.return_value = ['Ethernet0', 'Ethernet4', 'Ethernet8', 'Ethernet12']
         runner = CliRunner()
         cmd = sfputil.cli.commands['debug'].commands['loopback-status']
