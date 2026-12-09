@@ -327,6 +327,45 @@ def test_reset_invalidation_does_not_affect_other_oids(clear_env):
     assert baseline_a1['system'][SYMBOL] == '400'
 
 
+def test_concurrent_clear_not_clobbered_by_stale_reset(clear_env):
+    """A display with a stale baseline must not overwrite a fresher clear.
+
+    Simulates: process A loads baseline=100, process B clears (baseline=2),
+    process A detects reset (2 < 100) and tries to persist '0'.  The CAS in
+    _persist_baseline_resets must skip because the on-disk value is now '2'
+    (from the clear), not '100' (the stale value).
+    """
+    clear_env.clear()
+    # Baseline on disk is 100 for asic0/line.
+
+    # Process A: load baseline (stale snapshot).
+    stale_baseline = stats.load_gearbox_baseline('asic0')
+    assert stale_baseline['line'][SYMBOL] == '100'
+
+    # Counter resets.
+    clear_env.data['asic0'][GB, 'COUNTERS:line'][SYMBOL] = '2'
+
+    # Process B: user clears again — baseline on disk becomes 2.
+    clear_env.clear('asic0')
+    assert stats.load_gearbox_baseline('asic0')['line'][SYMBOL] == '2'
+
+    # Process A: subtract with the stale baseline.  Detects reset (2 < 100)
+    # and tries to persist '0'.  CAS must skip because disk has '2', not '100'.
+    counters = {SYMBOL: '2'}
+    result = stats.subtract_gearbox_baseline(
+        counters, stale_baseline['line'], namespace='asic0', oid='line')
+    assert result[SYMBOL] == '2'
+
+    # Disk must still have the fresher baseline from the clear, not '0'.
+    baseline_after = stats.load_gearbox_baseline('asic0')
+    assert baseline_after['line'][SYMBOL] == '2'
+
+    # Next display: raw=3, baseline=2 → should show 1.
+    clear_env.data['asic0'][GB, 'COUNTERS:line'][SYMBOL] = '3'
+    view = clear_env.display()
+    assert view.get_counters_for_oid('line')[SYMBOL] == '1'
+
+
 def test_default_namespace_and_user_isolation(tmp_path, monkeypatch):
     monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(tmp_path))
     monkeypatch.setattr(os, 'getuid', lambda: 1000)

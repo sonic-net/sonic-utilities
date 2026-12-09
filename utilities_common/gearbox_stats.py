@@ -57,10 +57,13 @@ def load_gearbox_baseline(namespace):
         return {}
 
 
-def _persist_baseline_resets(namespace, oid, reset_names):
+def _persist_baseline_resets(namespace, oid, resets):
     """Atomically zero the given baseline counters on disk.
 
     Uses the same lock as portstat -c to prevent races with concurrent clears.
+    Each entry in resets is (counter_name, stale_value).  The on-disk value is
+    only zeroed when it still matches the stale value (compare-and-swap), so a
+    concurrent ``portstat -c`` that wrote a fresher baseline is never clobbered.
     """
     path = _cache_path()
     lock_path = path + '.lock'
@@ -74,15 +77,19 @@ def _persist_baseline_resets(namespace, oid, reset_names):
             gb = saved.get(GEARBOX_CACHE_KEY, {})
             ns_data = gb.get(ns_key, {})
             oid_data = ns_data.get(oid, {})
-            for name in reset_names:
-                oid_data[name] = '0'
-            ns_data[oid] = oid_data
-            gb[ns_key] = ns_data
-            saved[GEARBOX_CACHE_KEY] = gb
-            tmp_path = path + '.tmp'
-            with open(tmp_path, 'w') as f:
-                json.dump(saved, f)
-            os.replace(tmp_path, path)
+            changed = False
+            for name, stale_value in resets:
+                if oid_data.get(name) == stale_value:
+                    oid_data[name] = '0'
+                    changed = True
+            if changed:
+                ns_data[oid] = oid_data
+                gb[ns_key] = ns_data
+                saved[GEARBOX_CACHE_KEY] = gb
+                tmp_path = path + '.tmp'
+                with open(tmp_path, 'w') as f:
+                    json.dump(saved, f)
+                os.replace(tmp_path, path)
         finally:
             fcntl.flock(lock_file, fcntl.LOCK_UN)
             lock_file.close()
@@ -98,7 +105,7 @@ def subtract_gearbox_baseline(counters, baseline, namespace=None, oid=None):
     invocations see the zeroed baseline.
     """
     result = dict(counters)
-    reset_names = []
+    resets = []
     for name in FEC_COUNTERS:
         if name not in counters or name not in baseline:
             continue
@@ -107,11 +114,11 @@ def subtract_gearbox_baseline(counters, baseline, namespace=None, oid=None):
         except (ValueError, TypeError):
             continue
         if current < previous:
+            resets.append((name, baseline[name]))
             baseline[name] = '0'
-            reset_names.append(name)
         result[name] = str(current - int(baseline[name]))
-    if reset_names and namespace is not None and oid is not None:
-        _persist_baseline_resets(namespace, oid, reset_names)
+    if resets and namespace is not None and oid is not None:
+        _persist_baseline_resets(namespace, oid, resets)
     return result
 
 
