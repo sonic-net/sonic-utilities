@@ -212,10 +212,17 @@ def is_non_zero(value):
 
 
 class Portstat(object):
-    def __init__(self, namespace, display_option):
+    # Set when the port list read from the DB (COUNTERS_PORT_NAME_MAP, or
+    # LINECARD_PORT_STAT_TABLE on a supervisor) has entries, so a port
+    # skipped by intf_list is not reported as an empty map.
+    port_name_map_found = False
+
+    def __init__(self, namespace, display_option, intf_list=None):
         self.db = None
         self.namespace = namespace
         self.display_option = display_option
+        # Read counters only for these ports; None reads all of them.
+        self.intf_list = set(intf_list) if intf_list else None
         self.multi_asic = multi_asic_util.MultiAsic(display_option, namespace)
         if device_info.is_supervisor():
             self.db = SonicV2Connector(use_unix_socket_path=False)
@@ -274,6 +281,7 @@ class Portstat(object):
         if len(linecard_names) != lc_count:
             print("Not all linecards have published their counter values.")
             return
+        self.port_name_map_found = True
 
         # Create the dictornaries to store the counter values
         cnstat_dict = OrderedDict()
@@ -282,6 +290,9 @@ class Portstat(object):
 
         # Get the counter values from CHASSIS_STATE_DB
         for key in linecard_port_aliases:
+            port_alias = key.split("|")[-1]
+            if self.intf_list and port_alias not in self.intf_list:
+                continue
             rx_ok = self.db.get(self.db.CHASSIS_STATE_DB, key, "rx_ok")
             rx_bps = self.db.get(self.db.CHASSIS_STATE_DB, key, "rx_bps")
             rx_pps = self.db.get(self.db.CHASSIS_STATE_DB, key, "rx_pps")
@@ -303,7 +314,6 @@ class Portstat(object):
             fec_flr_predicted = self.db.get(self.db.CHASSIS_STATE_DB, key, "fec_flr_predicted")
             fec_flr_r_squared = self.db.get(self.db.CHASSIS_STATE_DB, key, "fec_flr_r_squared")
             fec_max_t = self.db.get(self.db.CHASSIS_STATE_DB, key, "fec_max_t")
-            port_alias = key.split("|")[-1]
             cnstat_dict[port_alias] = NStats._make([rx_ok, rx_err, rx_drop, rx_ovr, tx_ok, tx_err, tx_drop, tx_ovr] +
                                                    [STATUS_NA] * (len(NStats._fields) - 8))._asdict()
             ratestat_dict[port_alias] = RateStats._make([rx_bps, rx_pps, rx_util, tx_bps,
@@ -409,7 +419,11 @@ class Portstat(object):
         counter_table = CounterTable(self.db.get_redis_client(self.db.COUNTERS_DB))
         if counter_port_name_map is None:
             return cnstat_dict, ratestat_dict
+        if counter_port_name_map:
+            self.port_name_map_found = True
         for port in self.sorted(counter_port_name_map):
+            if self.intf_list and port not in self.intf_list:
+                continue
             port_name = port.split(":")[0]
             if self.multi_asic.skip_display(constants.PORT_OBJ, port_name):
                 continue
@@ -445,7 +459,7 @@ class Portstat(object):
             Codewords are the difference against the cached snapshot (if any),
             so 'sonic-clear counters' resets the displayed values.
         """
-        if not any(key != 'time' for key in cnstat_new_dict):
+        if not self.port_name_map_found and not any(key != 'time' for key in cnstat_new_dict):
             print("FEC histogram counters are not available, COUNTERS_PORT_NAME_MAP is empty",
                   file=sys.stderr)
             sys.exit(1)
