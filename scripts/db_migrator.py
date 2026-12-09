@@ -86,7 +86,10 @@ class DBMigrator():
         self.config_source = config_source
         self.config_source_file = config_source_file or GOLDEN_CFG_FILE
         self.init_config_file = init_config_file or INIT_CFG_FILE
-        self.platform = device_info.get_platform_info().get('platform')
+        if self.config_source in (CONFIG_SOURCE_GOLDEN, CONFIG_SOURCE_CONFIG_DB):
+            self.platform = device_info.get_platform(config_db=None)
+        else:
+            self.platform = device_info.get_platform_info().get('platform')
 
         # File-based admission must still fail before connecting to CONFIG_DB.
         if self.config_source != CONFIG_SOURCE_CONFIG_DB:
@@ -732,8 +735,9 @@ class DBMigrator():
         log.log_notice('Migrate DEVICE_METADATA missing configuration')
         metadata = self.configDB.get_entry('DEVICE_METADATA', 'localhost')
         device_metadata_data = self.config_src_data["DEVICE_METADATA"]["localhost"]
-        if 'synchronous_mode' not in metadata:
-            metadata['synchronous_mode'] = device_metadata_data.get("synchronous_mode")
+        synchronous_mode = device_metadata_data.get("synchronous_mode")
+        if 'synchronous_mode' not in metadata and synchronous_mode is not None:
+            metadata['synchronous_mode'] = synchronous_mode
             self.configDB.set_entry('DEVICE_METADATA', 'localhost', metadata)
 
     def migrate_ipinip_tunnel(self):

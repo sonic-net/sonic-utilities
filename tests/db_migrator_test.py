@@ -776,6 +776,83 @@ class TestConfigSourceSelection(object):
 
     @pytest.mark.parametrize("namespace", [None, ""])
     @pytest.mark.parametrize("source,marker_enabled", [
+        ("auto", True), ("golden", False), ("golden", True), ("config-db", False), ("config-db", True)
+    ])
+    def test_native_constructor_does_not_wait_for_config_db_init(
+            self, tmp_path, monkeypatch, namespace, source, marker_enabled):
+        import db_migrator
+
+        if marker_enabled:
+            (tmp_path / "native-marker").touch()
+        selected = {"DEVICE_METADATA": {"localhost": {"hostname": "selected", "hwsku": "test"}}}
+        golden = tmp_path / "golden.json"
+        self._write_json(golden, selected)
+        config_db = mock.Mock(spec=db_migrator.ConfigDBConnector)
+        config_db.get_config.return_value = selected
+        config_db.get_table.side_effect = lambda table: selected.get(table, {})
+        config_db.get_redis_client.return_value.get.return_value = None
+        monkeypatch.setattr(db_migrator.device_info, 'hw_info_dict', {}, raising=False)
+        monkeypatch.setattr(db_migrator.device_info, 'hwsku_info', None, raising=False)
+
+        with mock.patch.object(db_migrator, 'ConfigDBConnector', return_value=config_db), \
+                mock.patch.object(db_migrator.device_info, 'ConfigDBConnector', return_value=config_db), \
+                mock.patch.object(db_migrator, 'SonicV2Connector'), \
+                mock.patch.object(db_migrator.device_info, 'get_platform', return_value="test") as platform, \
+                mock.patch.object(db_migrator.device_info, 'get_sonic_version_info',
+                                  return_value={"asic_type": "broadcom"}):
+            migrator = db_migrator.DBMigrator(
+                namespace, config_source=source,
+                config_source_file=str(golden) if source == "golden" else None
+            )
+
+        config_db.connect.assert_not_called()
+        platform.assert_called_once_with(config_db=None)
+        assert migrator.platform == "test"
+        assert config_db.get_redis_client('CONFIG_DB').get('CONFIG_DB_INITIALIZED') is None
+        config_db.set.assert_not_called()
+        config_db.set_entry.assert_not_called()
+
+    @pytest.mark.parametrize("source", ["golden", "config-db"])
+    @pytest.mark.parametrize("synchronous_mode", [None, "enable", "disable"])
+    def test_native_migration_walks_unversioned_config_without_inventing_mode(
+            self, tmp_path, monkeypatch, source, synchronous_mode):
+        import db_migrator
+
+        metadata = {"hostname": "selected", "hwsku": "test"}
+        if synchronous_mode is not None:
+            metadata["synchronous_mode"] = synchronous_mode
+        selected = {"DEVICE_METADATA": {"localhost": metadata}}
+        golden = tmp_path / "golden.json"
+        init = tmp_path / "init.json"
+        self._write_json(golden, selected)
+        self._write_json(init, {"DEVICE_METADATA": {"localhost": {"hostname": "selected"}}})
+        for table in ('CONFIG_DB', 'APPL_DB', 'STATE_DB', 'LOGLEVEL_DB'):
+            monkeypatch.setitem(dbconnector.dedicated_dbs, table, str(tmp_path / table.lower()))
+        self._write_json(tmp_path / "config_db.json", {"DEVICE_METADATA|localhost": metadata})
+
+        with mock.patch.object(db_migrator.device_info, 'get_platform_info', return_value={"platform": "test"}), \
+                mock.patch.object(db_migrator.device_info, 'get_platform', return_value="test"), \
+                mock.patch.object(db_migrator.device_info, 'get_sonic_version_info',
+                                  return_value={"asic_type": "broadcom"}):
+            migrator = db_migrator.DBMigrator(
+                None, config_source=source, init_config_file=str(init),
+                config_source_file=str(golden) if source == "golden" else None
+            )
+        assert migrator.get_version() == 'version_unknown'
+
+        migrator.migrate()
+
+        assert migrator.get_version() == migrator.CURRENT_VERSION
+        result = migrator.configDB.get_entry('DEVICE_METADATA', 'localhost')
+        if synchronous_mode is None:
+            assert 'synchronous_mode' not in result
+            client = migrator.configDB.get_redis_client(migrator.configDB.CONFIG_DB)
+            assert client.hget('DEVICE_METADATA|localhost', 'synchronous_mode') is None
+        else:
+            assert result['synchronous_mode'] == synchronous_mode
+
+    @pytest.mark.parametrize("namespace", [None, ""])
+    @pytest.mark.parametrize("source,marker_enabled", [
         ("auto", True), ("config-db", True), ("config-db", False)
     ])
     def test_loaded_source_preserves_selected_config(self, tmp_path, namespace, source, marker_enabled):
@@ -846,7 +923,9 @@ class TestConfigSourceSelection(object):
         import db_migrator
 
         with mock.patch.object(db_migrator.multi_asic, 'is_multi_asic', return_value=True), \
-                mock.patch.object(db_migrator.device_info, 'get_platform_info', return_value={"platform": "test"}), \
+                mock.patch.object(db_migrator.device_info, 'get_platform_info',
+                                  return_value={"platform": "test"}) as platform_info, \
+                mock.patch.object(db_migrator.device_info, 'get_platform') as platform, \
                 mock.patch.object(db_migrator.device_info, 'get_sonic_version_info',
                                   return_value={"asic_type": "broadcom"}), \
                 mock.patch.object(db_migrator, 'ConfigDBConnector') as connector, \
@@ -855,6 +934,8 @@ class TestConfigSourceSelection(object):
             migrator = db_migrator.DBMigrator(namespace)
         assert migrator.config_source == db_migrator.CONFIG_SOURCE_AUTO
         assert connector.call_count == 2
+        platform_info.assert_called_once_with()
+        platform.assert_not_called()
         load_source.assert_called_once_with(namespace)
 
     @pytest.mark.parametrize("namespace", [None, ""])
@@ -946,6 +1027,20 @@ class TestMigrationAdmission(object):
                           "migrate_routing_config_mode", "migrate_tacplus", "migrate_aaa"):
             setattr(dbmgtr, operation, mock.Mock())
         return dbmgtr
+
+    @pytest.mark.parametrize("source_mode,metadata", [
+        (None, {}),
+        ("disable", {"synchronous_mode": "enable"}),
+        ("enable", {"synchronous_mode": "disable"}),
+    ])
+    def test_metadata_migration_preserves_optional_and_existing_mode(self, migrator, source_mode, metadata):
+        migrator.config_src_data["DEVICE_METADATA"]["localhost"]["synchronous_mode"] = source_mode
+        migrator.configDB.get_entry.return_value = metadata.copy()
+
+        migrator.migrate_device_metadata()
+
+        migrator.configDB.set_entry.assert_not_called()
+        assert migrator.configDB.get_entry.return_value == metadata
 
     @pytest.mark.parametrize("content,error", [
         (None, "No such file"),
