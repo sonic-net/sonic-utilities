@@ -287,9 +287,8 @@ def update_sonic_environment(bootloader, binary_image_version):
     env_file = os.path.join(env_dir, "sonic-environment")
 
     with bootloader.get_rootfs_path(new_image_dir) as new_image_squashfs_path:
+        mount_squash_fs(new_image_squashfs_path, new_image_mount)
         try:
-            mount_squash_fs(new_image_squashfs_path, new_image_mount)
-
             next_sonic_env_template_file = os.path.join(new_image_mount, SONIC_ENV_TEMPLATE_FILE)
             next_sonic_version_yml_file = os.path.join(new_image_mount, SONIC_VERSION_YML_FILE)
 
