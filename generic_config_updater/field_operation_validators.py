@@ -20,6 +20,15 @@ GCU_TABLE_MOD_CONF_FILE = f"{SCRIPT_DIR}/gcu_field_operation_validators.conf.jso
 GET_HWSKU_CMD = "sonic-cfggen -d -v DEVICE_METADATA.localhost.hwsku"
 
 
+def get_base_sku_asic(asic_mapping, hwsku):
+    """Return the ASIC for a base SKU equal to hwsku or its dash-delimited prefix, or "unknown"."""
+    hwsku_prefix = f"{hwsku.lower()}-"
+    for asic, base_skus in asic_mapping.get("base_sku_asics", {}).items():
+        if any(hwsku_prefix.startswith(f"{base_sku.lower()}-") for base_sku in base_skus):
+            return asic
+    return "unknown"
+
+
 def get_asic_name():
     asic = "unknown"
 
@@ -34,37 +43,12 @@ def get_asic_name():
 
     if asic_type in ('cisco-8000', 'cisco'):
         asic = asic_type
-    if asic_type == 'marvell-teralynx':
+    elif asic_type == 'marvell-teralynx':
         asic = "marvell-teralynx"
     elif asic_type == 'mellanox' or asic_type == 'vs' or asic_type == 'broadcom':
         proc = subprocess.Popen(GET_HWSKU_CMD, shell=True, universal_newlines=True, stdout=subprocess.PIPE)
         output, err = proc.communicate()
         hwsku = output.rstrip('\n')
-        if asic_type == 'mellanox' or asic_type == 'vs':
-            spc1_hwskus = asic_mapping["mellanox_asics"]["spc1"]
-            spc2_hwskus = asic_mapping["mellanox_asics"]["spc2"]
-            spc3_hwskus = asic_mapping["mellanox_asics"]["spc3"]
-            spc4_hwskus = asic_mapping["mellanox_asics"]["spc4"]
-            spc5_hwskus = asic_mapping["mellanox_asics"]["spc5"]
-            spc6_hwskus = asic_mapping["mellanox_asics"]["spc6"]
-            if hwsku.lower() in [spc1_hwsku.lower() for spc1_hwsku in spc1_hwskus]:
-                asic = "spc1"
-                return asic
-            if hwsku.lower() in [spc2_hwsku.lower() for spc2_hwsku in spc2_hwskus]:
-                asic = "spc2"
-                return asic
-            if hwsku.lower() in [spc3_hwsku.lower() for spc3_hwsku in spc3_hwskus]:
-                asic = "spc3"
-                return asic
-            if hwsku.lower() in [spc4_hwsku.lower() for spc4_hwsku in spc4_hwskus]:
-                asic = "spc4"
-                return asic
-            if hwsku.lower() in [spc5_hwsku.lower() for spc5_hwsku in spc5_hwskus]:
-                asic = "spc5"
-                return asic
-            if hwsku.lower() in [spc6_hwsku.lower() for spc6_hwsku in spc6_hwskus]:
-                asic = "spc6"
-                return asic
         if asic_type == 'broadcom' or asic_type == 'vs':
             broadcom_asics = asic_mapping["broadcom_asics"]
             for asic_shorthand, hwskus in broadcom_asics.items():
@@ -74,6 +58,10 @@ def get_asic_name():
                     if hwsku_cur.lower() in hwsku.lower():
                         asic = asic_shorthand
                         break
+        # Base SKUs are only considered after the explicit lookup above fails,
+        # so HWSKUs listed in broadcom_asics keep their existing mapping.
+        if asic == "unknown":
+            asic = get_base_sku_asic(asic_mapping, hwsku)
 
     return asic
 
