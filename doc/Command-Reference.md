@@ -7707,6 +7707,7 @@ This command is used for adding the IP address for an interface.
 IP address for either physical interface or for portchannel or for VLAN interface or for Loopback interface can be configured using this command.
 While configuring the IP address for the management interface "eth0", users can provide the default gateway IP address as an optional parameter from release 201911.
 
+On other interfaces, remove an existing address before re-adding it with a different prefix length.
 
 - Usage:
 
