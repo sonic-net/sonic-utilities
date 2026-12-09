@@ -6794,6 +6794,16 @@ def add_interface_ip(ctx, interface_name, ip_addr, gw, secondary):
     except ValueError as err:
         ctx.fail("IP address is not valid: {}".format(err))
 
+    if gw:
+        if interface_name != 'eth0':
+            ctx.fail("Default gateway can only be specified for eth0")
+        try:
+            gateway_ip = ipaddress.ip_address(gw)
+        except ValueError as err:
+            ctx.fail("Default gateway IP address is not valid: {}".format(err))
+        if gateway_ip.version != ip_address.version:
+            ctx.fail("Default gateway IP address family must match interface IP address")
+
     if interface_name == 'eth0':
 
         # Configuring more than 1 IPv4 or more than 1 IPv6 address fails.
