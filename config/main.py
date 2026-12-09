@@ -2,6 +2,7 @@
 
 import builtins
 import click
+from contextlib import ExitStack, contextmanager
 import datetime
 import ipaddress
 import json
@@ -9,6 +10,8 @@ import netaddr
 import netifaces
 import os
 import re
+import socket
+import stat
 import subprocess
 import sys
 import time
@@ -28,7 +31,10 @@ from generic_config_updater.main import (
 )
 from minigraph import parse_device_desc_xml, minigraph_encoder
 from natsort import natsorted
-from portconfig import get_child_ports
+from portconfig import (
+    BRKOUT_PATTERN, BreakoutCfg, get_child_ports, parse_port_config_file,
+    OPTIONAL_HWSKU_ATTRIBUTES
+)
 from socket import AF_INET, AF_INET6
 from sonic_py_common import device_info, multi_asic
 from sonic_py_common.general import getstatusoutput_noshell
@@ -107,10 +113,15 @@ DEFAULT_CONFIG_YANG_FILE = '/etc/sonic/config_yang.json'
 NAMESPACE_PREFIX = 'asic'
 INTF_KEY = "interfaces"
 DEFAULT_GOLDEN_CONFIG_DB_FILE = '/etc/sonic/golden_config_db.json'
+GOLDEN_NATIVE_MARKER = '/etc/sonic/golden_config_native_enabled'
+DB_MIGRATOR_PATH = '/usr/local/bin/db_migrator.py'
 
 INIT_CFG_FILE = '/etc/sonic/init_cfg.json'
 
 DEFAULT_NAMESPACE = ''
+DB_MIGRATION_SOURCE_AUTO = 'auto'
+DB_MIGRATION_SOURCE_GOLDEN = 'golden'
+DB_MIGRATION_SOURCE_CONFIG_DB = 'config-db'
 CFG_LOOPBACK_PREFIX = "Loopback"
 CFG_LOOPBACK_PREFIX_LEN = len(CFG_LOOPBACK_PREFIX)
 CFG_LOOPBACK_NAME_TOTAL_LEN_MAX = 11
@@ -1835,18 +1846,42 @@ def delete_bgp_peer_table():
     state_db.delete_all_by_pattern(state_db.STATE_DB, "BGP_PEER_CONFIGURED_TABLE|*")
 
 
-def migrate_db_to_lastest(namespace=DEFAULT_NAMESPACE):
+def _require_db_migrator():
+    if not os.path.isfile(DB_MIGRATOR_PATH) or not os.access(DB_MIGRATOR_PATH, os.X_OK):
+        raise click.ClickException("Golden-native configuration requires executable {}".format(DB_MIGRATOR_PATH))
+
+
+def migrate_db_to_lastest(
+        namespace=DEFAULT_NAMESPACE,
+        config_source=DB_MIGRATION_SOURCE_AUTO,
+        config_source_file=None,
+        init_config_file=None):
     # Migrate DB contents to latest version
-    db_migrator = '/usr/local/bin/db_migrator.py'
+    if config_source == DB_MIGRATION_SOURCE_AUTO and os.path.exists(GOLDEN_NATIVE_MARKER):
+        config_source = DB_MIGRATION_SOURCE_CONFIG_DB
+    if config_source != DB_MIGRATION_SOURCE_AUTO:
+        _require_db_migrator()
+    db_migrator = DB_MIGRATOR_PATH
     if os.path.isfile(db_migrator) and os.access(db_migrator, os.X_OK):
+        command = [db_migrator, '-o', 'migrate']
         if namespace is DEFAULT_NAMESPACE:
-            command = [db_migrator, '-o', 'migrate']
+            pass
         else:
-            command = [db_migrator, '-o', 'migrate', '-n', namespace]
+            command += ['-n', namespace]
+
+        if config_source != DB_MIGRATION_SOURCE_AUTO:
+            command += ['--config-source', config_source]
+            if config_source_file:
+                command += ['--config-source-file', config_source_file]
+        if init_config_file:
+            command += ['--init-config-file', init_config_file]
+
         clicommon.run_command(command, display_cmd=True)
 
 
-def multiasic_write_to_db(filename, load_sysinfo):
+def multiasic_write_to_db(filename, load_sysinfo,
+                          migration_config_source=DB_MIGRATION_SOURCE_AUTO,
+                          init_config_file=INIT_CFG_FILE):
     file_input = read_json_file(filename)
     for ns in [DEFAULT_NAMESPACE, *multi_asic.get_namespace_list()]:
         asic_name = HOST_NAMESPACE if ns == DEFAULT_NAMESPACE else ns
@@ -1883,7 +1918,15 @@ def multiasic_write_to_db(filename, load_sysinfo):
         config_db.mod_config(sonic_cfggen.FormatConverter.output_to_db(data))
         client.set(config_db.INIT_INDICATOR, 1)
 
-        migrate_db_to_lastest(ns)
+        migration_config_source_file = (
+            filename if migration_config_source == DB_MIGRATION_SOURCE_GOLDEN else None
+        )
+        migrate_db_to_lastest(
+            ns,
+            migration_config_source,
+            migration_config_source_file,
+            init_config_file
+        )
 
 
 def config_file_yang_validation(filename):
@@ -2348,10 +2391,22 @@ def list_checkpoints(ctx, time, verbose):
 @click.argument('filename', required=False)
 @clicommon.pass_db
 @try_lock(SYSTEM_RELOAD_LOCK, timeout=0)
-def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_format, bypass_lock):
+def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_format, bypass_lock,
+           migration_config_source=DB_MIGRATION_SOURCE_AUTO,
+           init_config_file=INIT_CFG_FILE):
     """Clear current configuration and import a previous saved config DB dump file.
        <filename> : Names of configuration file(s) to load, separated by comma with no spaces in between
     """
+    with ExitStack() as resources:
+        return _reload_config(
+            resources, filename, yes, load_sysinfo, no_service_restart, force,
+            file_format, migration_config_source, init_config_file
+        )
+
+
+def _reload_config(
+        resources, filename, yes, load_sysinfo, no_service_restart, force,
+        file_format, migration_config_source, init_config_file):
     CONFIG_RELOAD_NOT_READY = 1
     if not force and not no_service_restart:
         if _is_system_starting():
@@ -2373,6 +2428,14 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
     argv_str = ' '.join(['config', *sys.argv[1:]])
     log.log_notice(f"'reload' executing with command: {argv_str}")
 
+    if migration_config_source == DB_MIGRATION_SOURCE_AUTO and os.path.exists(GOLDEN_NATIVE_MARKER):
+        migration_config_source = DB_MIGRATION_SOURCE_CONFIG_DB
+    strict_migration = migration_config_source != DB_MIGRATION_SOURCE_AUTO
+    if strict_migration:
+        if multi_asic.is_multi_asic():
+            raise click.ClickException("Golden-native reload is supported only on single-ASIC devices")
+        _require_db_migrator()
+
     num_asic = multi_asic.get_num_asics()
     cfg_files = []
 
@@ -2391,10 +2454,21 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
             multiasic_validate_single_file(cfg_files[0])
             multiasic_single_file_mode = True
         elif len(cfg_files) != num_cfg_file:
+            if strict_migration:
+                raise click.ClickException("Golden-native reload requires exactly one configuration file")
             click.echo("Input {} config file(s) separated by comma for multiple files ".format(num_cfg_file))
             return
 
-    if filename is None and file_format == 'config_db':
+    if migration_config_source == DB_MIGRATION_SOURCE_CONFIG_DB:
+        selected_file = cfg_files[0] if cfg_files else (
+            DEFAULT_CONFIG_DB_FILE if file_format == 'config_db' else DEFAULT_CONFIG_YANG_FILE
+        )
+        filename = resources.enter_context(_snapshot_reload_config(selected_file, file_format))
+        cfg_files = [filename]
+        init_config_file = resources.enter_context(_snapshot_golden_native_init_config(init_config_file))
+        _read_init_config(init_config_file)
+        file_format = 'config_db'
+    elif filename is None and file_format == 'config_db':
         if not force:
             cfg_files_to_validate = [DEFAULT_CONFIG_DB_FILE]
             if multi_asic.is_multi_asic():
@@ -2469,7 +2543,12 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
         _stop_services()
 
     if multiasic_single_file_mode:
-        multiasic_write_to_db(cfg_files[0], load_sysinfo)
+        multiasic_write_to_db(
+            cfg_files[0],
+            load_sysinfo,
+            migration_config_source,
+            init_config_file
+        )
     else:
         # In Single ASIC platforms we have single DB service. In multi-ASIC platforms we have a global DB
         # service running in the host + DB services running in each ASIC namespace created per ASIC.
@@ -2507,7 +2586,7 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
 
             if file_format == 'config_db':
                 file_input = read_json_file(file)
-                if not load_sysinfo:
+                if not load_sysinfo and not strict_migration:
                     load_sysinfo = load_sysinfo_if_missing(file_input)
 
             if load_sysinfo:
@@ -2548,8 +2627,8 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
 
             config_gen_opts = []
 
-            if os.path.isfile(INIT_CFG_FILE):
-                config_gen_opts += ['-j', str(INIT_CFG_FILE)]
+            if os.path.isfile(init_config_file):
+                config_gen_opts += ['-j', str(init_config_file)]
 
             if file_format == 'config_db':
                 config_gen_opts += ['-j', str(file)]
@@ -2560,9 +2639,9 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
                 config_gen_opts += ['-n', str(namespace)]
 
             command = [SONIC_CFGGEN_PATH] + config_gen_opts + ['--write-to-db']
-
             clicommon.run_command(command, display_cmd=True)
-            client.set(config_db.INIT_INDICATOR, 1)
+            if not strict_migration:
+                client.set(config_db.INIT_INDICATOR, 1)
 
             if os.path.exists(file) and file.endswith("_configReloadStdin"):
                 # Remove tmpfile
@@ -2572,7 +2651,17 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
                     click.echo("An error occurred while removing the temporary file: {}".format(str(e)), err=True)
 
             # Migrate DB contents to latest version
-            migrate_db_to_lastest(namespace)
+            migration_config_source_file = (
+                file if migration_config_source == DB_MIGRATION_SOURCE_GOLDEN else None
+            )
+            migrate_db_to_lastest(
+                namespace,
+                migration_config_source,
+                migration_config_source_file,
+                init_config_file
+            )
+            if strict_migration and not client.set(config_db.INIT_INDICATOR, 1):
+                raise click.ClickException("Failed to mark CONFIG_DB initialized after golden-native migration")
 
     # Re-generate the environment variable in case config_db.json was edited
     update_sonic_environment()
@@ -2583,6 +2672,537 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
         _reset_failed_services()
         log.log_notice("'reload' restarting services...")
         _restart_services()
+
+
+@contextmanager
+def _snapshot_reload_config(filename, file_format):
+    with tempfile.NamedTemporaryFile(mode='w+', prefix='config-reload-', suffix='.json', dir='/tmp') as snapshot:
+        try:
+            with open(filename) as selected_config:
+                config_data = json.load(selected_config)
+            if not isinstance(config_data, dict) or not config_data:
+                raise ValueError("configuration must contain a nonempty JSON object")
+            json.dump(config_data, snapshot)
+            snapshot.flush()
+            if file_format == 'config_yang':
+                result = subprocess.run(
+                    [SONIC_CFGGEN_PATH, '-Y', snapshot.name, '--print-data'],
+                    capture_output=True, text=True, check=True
+                )
+                config_data = json.loads(result.stdout)
+                if not isinstance(config_data, dict) or not config_data:
+                    raise ValueError("converted configuration must contain a nonempty JSON object")
+                snapshot.seek(0)
+                snapshot.truncate()
+                json.dump(config_data, snapshot)
+                snapshot.flush()
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            raise click.ClickException("Failed to prepare configuration '{}': {}".format(filename, error))
+        if not config_file_yang_validation(snapshot.name):
+            raise click.ClickException("Selected configuration failed YANG validation")
+        yield snapshot.name
+
+
+def _read_config_dict(filename, description, display_filename=None):
+    display_filename = display_filename or filename
+    if not os.path.isfile(filename):
+        click.secho(
+            "Cannot find {} '{}'!".format(description, display_filename),
+            fg='magenta'
+        )
+        raise click.Abort()
+
+    try:
+        config_data = read_json_file(filename)
+    except Exception as e:
+        click.secho(
+            "Failed to read {} '{}': {}".format(
+                description, display_filename, str(e)
+            ),
+            fg='magenta'
+        )
+        raise click.Abort()
+
+    if not isinstance(config_data, dict):
+        click.secho(
+            "{} '{}' must contain a JSON object.".format(
+                description.capitalize(), display_filename
+            ),
+            fg='magenta'
+        )
+        raise click.Abort()
+
+    return config_data
+
+
+def _read_init_config(filename, display_filename=None):
+    init_config = _read_config_dict(filename, "init config", display_filename)
+    if not init_config:
+        raise click.ClickException("Init config must contain a nonempty JSON object")
+    for table, entries in init_config.items():
+        if not isinstance(entries, dict):
+            raise click.ClickException("Init config table '{}' must contain a JSON object".format(table))
+        for entry, fields in entries.items():
+            if not isinstance(fields, dict):
+                raise click.ClickException("Init config entry '{}.{}' must contain a JSON object".format(table, entry))
+    return init_config
+
+
+def _find_missing_config_paths(required_config, candidate_config, path=''):
+    missing_paths = []
+    if not isinstance(required_config, dict):
+        return missing_paths
+
+    if not isinstance(candidate_config, dict):
+        return [path or '<root>']
+
+    for key, value in required_config.items():
+        child_path = '{}.{}'.format(path, key) if path else key
+        if key not in candidate_config:
+            missing_paths.append(child_path)
+        elif isinstance(value, dict):
+            missing_paths.extend(_find_missing_config_paths(value, candidate_config[key], child_path))
+
+    return missing_paths
+
+
+def _read_hardware_config(platform, hwsku, golden_config):
+    for field, value in (('platform', platform), ('hwsku', hwsku)):
+        if (not isinstance(value, str) or not value or value != value.strip()
+                or value in ('.', '..') or any(char in value for char in ('/', '\\', '\0'))):
+            raise click.ClickException("Invalid golden-native {} path component.".format(field))
+
+    platform_dir = os.path.join(device_info.HOST_DEVICE_PATH, platform)
+    hwsku_dir = os.path.join(platform_dir, hwsku)
+    if not os.path.isdir(hwsku_dir):
+        raise click.ClickException(
+            "Target image does not support HWSKU '{}' on platform '{}'.".format(hwsku, platform)
+        )
+
+    platform_file = os.path.join(platform_dir, device_info.PLATFORM_JSON_FILE)
+    hwsku_file = os.path.join(hwsku_dir, device_info.HWSKU_JSON_FILE)
+    platform_config = {}
+    hwsku_config = {}
+    for filename, description, destination in (
+            (platform_file, "platform config", platform_config),
+            (hwsku_file, "HWSKU config", hwsku_config)):
+        if os.path.lexists(filename):
+            destination.update(_read_config_dict(filename, description))
+            if ('interfaces' in destination
+                    and (not isinstance(destination['interfaces'], dict) or not destination['interfaces'])):
+                raise click.ClickException("{} must contain a nonempty interfaces object.".format(filename))
+            if filename == hwsku_file and 'interfaces' not in destination:
+                raise click.ClickException("{} is missing the interfaces object.".format(filename))
+
+    breakout_config = golden_config.get('BREAKOUT_CFG', {})
+    if not isinstance(breakout_config, dict):
+        raise click.ClickException("Golden BREAKOUT_CFG must contain an object.")
+
+    hardware_config = {}
+    port_speed_choices = {}
+    try:
+        if 'interfaces' in platform_config and 'interfaces' in hwsku_config:
+            sku_interfaces = hwsku_config['interfaces']
+            if any(not isinstance(entry, dict) for entry in sku_interfaces.values()):
+                raise ValueError("HWSKU interfaces must contain objects")
+            parents = set(platform_config['interfaces']).intersection(sku_interfaces)
+            if not parents:
+                raise ValueError("HWSKU has no interfaces supported by the platform")
+            if set(breakout_config) != parents:
+                raise ValueError(
+                    "BREAKOUT_CFG must cover the HWSKU parent ports; missing: {}; unknown: {}".format(
+                        ', '.join(sorted(parents - set(breakout_config))[:10]) or 'none',
+                        ', '.join(sorted(set(breakout_config) - parents)[:10]) or 'none'
+                    )
+                )
+            ports = {}
+            for parent in sorted(parents):
+                entry = breakout_config[parent]
+                mode = entry.get('brkout_mode') if isinstance(entry, dict) else None
+                if not isinstance(mode, str) or not mode or mode != mode.strip():
+                    raise ValueError("BREAKOUT_CFG.{}.brkout_mode must be a nonempty string".format(parent))
+                segments = [re.fullmatch(BRKOUT_PATTERN, segment) for segment in mode.split('+')]
+                if any(segment is None for segment in segments):
+                    raise ValueError("Invalid breakout mode {!r} for {}".format(mode, parent))
+                children = get_child_ports(parent, mode, platform_file)
+                if not isinstance(children, dict) or not children:
+                    raise ValueError("Breakout for {} generated no ports".format(parent))
+                if set(ports).intersection(children):
+                    raise ValueError("Breakout for {} overlaps another parent".format(parent))
+                mode_entries = [
+                    BreakoutCfg.BreakoutModeEntry(*segment.group(1, 2, 3, 5))
+                    for segment in segments
+                ]
+                if sum(mode_entry.num_ports for mode_entry in mode_entries) != len(children):
+                    raise ValueError("Breakout for {} generated an unexpected port count".format(parent))
+                # Config-engine emits children in breakout segment order.
+                speed_choices = (
+                    mode_entry.supported_speed
+                    for mode_entry in mode_entries
+                    for _ in range(mode_entry.num_ports)
+                )
+                port_speed_choices.update(zip(children, speed_choices))
+                # Preserve config-engine's propagation of child-level HWSKU attributes.
+                for child in children:
+                    for attribute in OPTIONAL_HWSKU_ATTRIBUTES:
+                        if attribute in sku_interfaces.get(child, {}):
+                            for child_config in children.values():
+                                child_config[attribute] = sku_interfaces[child][attribute]
+                ports.update(children)
+            hardware_config['BREAKOUT_CFG'] = {
+                parent: {'brkout_mode': breakout_config[parent]['brkout_mode']} for parent in sorted(parents)
+            }
+        else:
+            if breakout_config:
+                raise ValueError("BREAKOUT_CFG requires platform.json and hwsku.json breakout support")
+            port_file = os.path.join(hwsku_dir, device_info.PORT_CONFIG_FILE)
+            if not os.path.isfile(port_file):
+                raise ValueError("No supported platform/HWSKU JSON pair or port_config.ini in {}".format(hwsku_dir))
+            ports, _, _ = parse_port_config_file(port_file)
+        if not ports:
+            raise ValueError("HWSKU configuration generated no ports")
+        hardware_config['PORT'] = ports
+        if 'asic_sensors' in platform_config:
+            sensors = platform_config['asic_sensors']
+            hardware_config['ASIC_SENSORS'] = {
+                'ASIC_SENSORS_POLLER_INTERVAL': {'interval': sensors['poll_interval']},
+                'ASIC_SENSORS_POLLER_STATUS': {'admin_status': sensors['poll_admin_status']}
+            }
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RuntimeError,
+            ZeroDivisionError) as error:
+        raise click.ClickException(
+            "Failed to validate HWSKU '{}' on platform '{}': {}".format(hwsku, platform, error)
+        )
+
+    candidate_ports = golden_config.get('PORT', {})
+    if isinstance(candidate_ports, dict):
+        unknown_ports = set(candidate_ports) - set(ports)
+        if unknown_ports:
+            raise click.ClickException(
+                "Golden PORT contains ports outside the selected HWSKU/breakout: {}.".format(
+                    ', '.join(sorted(unknown_ports)[:10])
+                )
+            )
+    for port, required_fields in ports.items():
+        candidate = candidate_ports.get(port, {}) if isinstance(candidate_ports, dict) else {}
+        if not isinstance(candidate, dict):
+            continue
+        for field in ('lanes', 'index', 'subport'):
+            if field in required_fields and field in candidate and str(candidate[field]) != str(required_fields[field]):
+                raise click.ClickException(
+                    "Golden PORT.{}.{} does not match the selected HWSKU/breakout: expected {!r}, got {!r}.".format(
+                        port, field, required_fields[field], candidate[field]
+                    )
+                )
+        if port in port_speed_choices and 'speed' in candidate:
+            speed = candidate['speed']
+            try:
+                if (isinstance(speed, bool) or not isinstance(speed, (str, int))
+                        or not str(speed).isdigit() or int(speed) not in port_speed_choices[port]):
+                    raise ValueError()
+            except ValueError:
+                raise click.ClickException(
+                    "Golden PORT.{}.speed is not supported by the selected breakout: got {!r}; "
+                    "supported speeds: {}.".format(
+                        port, speed, ', '.join(str(choice) for choice in sorted(port_speed_choices[port]))
+                    )
+                )
+    return hardware_config
+
+
+@contextmanager
+def _snapshot_golden_native_file(filename, description, prefix):
+    source_fd = None
+    snapshot_fd = None
+    snapshot_name = None
+    completed = False
+    try:
+        try:
+            source_fd = os.open(
+                filename,
+                os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0)
+            )
+            if not stat.S_ISREG(os.fstat(source_fd).st_mode):
+                raise ValueError("source is not a regular file")
+
+            snapshot_fd, snapshot_name = tempfile.mkstemp(
+                dir='/tmp',
+                prefix=prefix,
+                suffix='.json'
+            )
+            os.fchmod(snapshot_fd, 0o600)
+
+            with os.fdopen(source_fd, 'rb') as source:
+                source_fd = None
+                with os.fdopen(snapshot_fd, 'wb') as snapshot:
+                    snapshot_fd = None
+                    while True:
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        snapshot.write(chunk)
+                    snapshot.flush()
+                    os.fsync(snapshot.fileno())
+        except Exception as e:
+            click.secho(
+                "Failed to snapshot {} '{}': {}".format(description, filename, str(e)),
+                fg='magenta'
+            )
+            raise click.Abort()
+
+        yield snapshot_name
+        completed = True
+    finally:
+        cleanup_errors = []
+        for descriptor in (source_fd, snapshot_fd):
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError as error:
+                    cleanup_errors.append(error)
+        if snapshot_name is not None:
+            try:
+                os.remove(snapshot_name)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                cleanup_errors.append(error)
+        for error in cleanup_errors:
+            click.secho(
+                "Failed to clean up {} snapshot '{}': {}".format(description, snapshot_name, error),
+                fg='magenta', err=True
+            )
+        if cleanup_errors and completed:
+            raise click.Abort()
+
+
+@contextmanager
+def _snapshot_golden_native_config(filename):
+    with _snapshot_golden_native_file(
+            filename, "golden config", "golden_config.") as snapshot_name:
+        yield snapshot_name
+
+
+@contextmanager
+def _snapshot_golden_native_init_config(filename):
+    with _snapshot_golden_native_file(
+            filename, "init config", "init_cfg.") as snapshot_name:
+        yield snapshot_name
+
+
+def _read_trusted_golden_native_identity():
+    try:
+        trusted_hostname = device_info.get_hostname() or socket.gethostname()
+        identity = {
+            'platform': device_info.get_platform(config_db=None),
+            'mac': device_info.get_system_mac(hostname=trusted_hostname)
+        }
+    except Exception as e:
+        click.secho(
+            "Failed to read trusted local device identity: {}".format(str(e)),
+            fg='magenta'
+        )
+        raise click.Abort()
+
+    missing_identity = [
+        field for field in ('platform', 'mac') if not identity.get(field)
+    ]
+    if missing_identity:
+        click.secho(
+            "Unable to determine trusted local device identity fields: {}".format(
+                ', '.join(missing_identity)
+            ),
+            fg='magenta'
+        )
+        raise click.Abort()
+
+    return identity
+
+
+def _normalize_golden_native_identity(field, value):
+    normalized = str(value).strip()
+    if field == 'mac':
+        return normalized.replace('-', ':').lower()
+    return normalized
+
+
+def _validate_golden_native_config(
+        filename, display_filename=None, init_config_filename=INIT_CFG_FILE,
+        init_display_filename=None):
+    display_filename = display_filename or filename
+    init_config = _read_init_config(init_config_filename, init_display_filename or init_config_filename)
+    golden_config = _read_config_dict(
+        filename, "golden config", display_filename
+    )
+
+    if not config_file_yang_validation(filename):
+        click.secho(
+            "Invalid golden config file '{}'!".format(display_filename),
+            fg='magenta'
+        )
+        raise click.Abort()
+
+    table_hard_dependency_check(golden_config)
+
+    metadata = golden_config.get('DEVICE_METADATA', {}).get('localhost', {})
+    required_metadata = ('platform', 'mac', 'hwsku', 'hostname', 'type')
+    missing_metadata = [
+        'DEVICE_METADATA.localhost.{}'.format(field)
+        for field in required_metadata
+        if not metadata.get(field)
+    ]
+    if missing_metadata:
+        click.secho(
+            "Golden config is missing required metadata: {}".format(', '.join(missing_metadata)),
+            fg='magenta'
+        )
+        raise click.Abort()
+
+    trusted_identity = _read_trusted_golden_native_identity()
+    identity_mismatches = []
+    for field in ('platform', 'mac'):
+        trusted_value = trusted_identity.get(field)
+        if not trusted_value:
+            continue
+        if (_normalize_golden_native_identity(field, metadata[field])
+                != _normalize_golden_native_identity(field, trusted_value)):
+            identity_mismatches.append(
+                'DEVICE_METADATA.localhost.{} expected {!r}, got {!r}'.format(
+                    field, trusted_value, metadata[field]
+                )
+            )
+    if identity_mismatches:
+        click.secho(
+            "Golden config does not match trusted local device identity: {}".format(
+                '; '.join(identity_mismatches)
+            ),
+            fg='magenta'
+        )
+        raise click.Abort()
+
+    hardware_config = _read_hardware_config(trusted_identity['platform'], metadata['hwsku'], golden_config)
+    missing_hardware_paths = _find_missing_config_paths(
+        hardware_config, golden_config
+    )
+    if missing_hardware_paths:
+        displayed_paths = missing_hardware_paths[:10]
+        if len(missing_hardware_paths) > len(displayed_paths):
+            displayed_paths.append(
+                '... and {} more'.format(
+                    len(missing_hardware_paths) - len(displayed_paths)
+                )
+            )
+        click.secho(
+            "Golden config does not completely cover HWSKU config: {}".format(
+                ', '.join(displayed_paths)
+            ),
+            fg='magenta'
+        )
+        raise click.Abort()
+
+    missing_init_paths = _find_missing_config_paths(init_config, golden_config)
+    if missing_init_paths:
+        displayed_paths = missing_init_paths[:10]
+        if len(missing_init_paths) > len(displayed_paths):
+            displayed_paths.append('... and {} more'.format(len(missing_init_paths) - len(displayed_paths)))
+        click.secho(
+            "Golden config does not completely cover init config: {}".format(', '.join(displayed_paths)),
+            fg='magenta'
+        )
+        raise click.Abort()
+
+
+def _invoke_golden_native_reload(
+        ctx, filename, no_service_restart, force,
+        init_config_filename=INIT_CFG_FILE):
+    return ctx.invoke(
+        config.commands['reload'],
+        filename=filename,
+        yes=True,
+        load_sysinfo=False,
+        no_service_restart=no_service_restart,
+        force=force,
+        file_format='config_db',
+        bypass_lock=True,
+        migration_config_source=DB_MIGRATION_SOURCE_GOLDEN,
+        init_config_file=init_config_filename
+    )
+
+
+@config.command("load_golden_config")
+@click.option('-y', '--yes', is_flag=True, help='Confirm golden-native configuration reload')
+@click.option('-n', '--no_service_restart', default=False, is_flag=True,
+              help='Do not restart docker services')
+@click.option('-f', '--force', default=False, is_flag=True,
+              help='Force config reload without system checks')
+@click.option('--check-only', default=False, is_flag=True,
+              help='Validate the complete golden config without changing CONFIG_DB')
+@click.option('--migrate-only', default=False, is_flag=True,
+              help='Validate complete gold and migrate CONFIG_DB without reloading services')
+@click.option('-b', '--bypass-lock', default=False, is_flag=True,
+              help='Do golden-native validation/reload without acquiring lock')
+@click.argument('filename', required=False, default=DEFAULT_GOLDEN_CONFIG_DB_FILE)
+@click.pass_context
+@try_lock(SYSTEM_RELOAD_LOCK, timeout=0)
+def load_golden_config(ctx, filename, yes, no_service_restart, force,
+                       check_only, migrate_only, bypass_lock):
+    """Validate and reload a complete golden CONFIG_DB without minigraph."""
+    argv_str = ' '.join(['config', *sys.argv[1:]])
+    log.log_notice(f"'load_golden_config' executing with command: {argv_str}")
+
+    if multi_asic.is_multi_asic():
+        click.secho(
+            "Golden-native configuration is not supported on multi-ASIC platforms.",
+            fg='magenta'
+        )
+        raise click.Abort()
+
+    if check_only and migrate_only:
+        raise click.UsageError(
+            "--check-only and --migrate-only cannot be used together"
+        )
+
+    with _snapshot_golden_native_config(filename) as snapshot_name, \
+            _snapshot_golden_native_init_config(INIT_CFG_FILE) as init_snapshot_name:
+        _validate_golden_native_config(
+            snapshot_name,
+            filename,
+            init_snapshot_name,
+            INIT_CFG_FILE
+        )
+
+        if check_only:
+            click.echo("Golden config validation succeeded.")
+            return
+
+        if not yes:
+            if migrate_only:
+                click.confirm(
+                    "Migrate CONFIG_DB from complete golden config {} ?".format(filename),
+                    abort=True
+                )
+            else:
+                click.confirm(
+                    "Clear current config and reload complete golden config from {} ?".format(filename),
+                    abort=True
+                )
+
+        if migrate_only:
+            return migrate_db_to_lastest(
+                DEFAULT_NAMESPACE,
+                DB_MIGRATION_SOURCE_GOLDEN,
+                snapshot_name,
+                init_snapshot_name
+            )
+
+        return _invoke_golden_native_reload(
+            ctx,
+            snapshot_name,
+            no_service_restart,
+            force,
+            init_snapshot_name
+        )
+
 
 @config.command("load_mgmt_config")
 @click.option('-y', '--yes', is_flag=True, callback=_abort_if_false,
@@ -2637,9 +3257,17 @@ def load_mgmt_config(filename):
 @clicommon.pass_db
 @try_lock(SYSTEM_RELOAD_LOCK, timeout=0)
 def load_minigraph(db, no_service_restart, traffic_shift_away, override_config, golden_config_path, bypass_lock):
-    """Reconfigure based on minigraph."""
+    """Deprecated compatibility path: reconfigure based on minigraph."""
+    if os.path.exists(GOLDEN_NATIVE_MARKER):
+        raise click.ClickException(
+            "load_minigraph is disabled in golden-native mode. Use config reload or config load_golden_config, "
+            "or remove {} to return to legacy mode.".format(GOLDEN_NATIVE_MARKER)
+        )
     argv_str = ' '.join(['config', *sys.argv[1:]])
     log.log_notice(f"'load_minigraph' executing with command: {argv_str}")
+    log.log_warning(
+        "'load_minigraph' is deprecated; use 'load_golden_config' for complete golden configuration"
+    )
 
     # check if golden_config exists if override flag is set
     if override_config:

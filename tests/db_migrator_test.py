@@ -760,6 +760,421 @@ class TestSflowSampleDirectionMigrator(object):
             diff = DeepDiff(resulting_keys, expected_keys, ignore_order=True)
             assert not diff
 
+
+class TestConfigSourceSelection(object):
+    @pytest.fixture(autouse=True)
+    def single_asic_environment(self, tmp_path, monkeypatch):
+        import db_migrator
+
+        monkeypatch.setattr(db_migrator, "GOLDEN_NATIVE_MARKER", str(tmp_path / "native-marker"))
+        monkeypatch.setattr(db_migrator.multi_asic, "is_multi_asic", lambda: False)
+
+    @staticmethod
+    def _write_json(filename, data):
+        with open(filename, 'w') as config_file:
+            json.dump(data, config_file)
+
+    @pytest.mark.parametrize("namespace", [None, ""])
+    @pytest.mark.parametrize("source,marker_enabled", [
+        ("auto", True), ("golden", False), ("golden", True), ("config-db", False), ("config-db", True)
+    ])
+    def test_native_constructor_does_not_wait_for_config_db_init(
+            self, tmp_path, monkeypatch, namespace, source, marker_enabled):
+        import db_migrator
+
+        if marker_enabled:
+            (tmp_path / "native-marker").touch()
+        selected = {"DEVICE_METADATA": {"localhost": {"hostname": "selected", "hwsku": "test"}}}
+        golden = tmp_path / "golden.json"
+        self._write_json(golden, selected)
+        config_db = mock.Mock(spec=db_migrator.ConfigDBConnector)
+        config_db.get_config.return_value = selected
+        config_db.get_table.side_effect = lambda table: selected.get(table, {})
+        config_db.get_redis_client.return_value.get.return_value = None
+        monkeypatch.setattr(db_migrator.device_info, 'hw_info_dict', {}, raising=False)
+        monkeypatch.setattr(db_migrator.device_info, 'hwsku_info', None, raising=False)
+
+        with mock.patch.object(db_migrator, 'ConfigDBConnector', return_value=config_db), \
+                mock.patch.object(db_migrator.device_info, 'ConfigDBConnector', return_value=config_db), \
+                mock.patch.object(db_migrator, 'SonicV2Connector'), \
+                mock.patch.object(db_migrator.device_info, 'get_platform', return_value="test") as platform, \
+                mock.patch.object(db_migrator.device_info, 'get_sonic_version_info',
+                                  return_value={"asic_type": "broadcom"}):
+            migrator = db_migrator.DBMigrator(
+                namespace, config_source=source,
+                config_source_file=str(golden) if source == "golden" else None
+            )
+
+        config_db.connect.assert_not_called()
+        platform.assert_called_once_with(config_db=None)
+        assert migrator.platform == "test"
+        assert config_db.get_redis_client('CONFIG_DB').get('CONFIG_DB_INITIALIZED') is None
+        config_db.set.assert_not_called()
+        config_db.set_entry.assert_not_called()
+
+    @pytest.mark.parametrize("source", ["golden", "config-db"])
+    @pytest.mark.parametrize("synchronous_mode", [None, "enable", "disable"])
+    def test_native_migration_walks_unversioned_config_without_inventing_mode(
+            self, tmp_path, monkeypatch, source, synchronous_mode):
+        import db_migrator
+
+        metadata = {"hostname": "selected", "hwsku": "test"}
+        if synchronous_mode is not None:
+            metadata["synchronous_mode"] = synchronous_mode
+        selected = {"DEVICE_METADATA": {"localhost": metadata}}
+        golden = tmp_path / "golden.json"
+        init = tmp_path / "init.json"
+        self._write_json(golden, selected)
+        self._write_json(init, {"DEVICE_METADATA": {"localhost": {"hostname": "selected"}}})
+        for table in ('CONFIG_DB', 'APPL_DB', 'STATE_DB', 'LOGLEVEL_DB'):
+            monkeypatch.setitem(dbconnector.dedicated_dbs, table, str(tmp_path / table.lower()))
+        self._write_json(tmp_path / "config_db.json", {"DEVICE_METADATA|localhost": metadata})
+
+        with mock.patch.object(db_migrator.device_info, 'get_platform_info', return_value={"platform": "test"}), \
+                mock.patch.object(db_migrator.device_info, 'get_platform', return_value="test"), \
+                mock.patch.object(db_migrator.device_info, 'get_sonic_version_info',
+                                  return_value={"asic_type": "broadcom"}):
+            migrator = db_migrator.DBMigrator(
+                None, config_source=source, init_config_file=str(init),
+                config_source_file=str(golden) if source == "golden" else None
+            )
+        assert migrator.get_version() == 'version_unknown'
+
+        migrator.migrate()
+
+        assert migrator.get_version() == migrator.CURRENT_VERSION
+        result = migrator.configDB.get_entry('DEVICE_METADATA', 'localhost')
+        if synchronous_mode is None:
+            assert 'synchronous_mode' not in result
+            client = migrator.configDB.get_redis_client(migrator.configDB.CONFIG_DB)
+            assert client.hget('DEVICE_METADATA|localhost', 'synchronous_mode') is None
+        else:
+            assert result['synchronous_mode'] == synchronous_mode
+
+    @pytest.mark.parametrize("namespace", [None, ""])
+    @pytest.mark.parametrize("source,marker_enabled", [
+        ("auto", True), ("config-db", True), ("config-db", False)
+    ])
+    def test_loaded_source_preserves_selected_config(self, tmp_path, namespace, source, marker_enabled):
+        import db_migrator
+
+        marker = tmp_path / "golden_config_native_enabled"
+        if marker_enabled:
+            marker.touch()
+        selected = {
+            "DEVICE_METADATA": {"localhost": {"hostname": "selected", "routing_config_mode": "unified"}},
+            "VLAN_MEMBER": {("Vlan1000", "Ethernet0"): {"tagging_mode": "untagged"}},
+            "ACL_TABLE": {"DATAACL": {"ports": ["Ethernet0"]}},
+        }
+        config_db = mock.Mock()
+
+        def read_connected_config():
+            config_db.db_connect.assert_called_once_with('CONFIG_DB')
+            return selected
+
+        config_db.get_config.side_effect = read_connected_config
+        with mock.patch.object(db_migrator, 'GOLDEN_NATIVE_MARKER', str(marker)), \
+                mock.patch.object(db_migrator.multi_asic, 'is_multi_asic', return_value=False), \
+                mock.patch.object(db_migrator, 'ConfigDBConnector', side_effect=[config_db, mock.Mock()]), \
+                mock.patch.object(db_migrator.device_info, 'get_sonic_version_info',
+                                  return_value={"asic_type": "broadcom"}), \
+                mock.patch.object(db_migrator.DBMigrator, '_load_golden_config') as load_gold, \
+                mock.patch.object(db_migrator, 'parse_xml') as parse_xml:
+            dbmgtr = db_migrator.DBMigrator(namespace, config_source=source)
+
+        assert dbmgtr.config_source == db_migrator.CONFIG_SOURCE_CONFIG_DB
+        assert dbmgtr.config_src_data == selected
+        selected["DEVICE_METADATA"]["localhost"]["routing_config_mode"] = "split"
+        selected["ACL_TABLE"]["DATAACL"]["ports"].append("Ethernet4")
+        assert dbmgtr.config_src_data["DEVICE_METADATA"]["localhost"]["routing_config_mode"] == "unified"
+        assert dbmgtr.config_src_data["ACL_TABLE"]["DATAACL"]["ports"] == ["Ethernet0"]
+        assert ("Vlan1000", "Ethernet0") in dbmgtr.config_src_data["VLAN_MEMBER"]
+        config_db.set_entry.assert_not_called()
+        load_gold.assert_not_called()
+        parse_xml.assert_not_called()
+
+    @pytest.mark.parametrize("namespace,multi_asic_device", [("asic0", False), (None, True), ("", True)])
+    @pytest.mark.parametrize("source,marker_enabled", [
+        ("auto", True), ("golden", False), ("golden", True), ("config-db", False), ("config-db", True)
+    ])
+    def test_native_sources_reject_unsupported_scope_before_connecting(
+            self, tmp_path, namespace, multi_asic_device, source, marker_enabled):
+        import db_migrator
+
+        marker = tmp_path / "golden_config_native_enabled"
+        if marker_enabled:
+            marker.touch()
+        with mock.patch.object(db_migrator, 'GOLDEN_NATIVE_MARKER', str(marker)), \
+                mock.patch.object(db_migrator.multi_asic, 'is_multi_asic', return_value=multi_asic_device), \
+                mock.patch.object(db_migrator.device_info, 'get_platform_info', return_value={"platform": "test"}), \
+                mock.patch.object(db_migrator.device_info, 'get_sonic_version_info',
+                                  return_value={"asic_type": "broadcom"}), \
+                mock.patch.object(db_migrator, 'ConfigDBConnector') as connector, \
+                mock.patch.object(db_migrator, 'SonicV2Connector') as state_connector, \
+                mock.patch.object(db_migrator.DBMigrator, 'generate_config_src') as load_source:
+            with pytest.raises(RuntimeError, match="single-ASIC"):
+                db_migrator.DBMigrator(namespace, config_source=source)
+        connector.assert_not_called()
+        state_connector.assert_not_called()
+        load_source.assert_not_called()
+
+    @pytest.mark.parametrize("namespace", [None, "", "asic0"])
+    def test_marker_off_legacy_source_keeps_multi_asic_scope(self, namespace):
+        import db_migrator
+
+        with mock.patch.object(db_migrator.multi_asic, 'is_multi_asic', return_value=True), \
+                mock.patch.object(db_migrator.device_info, 'get_platform_info',
+                                  return_value={"platform": "test"}) as platform_info, \
+                mock.patch.object(db_migrator.device_info, 'get_platform') as platform, \
+                mock.patch.object(db_migrator.device_info, 'get_sonic_version_info',
+                                  return_value={"asic_type": "broadcom"}), \
+                mock.patch.object(db_migrator, 'ConfigDBConnector') as connector, \
+                mock.patch.object(db_migrator, 'SonicV2Connector'), \
+                mock.patch.object(db_migrator.DBMigrator, 'generate_config_src') as load_source:
+            migrator = db_migrator.DBMigrator(namespace)
+        assert migrator.config_source == db_migrator.CONFIG_SOURCE_AUTO
+        assert connector.call_count == 2
+        platform_info.assert_called_once_with()
+        platform.assert_not_called()
+        load_source.assert_called_once_with(namespace)
+
+    @pytest.mark.parametrize("namespace", [None, ""])
+    def test_golden_source_ignores_existing_corrupt_minigraph(self, tmp_path, namespace):
+        import db_migrator
+
+        golden_config = {
+            "DEVICE_METADATA": {
+                "localhost": {
+                    "hostname": "golden-only"
+                }
+            }
+        }
+        golden_path = tmp_path / "custom-golden.json"
+        minigraph_path = tmp_path / "minigraph.xml"
+        self._write_json(str(golden_path), golden_config)
+        minigraph_path.write_text("<broken")
+
+        with mock.patch.object(db_migrator, 'MINIGRAPH_FILE', str(minigraph_path)), \
+                mock.patch.object(db_migrator, 'parse_xml') as mock_parse_xml:
+            dbmgtr = db_migrator.DBMigrator(
+                namespace,
+                config_source=db_migrator.CONFIG_SOURCE_GOLDEN,
+                config_source_file=str(golden_path)
+            )
+
+        assert dbmgtr.config_src_data == golden_config
+        mock_parse_xml.assert_not_called()
+
+    @pytest.mark.parametrize("gold", [{}, [], None, {"FEATURE": []}, {"FEATURE": {"bgp": False}}])
+    def test_invalid_golden_source_fails_before_connecting(self, tmp_path, gold):
+        import db_migrator
+
+        golden_path = tmp_path / "empty-golden.json"
+        self._write_json(str(golden_path), gold)
+        with mock.patch.object(db_migrator, 'ConfigDBConnector') as connector, \
+                mock.patch.object(db_migrator, 'SonicV2Connector') as state_connector, \
+                pytest.raises(RuntimeError, match="non-empty|JSON object"):
+            db_migrator.DBMigrator(
+                None, config_source=db_migrator.CONFIG_SOURCE_GOLDEN,
+                config_source_file=str(golden_path)
+            )
+        connector.assert_not_called()
+        state_connector.assert_not_called()
+
+    def test_golden_source_requires_source_file(self, tmp_path):
+        import db_migrator
+
+        missing_path = tmp_path / "missing-golden.json"
+        with pytest.raises(RuntimeError, match="Required golden config file"):
+            db_migrator.DBMigrator(
+                None,
+                config_source=db_migrator.CONFIG_SOURCE_GOLDEN,
+                config_source_file=str(missing_path)
+            )
+
+    def test_golden_source_rejects_malformed_source_file(self, tmp_path):
+        import db_migrator
+
+        malformed_path = tmp_path / "malformed-golden.json"
+        malformed_path.write_text("{")
+        with pytest.raises(RuntimeError, match="Failed to load golden config"):
+            db_migrator.DBMigrator(
+                None,
+                config_source=db_migrator.CONFIG_SOURCE_GOLDEN,
+                config_source_file=str(malformed_path)
+            )
+
+
+class TestMigrationAdmission(object):
+    @pytest.fixture
+    def migrator(self, tmp_path):
+        import db_migrator
+
+        dbmgtr = db_migrator.DBMigrator.__new__(db_migrator.DBMigrator)
+        dbmgtr.CURRENT_VERSION = 'version_202605_01'
+        dbmgtr.TABLE_NAME = 'VERSIONS'
+        dbmgtr.TABLE_KEY = 'DATABASE'
+        dbmgtr.TABLE_FIELD = 'VERSION'
+        dbmgtr.configDB = mock.Mock()
+        dbmgtr.configDB.get_entry.return_value = {}
+        dbmgtr.config_source = db_migrator.CONFIG_SOURCE_CONFIG_DB
+        dbmgtr.config_src_data = {"DEVICE_METADATA": {"localhost": {"hostname": "selected"}}}
+        dbmgtr.init_config_file = str(tmp_path / "init_cfg.json")
+        dbmgtr.version_unknown = mock.Mock(return_value=None)
+        dbmgtr.asic_type = "mellanox"
+        dbmgtr.hwsku = "test"
+        for operation in ("migrate_telemetry_to_gnmi", "update_edgezone_aggregator_config",
+                          "migrate_routing_config_mode", "migrate_tacplus", "migrate_aaa"):
+            setattr(dbmgtr, operation, mock.Mock())
+        return dbmgtr
+
+    @pytest.mark.parametrize("source_mode,metadata", [
+        (None, {}),
+        ("disable", {"synchronous_mode": "enable"}),
+        ("enable", {"synchronous_mode": "disable"}),
+    ])
+    def test_metadata_migration_preserves_optional_and_existing_mode(self, migrator, source_mode, metadata):
+        migrator.config_src_data["DEVICE_METADATA"]["localhost"]["synchronous_mode"] = source_mode
+        migrator.configDB.get_entry.return_value = metadata.copy()
+
+        migrator.migrate_device_metadata()
+
+        migrator.configDB.set_entry.assert_not_called()
+        assert migrator.configDB.get_entry.return_value == metadata
+
+    @pytest.mark.parametrize("content,error", [
+        (None, "No such file"),
+        ("{", "Expecting property name"),
+        ("{}", "Init configuration must be a non-empty JSON object"),
+        ("[]", "Init configuration must be a JSON object"),
+        ('{"FEATURE": []}', "Init configuration table 'FEATURE' must be a JSON object"),
+        ('{"FEATURE": {"bgp": true}}', "Init configuration entry 'FEATURE.bgp' must be a JSON object"),
+    ])
+    @pytest.mark.parametrize("source", ["config-db", "golden"])
+    def test_invalid_init_fails_before_migration_writes(self, migrator, content, error, source):
+        migrator.config_source = source
+        if content is not None:
+            with open(migrator.init_config_file, 'w') as init_file:
+                init_file.write(content)
+
+        with mock.patch.object(migrator, 'common_migration_ops') as common_ops, \
+                pytest.raises(Exception, match=error):
+            migrator.migrate()
+
+        migrator.version_unknown.assert_not_called()
+        migrator.configDB.set_entry.assert_not_called()
+        common_ops.assert_not_called()
+
+    def test_unreadable_init_fails_before_migration_writes(self, migrator):
+        with mock.patch('builtins.open', side_effect=PermissionError("init permission denied")), \
+                mock.patch.object(migrator, 'common_migration_ops') as common_ops, \
+                pytest.raises(Exception, match="init permission denied"):
+            migrator.migrate()
+
+        migrator.version_unknown.assert_not_called()
+        migrator.configDB.set_entry.assert_not_called()
+        common_ops.assert_not_called()
+
+    def test_init_is_admitted_once_and_current_fields_win(self, migrator):
+        with open(migrator.init_config_file, 'w') as init_file:
+            json.dump({"FEATURE": {"bgp": {"state": "enabled", "auto_restart": "enabled"}}}, init_file)
+
+        def migrate_version():
+            with open(migrator.init_config_file, 'w') as init_file:
+                init_file.write('{"FEATURE": []}')
+            migrator.configDB.get_entry.return_value = {"state": "disabled"}
+
+        migrator.version_unknown.side_effect = migrate_version
+        with mock.patch.object(migrator, '_load_init_config', wraps=migrator._load_init_config) as load_init:
+            migrator.migrate()
+
+        load_init.assert_called_once_with()
+        migrator.version_unknown.assert_called_once_with()
+        migrator.configDB.set_entry.assert_called_once_with(
+            "FEATURE", "bgp", {"state": "disabled", "auto_restart": "enabled"}
+        )
+
+    @pytest.mark.parametrize("live,expected", [
+        ({}, {"state": "disabled", "auto_restart": "disabled"}),
+        ({"state": "enabled", "local_only": "keep"},
+         {"state": "enabled", "auto_restart": "disabled", "local_only": "keep"}),
+        ({"auto_restart": "enabled"}, {"state": "disabled", "auto_restart": "enabled"}),
+        ({"state": ""}, {"state": "", "auto_restart": "disabled"}),
+        ({"state": 0, "auto_restart": False}, {"state": 0, "auto_restart": False}),
+    ])
+    def test_golden_defaults_fill_only_missing_required_fields(self, migrator, live, expected):
+        import db_migrator
+
+        migrator.config_source = db_migrator.CONFIG_SOURCE_GOLDEN
+        migrator.config_src_data = {
+            "FEATURE": {"bgp": {"state": "disabled", "auto_restart": "disabled", "gold_only": "unused"}}
+        }
+        source_before = json.dumps(migrator.config_src_data, sort_keys=True)
+        with open(migrator.init_config_file, 'w') as init_file:
+            json.dump({"FEATURE": {"bgp": {"state": "enabled", "auto_restart": "enabled"}}}, init_file)
+
+        def migrate_version():
+            with open(migrator.init_config_file, 'w') as init_file:
+                init_file.write('{"FEATURE": []}')
+            migrator.configDB.get_entry.return_value = live
+
+        migrator.version_unknown.side_effect = migrate_version
+        with mock.patch.object(migrator, '_load_init_config', wraps=migrator._load_init_config) as load_init:
+            migrator.migrate()
+
+        load_init.assert_called_once_with()
+        migrator.version_unknown.assert_called_once_with()
+        migrator.configDB.set_entry.assert_called_once_with("FEATURE", "bgp", expected)
+        assert json.dumps(migrator.config_src_data, sort_keys=True) == source_before
+
+    @pytest.mark.parametrize("gold", [
+        {"DEVICE_METADATA": {"localhost": {"hostname": "gold"}}},
+        {"FEATURE": []},
+        {"FEATURE": {}},
+        {"FEATURE": {"bgp": []}},
+        {"FEATURE": {"bgp": {"state": "disabled"}}},
+    ])
+    def test_incomplete_gold_defaults_fail_before_version_writes(self, migrator, gold):
+        import db_migrator
+
+        migrator.config_source = db_migrator.CONFIG_SOURCE_GOLDEN
+        migrator.config_src_data = gold
+        with open(migrator.init_config_file, 'w') as init_file:
+            json.dump({"FEATURE": {"bgp": {"state": "enabled", "auto_restart": "enabled"}}}, init_file)
+
+        with pytest.raises(ValueError, match="Golden.*FEATURE"):
+            migrator.migrate()
+
+        migrator.version_unknown.assert_not_called()
+        migrator.configDB.set_entry.assert_not_called()
+
+    def test_empty_selected_db_rejects_migration_but_allows_version_operations(self, migrator):
+        migrator.config_src_data = {}
+        assert migrator.get_version() == 'version_unknown'
+        migrator.set_version()
+        migrator.configDB.set_entry.assert_called_once()
+        migrator.configDB.reset_mock()
+
+        with pytest.raises(ValueError, match="Selected CONFIG_DB must be a non-empty object"):
+            migrator.migrate()
+
+        migrator.version_unknown.assert_not_called()
+        migrator.configDB.set_entry.assert_not_called()
+
+    def test_legacy_empty_source_still_migrates(self, migrator):
+        import db_migrator
+
+        migrator.config_source = db_migrator.CONFIG_SOURCE_AUTO
+        migrator.config_src_data = {}
+        with open(migrator.init_config_file, 'w') as init_file:
+            init_file.write('{}')
+
+        migrator.migrate()
+
+        migrator.version_unknown.assert_called_once_with()
+        migrator.migrate_routing_config_mode.assert_called_once_with()
+
+
 class TestGoldenConfig(object):
     @classmethod
     def setup_class(cls):
@@ -837,6 +1252,29 @@ class TestMain(object):
         import db_migrator
         db_migrator.main()
 
+    def test_golden_source_arguments_are_forwarded(self):
+        import db_migrator
+
+        args = argparse.Namespace(
+            namespace=None,
+            operation='migrate',
+            socket=None,
+            config_source=db_migrator.CONFIG_SOURCE_GOLDEN,
+            config_source_file='/tmp/custom-golden.json',
+            init_config_file='/tmp/custom-init.json'
+        )
+        with mock.patch('argparse.ArgumentParser.parse_args', return_value=args), \
+                mock.patch.object(db_migrator, 'DBMigrator') as mock_db_migrator:
+            db_migrator.main()
+
+        mock_db_migrator.assert_called_once_with(
+            None,
+            config_source=db_migrator.CONFIG_SOURCE_GOLDEN,
+            config_source_file='/tmp/custom-golden.json',
+            init_config_file='/tmp/custom-init.json'
+        )
+        mock_db_migrator.return_value.migrate.assert_called_once_with()
+
 
 class TestGNMIMigrator(object):
 
@@ -897,11 +1335,11 @@ class TestGNMIMigrator(object):
     def test_telemetry_kept_when_image_has_telemetry(self):
         dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'gnmi-input')
         import db_migrator
-        dbmgtr = db_migrator.DBMigrator(None)
-        dbmgtr.config_src_data = {}
-        telemetry_before = dbmgtr.configDB.get_table("TELEMETRY")
         init_cfg = os.path.join(mock_db_path, 'init_cfg_telemetry.json')
         with mock.patch.object(db_migrator, 'INIT_CFG_FILE', init_cfg):
+            dbmgtr = db_migrator.DBMigrator(None)
+            dbmgtr.config_src_data = {}
+            telemetry_before = dbmgtr.configDB.get_table("TELEMETRY")
             dbmgtr.migrate()
 
         assert telemetry_before
@@ -909,7 +1347,51 @@ class TestGNMIMigrator(object):
         assert dbmgtr.configDB.get_entry("FEATURE", "telemetry").get("state") == "enabled"
         assert not dbmgtr.configDB.get_table("GNMI")
 
+    @pytest.mark.parametrize('keep_telemetry', [True, False])
+    def test_explicit_init_config_controls_telemetry_migration(self, keep_telemetry):
+        dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(mock_db_path, 'config_db', 'gnmi-input')
+        import db_migrator
+        init_name, default_name = 'init_cfg_telemetry.json', 'init_cfg.json'
+        if not keep_telemetry:
+            init_name, default_name = default_name, init_name
+        with mock.patch.object(db_migrator, 'INIT_CFG_FILE', os.path.join(mock_db_path, default_name)):
+            dbmgtr = db_migrator.DBMigrator(
+                None, init_config_file=os.path.join(mock_db_path, init_name)
+            )
+            dbmgtr.config_src_data = {}
+            telemetry_before = dbmgtr.configDB.get_table("TELEMETRY")
+            dbmgtr.migrate()
+
+        assert telemetry_before
+        if keep_telemetry:
+            assert dbmgtr.configDB.get_table("TELEMETRY") == telemetry_before
+            assert dbmgtr.configDB.get_entry("FEATURE", "telemetry").get("state") == "enabled"
+            assert not dbmgtr.configDB.get_table("GNMI")
+        else:
+            dbconnector.dedicated_dbs['CONFIG_DB'] = os.path.join(
+                mock_db_path, 'config_db', 'gnmi-configdb-expected'
+            )
+            expected_db = Db()
+            assert dbmgtr.configDB.get_table("GNMI") == expected_db.cfgdb.get_table("GNMI")
+            assert not dbmgtr.configDB.get_table("TELEMETRY")
+            assert not dbmgtr.configDB.get_entry("FEATURE", "telemetry")
+
+
 class TestAAAMigrator(object):
+
+    def test_tacplus_migration_does_not_log_credentials(self):
+        import db_migrator
+
+        global_config = {"passkey": "[REDACTED]", "auth_type": "pap"}
+        dbmgtr = db_migrator.DBMigrator.__new__(db_migrator.DBMigrator)
+        dbmgtr.config_src_data = {"TACPLUS": {"global": global_config}}
+        dbmgtr.configDB = mock.Mock()
+        dbmgtr.configDB.get_entry.return_value = {}
+        with mock.patch.object(db_migrator, "log") as logger:
+            dbmgtr.migrate_tacplus()
+
+        dbmgtr.configDB.set_entry.assert_called_once_with("TACPLUS", "global", global_config)
+        assert "[REDACTED]" not in str(logger.mock_calls)
 
 
     def load_golden_config(self, dbmgtr, test_json):
