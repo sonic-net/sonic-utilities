@@ -126,5 +126,8 @@ def get_gearbox_fec_max_t(counters, fallback):
     """Find the highest histogram bin with codewords since the saved baseline."""
     if any(name not in counters for name in FEC_HISTOGRAM_BINS):
         return fallback
-    return str(max((i for i, name in enumerate(FEC_HISTOGRAM_BINS)
-                    if int(counters[name]) > 0), default=-1))
+    try:
+        return str(max((i for i, name in enumerate(FEC_HISTOGRAM_BINS)
+                        if int(counters[name]) > 0), default=-1))
+    except (ValueError, TypeError):
+        return fallback
