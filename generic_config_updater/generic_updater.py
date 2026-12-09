@@ -1,4 +1,5 @@
 import json
+import jsonpatch
 import jsonpointer
 import os
 import subprocess
@@ -7,11 +8,12 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import IO, Optional
 from .gu_common import HOST_NAMESPACE, GenericConfigUpdaterError, EmptyTableError, ConfigWrapper, \
-                    DryRunConfigWrapper, PatchWrapper, genericUpdaterLogging
+                    DryRunConfigWrapper, JsonChange, PatchWrapper, genericUpdaterLogging
 from .patch_sorter import StrictPatchSorter, NonStrictPatchSorter, ConfigSplitter, \
                         TablesWithoutYangConfigSplitter, IgnorePathsFromYangConfigSplitter
 from .change_applier import ChangeApplier, DryRunChangeApplier
 from sonic_py_common import multi_asic
+from utilities_common import port_mirror
 
 CHECKPOINTS_DIR = "/etc/sonic/checkpoints"
 CHECKPOINT_EXT = ".cp.json"
@@ -113,7 +115,8 @@ class PatchApplier:
 
         # Generate target config
         self.logger.log_notice(f"{scope}: simulating the target full config after applying the patch.")
-        target_config = self.patch_wrapper.simulate_patch(patch, old_config)
+        target_config = self.patch_wrapper.simulate_config_db_patch(patch, old_config)
+        port_mirror.validate_sampling_config(target_config)
 
         # Validate all JsonPatch operations on specified fields
         self.logger.log_notice(f"{scope}: validating all JsonPatch operations are permitted on the specified fields")
@@ -168,6 +171,7 @@ class ConfigReplacer:
         self.patch_wrapper = patch_wrapper if patch_wrapper is not None else PatchWrapper(scope=self.scope)
 
     def replace(self, target_config, trace_io: Optional[IO] = None):
+        port_mirror.validate_sampling_config(target_config)
         self.logger.log_notice("Config replacement starting.")
         self.logger.log_notice(f"Target config length: {len(json.dumps(target_config))}.")
 
@@ -340,7 +344,6 @@ class MultiASICConfigRollbacker(FileSystemConfigRollbacker):
         self.logger.log_notice(f"Loading checkpoint '{checkpoint_name}' into memory.")
         target_config = self.util.get_checkpoint_content(checkpoint_name)
         self.logger.log_notice(f"Replacing config '{checkpoint_name}' using 'Config Replacer'.")
-
         for scope in self.scopelist:
             config = target_config.pop(scope)
             if scope.lower() == HOST_NAMESPACE:
@@ -489,8 +492,10 @@ class ConfigLockDecorator(Decorator):
 
     def execute_write_action(self, action, *args, **kwargs):
         self.config_lock.acquire_lock()
-        action(*args, **kwargs)
-        self.config_lock.release_lock()
+        try:
+            action(*args, **kwargs)
+        finally:
+            self.config_lock.release_lock()
 
 
 class GenericUpdateFactory:

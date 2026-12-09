@@ -55,6 +55,7 @@ setup(
         'connect',
         'consutil',
         'counterpoll',
+        'cpoutil',
         'crm',
         'debug',
         'generic_config_updater',
@@ -62,6 +63,7 @@ setup(
         'dump.plugins',
         'pfcwd',
         'sfputil',
+        'ssd_erase',
         'ssdutil',
         'pfc',
         'psuutil',
@@ -89,6 +91,9 @@ setup(
         'watchdogutil',
         'sonic_cli_gen',
     ],
+    data_files=[
+        ("bin", ["ssd-dump/vtFA_RTK_5766_v2"]),
+    ],
     package_data={
         'generic_config_updater': ['gcu_services_validator.conf.json', 'gcu_field_operation_validators.conf.json'],
         'show': ['aliases.ini'],
@@ -111,10 +116,12 @@ setup(
     },
     scripts=[
         'scripts/aclshow',
+        'scripts/arista_7060_prefdl_gen.py',
         'scripts/asic_config_check',
         'scripts/boot_part',
         'scripts/buffershow',
         'scripts/coredump-compress',
+        'scripts/coppstat',
         'scripts/configlet',
         'scripts/db_migrator.py',
         'scripts/decode-syseeprom',
@@ -139,12 +146,14 @@ setup(
         'scripts/flow_counters_stat',
         'scripts/gearboxutil',
         'scripts/generate_dump',
+        'scripts/generate_ssd_dump',
         'scripts/generate_shutdown_order.py',
         'scripts/intfutil',
         'scripts/intfstat',
         'scripts/ipintutil',
         'scripts/lag_keepalive.py',
         'scripts/leakageshow',
+        'scripts/llrstat',
         'scripts/lldpshow',
         'scripts/log_ssd_health',
         'scripts/mellanox_buffer_migrator.py',
@@ -160,6 +169,7 @@ setup(
         'scripts/portconfig',
         'scripts/portstat',
         'scripts/pfcstat',
+        'scripts/pfcwd_hw_defaults',
         'scripts/psushow',
         'scripts/queuestat',
         'scripts/reboot',
@@ -194,12 +204,14 @@ setup(
         'scripts/storm_control.py',
         'scripts/verify_image_sign.sh',
         'scripts/verify_image_sign_common.sh',
+        'scripts/secure_boot_enroll_db.sh',
         'scripts/check_db_integrity.py',
         'scripts/sysreadyshow',
         'scripts/wredstat',
         'scripts/sonic-error-report',
         'scripts/chassis_db_consistency_checker.py',
-        'scripts/sonic-dpu-flow-dump.py'
+        'scripts/sonic-dpu-flow-dump.py',
+        'scripts/port_check.py'
     ],
     entry_points={
         'console_scripts': [
@@ -208,12 +220,14 @@ setup(
             'connect = connect.main:connect',
             'consutil = consutil.main:consutil',
             'counterpoll = counterpoll.main:cli',
+            'cpoutil = cpoutil.main:cli',
             'crm = crm.main:cli',
             'debug = debug.main:cli',
             'dump = dump.main:dump',
             'filter_fdb_entries = fdbutil.filter_fdb_entries:main',
             'pfcwd = pfcwd.main:cli',
             'sfputil = sfputil.main:cli',
+            'ssd-erase = ssd_erase.main:ssd_erase',
             'ssdutil = ssdutil.main:ssdutil',
             'pfc = pfc.main:cli',
             'psuutil = psuutil.main:cli',
@@ -228,6 +242,7 @@ setup(
             'show = show.main:cli',
             'sonic-clear = clear.main:cli',
             'sonic-installer = sonic_installer.main:sonic_installer',
+            'remove_stale_db_certs.py = sonic_installer.secure_boot_db:main',
             'sonic_installer = sonic_installer.main:sonic_installer',  # Deprecated
             'sonic-package-manager = sonic_package_manager.main:cli',
             'spm = sonic_package_manager.main:cli',
@@ -278,6 +293,7 @@ setup(
         'wheel'
     ],
     tests_require = [
+        'scapy',
         'pyfakefs',
         'responses',
         'pytest',
@@ -286,9 +302,11 @@ setup(
     ],
     extras_require = {
         'testing': [
+            'scapy',
             'pyfakefs',
             'responses',
             'pytest',
+            'pytest-xdist',
             'mockredispy>=2.9.3',
             'deepdiff>=6.2.2'
         ],

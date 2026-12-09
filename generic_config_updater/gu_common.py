@@ -5,10 +5,10 @@ from jsonpointer import JsonPointer
 import sonic_yang
 import sonic_yang_ext
 import subprocess
-import yang as ly
 import copy
 import re
 import os
+import hashlib
 from sonic_py_common import logger, multi_asic
 from enum import Enum
 from functools import cmp_to_key
@@ -81,6 +81,8 @@ class ConfigWrapper:
         self.scope = scope
         self.yang_dir = YANG_DIR
         self.sonic_yang_with_loaded_models = None
+        self._validate_config_cache = {}
+        self._currently_loaded_hash = None
 
     def get_config_db_as_json(self):
         return get_config_db_as_json(self.scope)
@@ -130,6 +132,13 @@ class ConfigWrapper:
 
         sy = self.create_sonic_yang_with_loaded_models()
 
+        # This loads a different config into the shared tree -- the round trip through
+        # convert_sonic_yang_to_config_db -- so once it runs, _currently_loaded_hash no
+        # longer describes what the tree holds. find_ref_paths treats that hash as the
+        # sole authority on whether a reload is needed, so clear it either way: on
+        # success the tree holds something else, on failure it holds nothing.
+        self._currently_loaded_hash = None
+
         try:
             # Loading data automatically does full validation
             sy.loadData(config_db_as_json)
@@ -138,6 +147,16 @@ class ConfigWrapper:
             return False, ex
 
     def validate_config_db_config(self, config_db_as_json):
+        # Cache validation results by config content hash.
+        # validate_config_db_config is a pure function: same config always produces
+        # the same result. Caching avoids redundant loadData() calls when the DFS
+        # revisits the same config state during backtracking.
+        _cache_key = hashlib.md5(
+            json.dumps(config_db_as_json, sort_keys=True).encode()
+        ).hexdigest()
+        if _cache_key in self._validate_config_cache:
+            return self._validate_config_cache[_cache_key]
+
         sy = self.create_sonic_yang_with_loaded_models()
 
         # TODO: Move these validators to YANG models
@@ -145,16 +164,29 @@ class ConfigWrapper:
                                         self.validate_lanes]
 
         try:
-            # Loading data automatically does full validation
-            sy.loadData(config_db_as_json)
+            # Loading data automatically does full validation.
+            # quiet=True suppresses sonic_yang.loadData's LOG_ERR
+            # "Data Loading Failed" line on every exception (log-and-throw
+            # antipattern). Real failures still surface via the returned
+            # tuple / SonicYangException, so callers retain full error
+            # signal -- only the duplicate syslog spam is silenced.
+            sy.loadData(config_db_as_json, quiet=True)
+            self._currently_loaded_hash = _cache_key
             for supplemental_yang_validator in supplemental_yang_validators:
                 success, error = supplemental_yang_validator(config_db_as_json)
                 if not success:
-                    return success, error
+                    result = (success, error)
+                    self._validate_config_cache[_cache_key] = result
+                    return result
         except sonic_yang.SonicYangException as ex:
-            return False, str(ex)
+            self._currently_loaded_hash = None
+            result = (False, str(ex))
+            self._validate_config_cache[_cache_key] = result
+            return result
 
-        return True, None
+        result = (True, None)
+        self._validate_config_cache[_cache_key] = result
+        return result
 
     def validate_field_operation(self, old_config, target_config):
         """
@@ -178,6 +210,7 @@ class ConfigWrapper:
                     raise IllegalPatchOperationError("Given patch operation is invalid. Operation: {} is illegal on field: {}".format(operation, field))
 
         self.illegal_dataacl_check(old_config, target_config)
+        self.illegal_hw_pfcwd_global_check(old_config, target_config)
 
         def _invoke_validating_function(cmd, jsonpatch_element):
             # cmd is in the format as <package/module name>.<method name>
@@ -252,6 +285,24 @@ class ConfigWrapper:
                         acl table type changed in {}".format(
                             key, modified_common_dacl_table
                     ))
+
+    def illegal_hw_pfcwd_global_check(self, old_config, target_config):
+        '''
+        Block adding or changing a PFC_WD|GLOBAL field when the PFC watchdog runs in hardware.
+        orchagent drops the GLOBAL row in that mode, and GCU refuses to remove it afterwards.
+        '''
+        old_global = old_config.get("PFC_WD", {}).get("GLOBAL", {})
+        target_global = target_config.get("PFC_WD", {}).get("GLOBAL", {})
+        changed = sorted(field for field, value in target_global.items() if old_global.get(field) != value)
+        if not changed:
+            return
+
+        from . import field_operation_validators
+        mechanism = field_operation_validators.read_statedb_entry(
+            self.scope, "PFC_WD_STATE_TABLE", "PFC_WD", "RECOVERY_MECHANISM")
+        if (mechanism or "").upper() == "HARDWARE":
+            raise IllegalPatchOperationError(
+                "PFC_WD|GLOBAL {} is not supported with hardware based PFC watchdog".format(", ".join(changed)))
 
     def validate_lanes(self, config_db):
         if "PORT" not in config_db:
@@ -380,6 +431,36 @@ class DryRunConfigWrapper(ConfigWrapper):
             self.imitated_config_db = super().get_config_db_as_json()
 
 
+def remove_empty_leaf_lists(config):
+    """Drop leaf-list fields whose value is an empty list.
+
+    Expects ConfigDB shaped json, i.e. table -> key -> field. At that shape a
+    list valued field is always a leaf-list, so every empty list found here is
+    an empty leaf-list. Do not call this with SonicYang shaped json, where a
+    list is a yang list of entries rather than a leaf-list.
+
+    ConfigDB has no representation for an empty leaf-list. set_entry serializes
+    [] to an empty string, which is then read back as [''], so a config that asks
+    for [] can never be satisfied. The canonical way to express "this leaf-list
+    has no items" is for the field to be absent.
+
+    Normalizing the simulated target keeps the patch sorter, the change applier
+    and the final verification in agreement: the sorter emits a field-level
+    remove instead of a replace-with-empty-list that ConfigDB cannot store.
+    """
+    for entries in config.values():
+        if not isinstance(entries, dict):
+            continue
+        for fields in entries.values():
+            if not isinstance(fields, dict):
+                continue
+            empty_leaf_lists = [field for field, value in fields.items()
+                                if isinstance(value, list) and len(value) == 0]
+            for field in empty_leaf_lists:
+                del fields[field]
+    return config
+
+
 class PatchWrapper:
     def __init__(self, config_wrapper=None, scope=multi_asic.DEFAULT_NAMESPACE):
         self.scope = scope
@@ -413,12 +494,21 @@ class PatchWrapper:
     def simulate_patch(self, patch, jsonconfig):
         return patch.apply(jsonconfig)
 
+    def simulate_config_db_patch(self, patch, config_db):
+        """Simulate a patch against ConfigDB shaped json.
+
+        Use this instead of simulate_patch whenever the result is meant to be a
+        ConfigDB target, so that empty leaf-lists are normalized to absent
+        fields, which is the only way ConfigDB can express them.
+        """
+        return remove_empty_leaf_lists(self.simulate_patch(patch, config_db))
+
     def convert_config_db_patch_to_sonic_yang_patch(self, patch):
         if not(self.validate_config_db_patch_has_yang_models(patch)):
             raise ValueError(f"Given patch is not valid")
 
         current_config_db = self.config_wrapper.get_config_db_as_json()
-        target_config_db = self.simulate_patch(patch, current_config_db)
+        target_config_db = self.simulate_config_db_patch(patch, current_config_db)
 
         current_yang = self.config_wrapper.convert_config_db_to_sonic_yang(current_config_db)
         target_yang = self.config_wrapper.convert_config_db_to_sonic_yang(target_config_db)
@@ -492,7 +582,7 @@ class PathAddressing:
     def _create_sonic_yang_with_loaded_models(self):
         return self.config_wrapper.create_sonic_yang_with_loaded_models()
 
-    def find_ref_paths(self, paths, config, reload_config: bool = True):
+    def find_ref_paths(self, paths, config):
         """
         Finds the paths referencing any line under the given 'path' within the given 'config'.
         Example:
@@ -532,8 +622,46 @@ class PathAddressing:
         # TODO: Also fetch references by must statement (check similar statements)
         sy = self._create_sonic_yang_with_loaded_models()
 
-        if reload_config:
-            sy.loadData(config)
+        # NOTE: this used to take a reload_config flag, by which a caller claimed
+        # "I already loaded this config, skip the reload". That claim could not be
+        # relied on, so the flag was removed. The sonic_yang instance and its data
+        # tree are shared, and loadData() sets self.root = None when a load fails;
+        # the patch sorter's DFS loads invalid intermediate configs constantly
+        # while backtracking, which is normal and expected. So the tree a caller
+        # loaded is routinely destroyed before that caller reads it again, and
+        # trusting the flag meant dereferencing it.
+        #
+        # The tree's own state is the only sound basis for the decision, and it is
+        # also the cheap one: hashing a 61KB config measures ~0.5ms against ~23ms
+        # for the loadData it avoids. Skipping redundant loads is what the flag
+        # was trying to buy, and the hash buys it correctly.
+        _config_hash = hashlib.md5(
+            json.dumps(config, sort_keys=True).encode()
+        ).hexdigest()
+        # The hash alone is not enough, and this is the load-bearing part: it
+        # keeps matching a config whose tree a later failed load has already
+        # destroyed, which is exactly the case described above. Requiring a live
+        # sy.root is what makes a hash hit mean "loaded, and still there".
+        already_loaded = (
+            self.config_wrapper is not None and
+            self.config_wrapper._currently_loaded_hash == _config_hash and
+            sy.root is not None
+        )
+        if not already_loaded:
+            try:
+                sy.loadData(config)
+            except Exception:
+                # Deliberately broader than the SonicYangException that
+                # validate_config_db_config catches: any failure here leaves the
+                # tree in a state we cannot confirm, and a hash outliving its
+                # tree is the failure this change exists to prevent. Clear it so
+                # no later caller can match it and skip a reload it actually
+                # needs; re-raise so nothing is swallowed.
+                if self.config_wrapper is not None:
+                    self.config_wrapper._currently_loaded_hash = None
+                raise
+            if self.config_wrapper is not None:
+                self.config_wrapper._currently_loaded_hash = _config_hash
 
         # Force to be a list
         if not isinstance(paths, list):
@@ -546,10 +674,8 @@ class PathAddressing:
         # Iterate across all paths fetching references
         for path in paths:
             xpath = self.convert_path_to_xpath(path, config, sy)
-
-            leaf_xpaths = self._get_inner_leaf_xpaths(xpath, sy)
-            for xpath in leaf_xpaths:
-                ref_xpaths.extend(sy.find_data_dependencies(xpath))
+            # NOTE: This will recursively find dependencies for all decendents
+            ref_xpaths.extend(sy.find_data_dependencies(xpath))
 
         # For each xpath, convert to configdb path
         for ref_xpath in ref_xpaths:
@@ -560,22 +686,6 @@ class PathAddressing:
 
         ref_paths.sort()
         return ref_paths
-
-    def _get_inner_leaf_xpaths(self, xpath, sy):
-        if xpath == "/": # Point to Root element which contains all xpaths
-            nodes = sy.root.tree_for()
-        else: # Otherwise get all nodes that match xpath
-            nodes = sy.root.find_path(xpath).data()
-
-        for node in nodes:
-            for inner_node in node.tree_dfs():
-                # TODO: leaflist also can be used as the 'path' argument in 'leafref' so add support to leaflist
-                if self._is_leaf_node(inner_node):
-                    yield inner_node.path()
-
-    def _is_leaf_node(self, node):
-        schema = node.schema()
-        return ly.LYS_LEAF == schema.nodetype()
 
     def convert_path_to_xpath(self, path, config=None, sy=None):
         """

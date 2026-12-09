@@ -10,6 +10,7 @@ sys.path.insert(0, modules_path)
 
 from acl_loader import *
 from acl_loader.main import *
+from acl_loader.main import AclLoader, AclLoaderException  # noqa: E402
 
 class TestAclLoader(object):
     @pytest.fixture(scope="class")
@@ -22,7 +23,7 @@ class TestAclLoader(object):
 
     def test_valid(self):
         yang_acl = AclLoader.parse_acl_json(os.path.join(test_path, 'acl_input/acl1.json'))
-        assert len(yang_acl.acl.acl_sets.acl_set) == 9
+        assert len(yang_acl.acl.acl_sets.acl_set) == 10
 
     def test_invalid(self):
         with pytest.raises(AclLoaderException):
@@ -76,6 +77,7 @@ class TestAclLoader(object):
                 "VLAN_ID": 369,
                 "ETHER_TYPE": "2048",
                 "IP_PROTOCOL": 6,
+                'IP_TYPE': 'IP',
                 "SRC_IP": "20.0.0.2/32",
                 "DST_IP": "30.0.0.3/32",
                 "PACKET_ACTION": "FORWARD",
@@ -94,6 +96,7 @@ class TestAclLoader(object):
             "VLAN_ID": 369,
             "ETHER_TYPE": "2048",
             "IP_PROTOCOL": 6,
+            'IP_TYPE': 'IP',
             "SRC_IP": "20.0.0.2/32",
             "DST_IP": "30.0.0.3/32",
             "PACKET_ACTION": "FORWARD",
@@ -134,6 +137,7 @@ class TestAclLoader(object):
             "VLAN_ID": 369,
             "ETHER_TYPE": 2048,
             "IP_PROTOCOL": 6,
+            'IP_TYPE': 'IP',
             "SRC_IP": "20.0.0.2/32",
             "DST_IP": "30.0.0.3/32",
             "PACKET_ACTION": "FORWARD",
@@ -147,6 +151,7 @@ class TestAclLoader(object):
         assert acl_loader.rules_info[("DATAACLV4V6", "RULE_2")] == {
             "ETHER_TYPE": 34525,
             "IP_PROTOCOL": 58,
+            'IP_TYPE': 'IP',
             "SRC_IPV6": "::1/128",
             "DST_IPV6": "::1/128",
             "PACKET_ACTION": "FORWARD",
@@ -170,6 +175,7 @@ class TestAclLoader(object):
             "ICMP_TYPE": 3,
             "ICMP_CODE": 0,
             "IP_PROTOCOL": 1,
+            'IP_TYPE': 'IP',
             "SRC_IP": "20.0.0.2/32",
             "DST_IP": "30.0.0.3/32",
             "ETHER_TYPE": "2048",
@@ -208,6 +214,7 @@ class TestAclLoader(object):
             "ICMP_TYPE": 136,
             "ICMP_CODE": 0,
             "IP_PROTOCOL": 1,
+            'IP_TYPE': 'IP',
             "PACKET_ACTION": "FORWARD",
             "PRIORITY": "9998"
         }
@@ -220,9 +227,27 @@ class TestAclLoader(object):
             "ICMPV6_TYPE": 136,
             "ICMPV6_CODE": 0,
             "IP_PROTOCOL": 58,
+            'IP_TYPE': 'IP',
             "PACKET_ACTION": "FORWARD",
             "PRIORITY": "9998"
         }
+
+    def test_noiptype_custom_acl_table_type(self, acl_loader):
+        acl_loader.rules_info = {}
+        acl_loader.load_rules_from_file(os.path.join(test_path, 'acl_input/acl1.json'))
+        assert acl_loader.rules_info[("ACL_NOIPTYPE", "RULE_1")]
+        assert acl_loader.rules_info[("ACL_NOIPTYPE", "RULE_1")] == {
+            "IP_PROTOCOL": 1,
+            "PACKET_ACTION": "FORWARD",
+            "PRIORITY": "9999"
+        }
+
+    def test_hwsflow_session_is_not_a_mirror_action(self):
+        acl_loader = AclLoader()
+        acl_loader.sessions_db_info = {"everflow_hws": {"type": "HWSFLOW"}, "everflow1": {"type": "ERSPAN"}}
+        with pytest.raises(AclLoaderException, match="not supported as an ACL mirror action"):
+            acl_loader.set_session_name("everflow_hws")
+        assert acl_loader.get_session_name() == "everflow1"
 
     def test_ingress_default_deny_rule(self, acl_loader):
         acl_loader.set_mirror_stage("ingress")

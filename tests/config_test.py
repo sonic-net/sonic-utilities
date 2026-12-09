@@ -4,12 +4,14 @@ import pytest
 import filecmp
 import importlib
 import os
+import subprocess
 import traceback
 import json
 import jsonpatch
 import sys
 import unittest
 import ipaddress
+import types
 
 from datetime import timezone
 from unittest import mock
@@ -52,14 +54,14 @@ load_minigraph_platform_false_path = os.path.join(load_minigraph_input_path, "pl
 
 load_minigraph_command_output="""\
 Acquired lock on {0}
-Disabling container and routeCheck monitoring ...
+Disabling container, routeCheck and memory monitoring ...
 Running command: sudo systemctl stop featured.timer
 Stopping SONiC target ...
 Running command: /usr/local/bin/sonic-cfggen -H -m --write-to-db
 Running command: config qos reload --no-dynamic-buffer --no-delay
 Running command: pfcwd start_default
 Restarting SONiC target ...
-Enabling container and routeCheck monitoring ...
+Enabling container, routeCheck and memory monitoring ...
 Reloading Monit configuration ...
 Please note setting loaded from minigraph will be lost after system reboot. To preserve setting, run `config save`.
 Released lock on {0}
@@ -434,6 +436,44 @@ class TestConfig(object):
     def setup_method(self):
         print("SETUP")
 
+    def test_config_registers_cisco_platform_plugin(self):
+        @click.command()
+        def cisco_test_noop():
+            pass
+
+        cisco_command = click.Command("cisco")
+        sonic_platform_module = types.ModuleType("sonic_platform")
+        sonic_platform_cli_module = types.ModuleType("sonic_platform.cli")
+        sonic_platform_cisco_module = types.ModuleType("sonic_platform.cli.cisco")
+        sonic_platform_cisco_module.cisco = cisco_command
+        original_platform_commands = config.platform.commands.copy()
+
+        try:
+            config.config.add_command(cisco_test_noop, "cisco-test-noop")
+            with mock.patch.dict(sys.modules, {
+                    "sonic_platform": sonic_platform_module,
+                    "sonic_platform.cli": sonic_platform_cli_module,
+                    "sonic_platform.cli.cisco": sonic_platform_cisco_module
+                    }), \
+                    mock.patch(
+                        'sonic_py_common.device_info.get_sonic_version_info',
+                        return_value={'asic_type': 'cisco'}
+                    ), \
+                    mock.patch('config.main.load_db_config') as mock_load_db_config, \
+                    mock.patch('config.main.os.geteuid', return_value=0), \
+                    mock.patch('config.main.Db') as mock_db:
+                runner = CliRunner()
+                result = runner.invoke(config.config, ["cisco-test-noop"])
+
+            assert result.exit_code == 0
+            assert config.platform.commands["cisco"] is cisco_command
+            mock_load_db_config.assert_called_once()
+            mock_db.assert_called_once()
+        finally:
+            config.config.commands.pop("cisco-test-noop", None)
+            config.platform.commands.clear()
+            config.platform.commands.update(original_platform_commands)
+
     @patch('config.main.subprocess.check_call')
     def test_platform_fw_install(self, mock_check_call):
         runner = CliRunner()
@@ -728,8 +768,12 @@ class TestConfigReload(object):
         open(cls.dummy_cfg_file, 'w').close()
 
     def test_config_reload(self, get_cmd_module, setup_single_broadcom_asic):
-        with mock.patch("utilities_common.cli.run_command", mock.MagicMock(side_effect=mock_run_command_side_effect)) as mock_run_command:
-            (config, show) = get_cmd_module
+        (config, show) = get_cmd_module
+
+        with mock.patch(
+                "utilities_common.cli.run_command",
+                mock.MagicMock(side_effect=mock_run_command_side_effect)), \
+                mock.patch.object(config, "config_file_yang_validation") as mock_validate_config:
 
             jsonfile_config = os.path.join(mock_db_path, "config_db.json")
             jsonfile_init_cfg = os.path.join(mock_db_path, "init_cfg.json")
@@ -753,6 +797,216 @@ class TestConfigReload(object):
 
             assert "\n".join([line.rstrip() for line in result.output.split('\n')][:2]) == \
                 reload_config_with_sys_info_command_output.format(config.SYSTEM_RELOAD_LOCK)
+            mock_validate_config.assert_called_once_with(jsonfile_config)
+
+    def test_config_reload_default_config_validation_failure(self, get_cmd_module, setup_single_broadcom_asic):
+        (config, show) = get_cmd_module
+
+        jsonfile_config = os.path.join(mock_db_path, "config_db.json")
+        config.DEFAULT_CONFIG_DB_FILE = jsonfile_config
+
+        with mock.patch("utilities_common.cli.run_command") as mock_run_command, \
+                mock.patch.object(
+                    config, "config_file_yang_validation", side_effect=click.Abort) as mock_validate_config:
+            runner = CliRunner()
+            result = runner.invoke(config.config.commands["reload"], ["-y", "-n"])
+
+            assert result.exit_code != 0
+            mock_validate_config.assert_called_once_with(jsonfile_config)
+            mock_run_command.assert_not_called()
+
+    def test_config_reload_force_skips_validation(self, get_cmd_module, setup_single_broadcom_asic):
+        (config, show) = get_cmd_module
+
+        config.DEFAULT_CONFIG_DB_FILE = os.path.join(
+            mock_db_path, 'missing_config_db.json'
+        )
+
+        with mock.patch(
+                "utilities_common.cli.run_command",
+                mock.MagicMock(side_effect=mock_run_command_side_effect)), \
+                mock.patch.object(config, "config_file_yang_validation") as mock_validate_config:
+            runner = CliRunner()
+            result = runner.invoke(
+                config.config.commands["reload"], ["-y", "-f", "-n"]
+            )
+
+            assert result.exit_code == 0
+            mock_validate_config.assert_not_called()
+
+    def test_config_reload_blocked_during_warm_boot(self, get_cmd_module, setup_single_broadcom_asic):
+        """config reload must abort when a warm-boot is in progress (Redmine #5154490)."""
+        (config, show) = get_cmd_module
+        jsonfile_config = os.path.join(mock_db_path, "config_db.json")
+
+        mock_swsscommon = mock.MagicMock()
+        mock_swsscommon.RestartWaiter.isWarmBootInProgress.return_value = True
+        mock_swsscommon.RestartWaiter.isFastBootInProgress.return_value = False
+
+        with mock.patch.object(config, "DEFAULT_CONFIG_DB_FILE", jsonfile_config), \
+                mock.patch('config.main.swsscommon', mock_swsscommon), \
+                mock.patch('config.main._is_system_starting', return_value=False), \
+                mock.patch('config.main._swss_ready', return_value=True), \
+                mock.patch.object(config, 'config_file_yang_validation'):
+            result = CliRunner().invoke(config.config.commands["reload"], ["-y"])
+            assert result.exit_code != 0
+            assert "warm-boot" in result.output
+            assert "still in progress" in result.output
+
+    def test_config_reload_blocked_during_fast_boot(self, get_cmd_module, setup_single_broadcom_asic):
+        """config reload must abort when a fast-reboot is in progress.
+        fast-reboot sets both FAST_RESTART_ENABLE_TABLE and WARM_RESTART_ENABLE_TABLE;
+        isFastBootInProgress is checked first so the label is correct."""
+        (config, show) = get_cmd_module
+        jsonfile_config = os.path.join(mock_db_path, "config_db.json")
+
+        mock_swsscommon = mock.MagicMock()
+        mock_swsscommon.RestartWaiter.isWarmBootInProgress.return_value = True
+        mock_swsscommon.RestartWaiter.isFastBootInProgress.return_value = True
+
+        with mock.patch.object(config, "DEFAULT_CONFIG_DB_FILE", jsonfile_config), \
+                mock.patch('config.main.swsscommon', mock_swsscommon), \
+                mock.patch('config.main._is_system_starting', return_value=False), \
+                mock.patch('config.main._swss_ready', return_value=True), \
+                mock.patch.object(config, 'config_file_yang_validation'):
+            result = CliRunner().invoke(config.config.commands["reload"], ["-y"])
+            assert result.exit_code != 0
+            assert "fast-reboot" in result.output
+            assert "still in progress" in result.output
+
+    def test_config_reload_not_blocked_when_no_boot_in_progress(self, get_cmd_module, setup_single_broadcom_asic):
+        """Guard runs but does not block when no boot is in progress; both checks are invoked."""
+        (config, show) = get_cmd_module
+        jsonfile_config = os.path.join(mock_db_path, "config_db.json")
+
+        mock_swsscommon = mock.MagicMock()
+        mock_swsscommon.RestartWaiter.isWarmBootInProgress.return_value = False
+        mock_swsscommon.RestartWaiter.isFastBootInProgress.return_value = False
+
+        with mock.patch.object(config, "DEFAULT_CONFIG_DB_FILE", jsonfile_config), \
+                mock.patch('config.main.swsscommon', mock_swsscommon), \
+                mock.patch.object(config, 'config_file_yang_validation'), \
+                mock.patch('config.main._is_system_starting', return_value=False), \
+                mock.patch('config.main._swss_ready', return_value=True), \
+                mock.patch('config.main._stop_services'), \
+                mock.patch('config.main._restart_services'), \
+                mock.patch('config.main._reset_failed_services'), \
+                mock.patch("utilities_common.cli.run_command",
+                           mock.MagicMock(side_effect=mock_run_command_side_effect)):
+            result = CliRunner().invoke(config.config.commands["reload"], ["-y"])
+            assert result.exit_code == 0
+            assert "still in progress" not in result.output
+            mock_swsscommon.RestartWaiter.isFastBootInProgress.assert_called_once()
+            mock_swsscommon.RestartWaiter.isWarmBootInProgress.assert_called_once()
+
+    def test_config_reload_no_service_restart_skips_guard(self, get_cmd_module, setup_single_broadcom_asic):
+        """With -n (no_service_restart), guard is skipped — no syncd teardown, no risk."""
+        (config, show) = get_cmd_module
+        jsonfile_config = os.path.join(mock_db_path, "config_db.json")
+
+        mock_swsscommon = mock.MagicMock()
+        mock_swsscommon.RestartWaiter.isWarmBootInProgress.return_value = True
+
+        with mock.patch.object(config, "DEFAULT_CONFIG_DB_FILE", jsonfile_config), \
+                mock.patch('config.main.swsscommon', mock_swsscommon), \
+                mock.patch.object(config, 'config_file_yang_validation'), \
+                mock.patch("utilities_common.cli.run_command",
+                           mock.MagicMock(side_effect=mock_run_command_side_effect)):
+            result = CliRunner().invoke(config.config.commands["reload"], ["-y", "-n"])
+            assert result.exit_code == 0
+            assert "still in progress" not in result.output
+            mock_swsscommon.RestartWaiter.isFastBootInProgress.assert_not_called()
+            mock_swsscommon.RestartWaiter.isWarmBootInProgress.assert_not_called()
+
+    def test_config_reload_default_config_missing_file(
+        self, get_cmd_module, setup_single_broadcom_asic
+    ):
+        (config, show) = get_cmd_module
+
+        config.DEFAULT_CONFIG_DB_FILE = os.path.join(
+            mock_db_path, 'missing_config_db.json'
+        )
+
+        with mock.patch(
+            "utilities_common.cli.run_command"
+        ) as mock_run_command:
+            runner = CliRunner()
+            result = runner.invoke(
+                config.config.commands["reload"], ["-y", "-n"]
+            )
+
+            assert result.exit_code != 0
+            assert (
+                "The config file {} doesn't exist".format(
+                    config.DEFAULT_CONFIG_DB_FILE
+                ) in result.output
+            )
+            assert "Traceback" not in result.output
+            mock_run_command.assert_not_called()
+
+    def test_config_reload_default_config_invalid_json(
+        self, get_cmd_module, setup_single_broadcom_asic
+    ):
+        (config, show) = get_cmd_module
+
+        jsonfile_config = os.path.join(mock_db_path, "config_db.json")
+        config.DEFAULT_CONFIG_DB_FILE = jsonfile_config
+
+        with mock.patch(
+            "utilities_common.cli.run_command"
+        ) as mock_run_command:
+            with mock.patch('config.main.os.access', return_value=True):
+                with mock.patch.object(
+                    config,
+                    "config_file_yang_validation",
+                    side_effect=Exception("bad json"),
+                ):
+                    runner = CliRunner()
+                    result = runner.invoke(
+                        config.config.commands["reload"], ["-y", "-n"]
+                    )
+
+                    assert result.exit_code != 0
+                    assert (
+                        "Failed to read config file {}: bad json".format(
+                            jsonfile_config
+                        ) in result.output
+                    )
+                    assert "Traceback" not in result.output
+                    mock_run_command.assert_not_called()
+
+    def test_config_reload_default_config_invalid_root(
+        self, get_cmd_module, setup_single_broadcom_asic
+    ):
+        (config, show) = get_cmd_module
+
+        jsonfile_config = os.path.join(mock_db_path, "config_db.json")
+        config.DEFAULT_CONFIG_DB_FILE = jsonfile_config
+
+        with mock.patch(
+            "utilities_common.cli.run_command"
+        ) as mock_run_command:
+            with mock.patch('config.main.os.access', return_value=True):
+                with mock.patch.object(
+                    config,
+                    "config_file_yang_validation",
+                    return_value=False,
+                ) as mock_validate_config:
+                    runner = CliRunner()
+                    result = runner.invoke(
+                        config.config.commands["reload"], ["-y", "-n"]
+                    )
+
+                    assert result.exit_code != 0
+                    assert (
+                        "Invalid config file:'{}'!".format(
+                            jsonfile_config
+                        ) in result.output
+                    )
+                    mock_validate_config.assert_called_once_with(
+                        jsonfile_config
+                    )
+                    mock_run_command.assert_not_called()
 
     def test_config_reload_stdin(self, get_cmd_module, setup_single_broadcom_asic):
         def mock_json_load(f):
@@ -1110,6 +1364,53 @@ class TestConfigReloadMasic(object):
             assert result.exit_code == 0
             assert "\n".join([li.rstrip() for li in result.output.split('\n')]) == \
                 RELOAD_MASIC_CONFIG_DB_OUTPUT.format(config.SYSTEM_RELOAD_LOCK)
+
+    def test_config_reload_default_files_validate_all_namespaces(self):
+        dummy_cfg_file = os.path.join(
+            os.sep, "tmp", "reload_validate_config_db.json"
+        )
+        dummy_cfg_file_asic0 = os.path.join(
+            os.sep, "tmp", "reload_validate_config_db0.json"
+        )
+        dummy_cfg_file_asic1 = os.path.join(
+            os.sep, "tmp", "reload_validate_config_db1.json"
+        )
+        device_metadata = {
+            "DEVICE_METADATA": {
+                "localhost": {
+                    "platform": "some_platform",
+                    "mac": "02:42:f0:7f:01:05"
+                }
+            }
+        }
+        self._create_dummy_config(dummy_cfg_file, device_metadata)
+        self._create_dummy_config(dummy_cfg_file_asic0, device_metadata)
+        self._create_dummy_config(dummy_cfg_file_asic1, device_metadata)
+
+        with mock.patch("utilities_common.cli.run_command",
+                        mock.MagicMock(
+                            side_effect=mock_run_command_side_effect
+                        )), \
+                mock.patch.object(
+                    config, 'DEFAULT_CONFIG_DB_FILE', dummy_cfg_file
+                ), \
+                mock.patch(
+                    'config.main.config_file_yang_validation',
+                    return_value=True
+                ) as mock_validate_config:
+            runner = CliRunner()
+
+            result = runner.invoke(
+                config.config.commands["reload"], ['-y', '-n']
+            )
+
+            assert result.exit_code == 0
+            assert mock_validate_config.call_count == 3
+            assert mock_validate_config.call_args_list == [
+                mock.call(dummy_cfg_file),
+                mock.call(dummy_cfg_file_asic0),
+                mock.call(dummy_cfg_file_asic1),
+            ]
 
     @classmethod
     def teardown_class(cls):
@@ -2040,8 +2341,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
         self.any_checkpoints_list_as_text = json.dumps(self.any_checkpoints_list, indent=4)
         self.any_checkpoints_list_with_time_as_text = json.dumps(self.any_checkpoints_list_with_time, indent=4)
 
-
-    @patch('config.main.validate_patch', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.validate_patch', mock.Mock(return_value=True))
     def test_apply_patch__no_params__get_required_params_error_msg(self):
         # Arrange
         unexpected_exit_code = 0
@@ -2054,7 +2354,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
         self.assertNotEqual(unexpected_exit_code, result.exit_code)
         self.assertIn(expected_output, result.output)
 
-    @patch('config.main.validate_patch', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.validate_patch', mock.Mock(return_value=True))
     def test_apply_patch__help__gets_help_msg(self):
         # Arrange
         expected_exit_code = 0
@@ -2071,7 +2371,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
         communicate=mock.Mock(return_value=('{"some": "config"}', None)),
         returncode=0
     )))
-    @patch('config.main.validate_patch', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.validate_patch', mock.Mock(return_value=True))
     def test_apply_patch__only_required_params__default_values_used_for_optional_params(self):
         # Arrange
         expected_exit_code = 0
@@ -2086,7 +2386,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
             trace_io=None,
         )
         mock_generic_updater = mock.Mock()
-        with mock.patch('config.main.GenericUpdater', return_value=mock_generic_updater):
+        with mock.patch('generic_config_updater.main.GenericUpdater', return_value=mock_generic_updater):
             with mock.patch('builtins.open', mock.mock_open(read_data=self.any_patch_as_text)):
 
                 # Act
@@ -2102,7 +2402,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
         communicate=mock.Mock(return_value=('{"some": "config"}', None)),
         returncode=0
     )))
-    @patch('config.main.validate_patch', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.validate_patch', mock.Mock(return_value=True))
     def test_apply_patch__all_optional_params_non_default__non_default_values_used(self):
         # Arrange
         expected_exit_code = 0
@@ -2111,7 +2411,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
         expected_call_with_non_default_values = \
             mock.call(mock.ANY, ConfigFormat.SONICYANG, True, True, True, expected_ignore_path_tuple, trace_io=None)
         mock_generic_updater = mock.Mock()
-        with mock.patch('config.main.GenericUpdater', return_value=mock_generic_updater):
+        with mock.patch('generic_config_updater.main.GenericUpdater', return_value=mock_generic_updater):
             with mock.patch('builtins.open', mock.mock_open(read_data=self.any_patch_as_text)):
 
                 # Act
@@ -2136,14 +2436,14 @@ class TestGenericUpdateCommands(unittest.TestCase):
         communicate=mock.Mock(return_value=('{"some": "config"}', None)),
         returncode=0
     )))
-    @patch('config.main.validate_patch', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.validate_patch', mock.Mock(return_value=True))
     def test_apply_patch__exception_thrown__error_displayed_error_code_returned(self):
         # Arrange
         unexpected_exit_code = 0
         any_error_message = "any_error_message"
         mock_generic_updater = mock.Mock()
         mock_generic_updater.apply_patch.side_effect = Exception(any_error_message)
-        with mock.patch('config.main.GenericUpdater', return_value=mock_generic_updater):
+        with mock.patch('generic_config_updater.main.GenericUpdater', return_value=mock_generic_updater):
             with mock.patch('builtins.open', mock.mock_open(read_data=self.any_patch_as_text)):
 
                 # Act
@@ -2176,7 +2476,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
         communicate=mock.Mock(return_value=('{"some": "config"}', None)),
         returncode=0
     )))
-    @patch('config.main.validate_patch', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.validate_patch', mock.Mock(return_value=True))
     def test_apply_patch__path_trace_option__trace_file_opened_and_passed(self):
         # Arrange
         import tempfile
@@ -2190,7 +2490,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
             trace_file_path = trace_file.name
 
         try:
-            with mock.patch('config.main.GenericUpdater', return_value=mock_generic_updater):
+            with mock.patch('generic_config_updater.main.GenericUpdater', return_value=mock_generic_updater):
                 with mock.patch('builtins.open', mock.mock_open(read_data=self.any_patch_as_text)) as mock_open_func:
                     # Configure mock to return different handles for patch file and trace file
                     def open_side_effect(filename, mode='r'):
@@ -2224,13 +2524,13 @@ class TestGenericUpdateCommands(unittest.TestCase):
         communicate=mock.Mock(return_value=('{"some": "config"}', None)),
         returncode=0
     )))
-    @patch('config.main.validate_patch', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.validate_patch', mock.Mock(return_value=True))
     def validate_apply_patch_optional_parameter(self, param_args, expected_call):
         # Arrange
         expected_exit_code = 0
         expected_output = "Patch applied successfully"
         mock_generic_updater = mock.Mock()
-        with mock.patch('config.main.GenericUpdater', return_value=mock_generic_updater):
+        with mock.patch('generic_config_updater.main.GenericUpdater', return_value=mock_generic_updater):
             with mock.patch('builtins.open', mock.mock_open(read_data=self.any_patch_as_text)):
 
                 # Act
@@ -2245,7 +2545,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
         mock_generic_updater.apply_patch.assert_has_calls([expected_call])
 
     def test_filter_duplicate_patch_operations_basic(self):
-        from config.main import filter_duplicate_patch_operations
+        from generic_config_updater.main import filter_duplicate_patch_operations
         # Patch tries to add duplicate port to ACL_TABLE leaf-list
         patch_ops = [
             {"op": "add", "path": "/ACL_TABLE/MY_ACL_TABLE/ports/-", "value": "Ethernet1"},
@@ -2265,7 +2565,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
         self.assertEqual(filtered_patch_ops[0]['value'], "Ethernet3", "Only Ethernet3 add op should remain")
 
     def test_filter_duplicate_patch_operations_no_duplicates(self):
-        from config.main import filter_duplicate_patch_operations
+        from generic_config_updater.main import filter_duplicate_patch_operations
         # Patch does not contain any duplicate ops
         patch_ops = [
             {"op": "add", "path": "/ACL_TABLE/MY_ACL_TABLE/ports/-", "value": "Ethernet3"},
@@ -2286,7 +2586,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
         self.assertEqual(filtered_patch_ops, patch_ops, "Filtered ops should match original ops")
 
     def test_filter_duplicate_patch_operations_non_list_field(self):
-        from config.main import filter_duplicate_patch_operations
+        from generic_config_updater.main import filter_duplicate_patch_operations
         # Patch tries to add duplicate entries to a non-list field
         patch_ops = [
             {"op": "add", "path": "/PORT/Ethernet0/description", "value": "Desc1"},
@@ -2305,7 +2605,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
         self.assertEqual(filtered_patch_ops, patch_ops, "Filtered ops should match original ops")
 
     def test_filter_duplicate_patch_operations_empty_config(self):
-        from config.main import filter_duplicate_patch_operations
+        from generic_config_updater.main import filter_duplicate_patch_operations
         patch_ops = [
             {"op": "add", "path": "/PORT/Ethernet0/allowed_vlans/-", "value": "100"},
             {"op": "add", "path": "/PORT/Ethernet0/allowed_vlans/-", "value": "200"}
@@ -2323,7 +2623,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
         self.assertEqual(filtered_patch_ops, patch_ops, "Filtered ops should match original ops")
 
     def test_append_emptytables_if_required_basic_config(self):
-        from config.main import append_emptytables_if_required
+        from generic_config_updater.main import append_emptytables_if_required
 
         patch_ops = [
             {"op": "add", "path": "/ACL_TABLE2/ports", "value": ["Ethernet1", "Ethernet2"]}
@@ -2340,7 +2640,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
         assert updated_patch_ops[1] == patch_ops[0], "Second op should be the original add operation"
 
     def test_append_emptytables_if_required_no_action_needed(self):
-        from config.main import append_emptytables_if_required
+        from generic_config_updater.main import append_emptytables_if_required
         patch_ops = [
             {"op": "add", "path": "/ACL_TABLE/ports", "value": ["Ethernet1", "Ethernet2"]}
         ]
@@ -2354,7 +2654,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
         assert updated_patch_ops[0] == patch_ops[0], "Patch operation should remain unchanged"
 
     def test_append_emptytables_if_required_multiple_tables(self):
-        from config.main import append_emptytables_if_required
+        from generic_config_updater.main import append_emptytables_if_required
 
         patch_ops = [
             {"op": "add", "path": "/TABLE1/field", "value": "value1"},
@@ -2367,6 +2667,26 @@ class TestGenericUpdateCommands(unittest.TestCase):
         assert updated_patch_ops[1] == patch_ops[0], "Second op should be the original TABLE1 add operation"
         assert updated_patch_ops[2]['path'] == "/TABLE2", "Third op should create TABLE2"
         assert updated_patch_ops[3] == patch_ops[1], "Fourth op should be the original TABLE2 add operation"
+
+    # ------------------------------------------------------------------
+    # print_dry_run_message
+    # ------------------------------------------------------------------
+
+    def test_print_dry_run_message_dry_run_true_prints_banner(self):
+        """print_dry_run_message with dry_run=True should echo a banner."""
+        from config.main import print_dry_run_message
+        result = self.runner.invoke(
+            click.command()(lambda: print_dry_run_message(True))
+        )
+        self.assertIn("DRY RUN", result.output)
+
+    def test_print_dry_run_message_dry_run_false_no_output(self):
+        """print_dry_run_message with dry_run=False should produce no output."""
+        from config.main import print_dry_run_message
+        result = self.runner.invoke(
+            click.command()(lambda: print_dry_run_message(False))
+        )
+        self.assertEqual(result.output.strip(), "")
 
     def test_replace__no_params__get_required_params_error_msg(self):
         # Arrange
@@ -3512,21 +3832,20 @@ class TestConfigNtp(object):
         import config.main
         importlib.reload(config.main)
 
-    @patch('utilities_common.cli.run_command')
-    def test_add_ntp_server(self, mock_run_command):
+    @pytest.mark.parametrize("address", ["10.10.10.4", "2001:db8::4"])
+    def test_add_ntp_server(self, address):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
         obj = {'db': db.cfgdb}
 
-        result = runner.invoke(config.config.commands["ntp"], ["add", "10.10.10.4"], obj=obj)
+        result = runner.invoke(config.config.commands["ntp"], ["add", address], obj=obj)
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
-        mock_run_command.assert_called_once_with(['systemctl', 'restart', 'chrony'], display_cmd=False)
+        assert db.cfgdb.get_table("NTP_SERVER")[address] == {}
 
-    @patch('utilities_common.cli.run_command')
-    def test_add_ntp_server_version_3(self, mock_run_command):
+    def test_add_ntp_server_version_3(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3536,10 +3855,9 @@ class TestConfigNtp(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
-        mock_run_command.assert_called_once_with(['systemctl', 'restart', 'chrony'], display_cmd=False)
+        assert db.cfgdb.get_entry("NTP_SERVER", "10.10.10.4") == {"version": "3"}
 
-    @patch('utilities_common.cli.run_command')
-    def test_add_ntp_server_with_iburst(self, mock_run_command):
+    def test_add_ntp_server_with_iburst(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3549,10 +3867,9 @@ class TestConfigNtp(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
-        mock_run_command.assert_called_once_with(['systemctl', 'restart', 'chrony'], display_cmd=False)
+        assert db.cfgdb.get_entry("NTP_SERVER", "10.10.10.4") == {"iburst": "on"}
 
-    @patch('utilities_common.cli.run_command')
-    def test_add_ntp_server_with_server_association(self, mock_run_command):
+    def test_add_ntp_server_with_server_association(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3563,10 +3880,9 @@ class TestConfigNtp(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
-        mock_run_command.assert_called_once_with(['systemctl', 'restart', 'chrony'], display_cmd=False)
+        assert db.cfgdb.get_table("NTP_SERVER")["10.10.10.4"] == {}
 
-    @patch('utilities_common.cli.run_command')
-    def test_add_ntp_server_with_pool_association(self, mock_run_command):
+    def test_add_ntp_server_with_pool_association(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3577,7 +3893,7 @@ class TestConfigNtp(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
-        mock_run_command.assert_called_once_with(['systemctl', 'restart', 'chrony'], display_cmd=False)
+        assert db.cfgdb.get_table("NTP_SERVER")["pool.ntp.org"] == {"association_type": "pool"}
 
     @patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry",
            mock.Mock(side_effect=ValueError))
@@ -3604,8 +3920,7 @@ class TestConfigNtp(object):
         print(result.output)
         assert "Invalid IP address" in result.output
 
-    @patch('utilities_common.cli.run_command')
-    def test_add_ntp_server_twice(self, mock_run_command):
+    def test_add_ntp_server_twice(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3618,10 +3933,8 @@ class TestConfigNtp(object):
         print(result.output)
         assert result.exit_code == 0
         assert "is already configured" in result.output
-        mock_run_command.assert_not_called()
 
-    @patch('utilities_common.cli.run_command')
-    def test_del_ntp_server(self, mock_run_command):
+    def test_del_ntp_server(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3633,10 +3946,9 @@ class TestConfigNtp(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
-        mock_run_command.assert_called_once_with(['systemctl', 'restart', 'chrony'], display_cmd=False)
+        assert "10.10.10.4" not in db.cfgdb.get_table("NTP_SERVER")
 
-    @patch('utilities_common.cli.run_command')
-    def test_del_pool_ntp_server(self, mock_run_command):
+    def test_del_pool_ntp_server(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3648,10 +3960,9 @@ class TestConfigNtp(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
-        mock_run_command.assert_called_once_with(['systemctl', 'restart', 'chrony'], display_cmd=False)
+        assert "pool.ntp.org" not in db.cfgdb.get_table("NTP_SERVER")
 
-    @patch('utilities_common.cli.run_command')
-    def test_del_ntp_server_not_configured(self, mock_run_command):
+    def test_del_ntp_server_not_configured(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3662,7 +3973,6 @@ class TestConfigNtp(object):
         print(result.output)
         assert result.exit_code != 0
         assert "not configured" in result.output
-        mock_run_command.assert_not_called()
 
     @patch("config.main.ConfigDBConnector.get_table", mock.Mock(return_value="10.10.10.10"))
     @patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry", mock.Mock(side_effect=JsonPatchConflict))
@@ -3677,6 +3987,21 @@ class TestConfigNtp(object):
         print(result.exit_code)
         print(result.output)
         assert "Invalid ConfigDB. Error" in result.output
+
+    @pytest.mark.parametrize("operation", ["add", "del"])
+    @patch("validated_config_db_connector.device_info.is_yang_config_validation_enabled", mock.Mock(return_value=True))
+    @patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry")
+    def test_ntp_server_yang_validation(self, mock_set_entry, operation):
+        config.ADHOC_VALIDATION = False
+        runner = CliRunner()
+        db = Db()
+        if operation == "del":
+            db.cfgdb.set_entry("NTP_SERVER", "10.10.10.4", {})
+
+        result = runner.invoke(config.config.commands["ntp"], [operation, "10.10.10.4"], obj={'db': db.cfgdb})
+
+        assert result.exit_code == 0
+        mock_set_entry.assert_called_once_with("NTP_SERVER", "10.10.10.4", {} if operation == "add" else None)
 
     @classmethod
     def teardown_class(cls):
@@ -4181,7 +4506,284 @@ class TestConfigInterface(object):
         assert result.exit_code == 0
         assert db.cfgdb.get_table('LOOPBACK_INTERFACE')['Loopback0']['admin_status'] == 'up'
 
+    def test_expand_single_intf_filter_is_range(self):
+        from utilities_common.intf_filter import expand_single_intf_filter
+        intfs, is_range = expand_single_intf_filter('Ethernet0-4')
+        assert intfs == ['Ethernet0', 'Ethernet1', 'Ethernet2', 'Ethernet3', 'Ethernet4']
+        assert is_range is True
+        intfs, is_range = expand_single_intf_filter('PortChannel1-4')
+        assert intfs == ['PortChannel1', 'PortChannel2', 'PortChannel3', 'PortChannel4']
+        assert is_range is True
+        intfs, is_range = expand_single_intf_filter('Ethernet-BP0-3')
+        assert intfs == ['Ethernet-BP0', 'Ethernet-BP1', 'Ethernet-BP2', 'Ethernet-BP3']
+        assert is_range is True
+        intfs, is_range = expand_single_intf_filter('Ethernet0')
+        assert intfs == ['Ethernet0']
+        assert is_range is False
+        intfs, is_range = expand_single_intf_filter('Ethernet-BP0')
+        assert intfs == ['Ethernet-BP0']
+        assert is_range is False
+        intfs, is_range = expand_single_intf_filter('Ethernet-Rec0')
+        assert intfs == []
+        assert is_range is False
+        intfs, is_range = expand_single_intf_filter('Ethernet-IB0')
+        assert intfs == []
+        assert is_range is False
+
+    def test_startup_shutdown_sparse_port_range(self):
+        db = Db()
+        runner = CliRunner()
+        obj = {'config_db': db.cfgdb, 'namespace': ''}
+
+        result = runner.invoke(config.config.commands['interface'].commands['shutdown'],
+                               ['Ethernet0-4'], obj=obj)
+        assert result.exit_code == 0
+
+        port_table = db.cfgdb.get_table('PORT')
+        assert port_table['Ethernet0']['admin_status'] == 'down'
+        assert port_table['Ethernet4']['admin_status'] == 'down'
+        assert 'Ethernet1' not in port_table
+
+        result = runner.invoke(config.config.commands['interface'].commands['startup'],
+                               ['Ethernet0-4'], obj=obj)
+        assert result.exit_code == 0
+
+        port_table = db.cfgdb.get_table('PORT')
+        assert port_table['Ethernet0']['admin_status'] == 'up'
+        assert port_table['Ethernet4']['admin_status'] == 'up'
+
+    def test_startup_shutdown_mixed_interface_filter(self):
+        db = Db()
+        runner = CliRunner()
+        obj = {'config_db': db.cfgdb, 'namespace': ''}
+        interface_filter = 'Ethernet8,Ethernet16-20,Ethernet32'
+        expected_interfaces = ['Ethernet8', 'Ethernet16', 'Ethernet20', 'Ethernet32']
+
+        result = runner.invoke(config.config.commands['interface'].commands['shutdown'],
+                               [interface_filter], obj=obj)
+        assert result.exit_code == 0
+
+        port_table = db.cfgdb.get_table('PORT')
+        for interface_name in expected_interfaces:
+            assert port_table[interface_name]['admin_status'] == 'down'
+        assert 'Ethernet17' not in port_table
+        assert 'Ethernet18' not in port_table
+        assert 'Ethernet19' not in port_table
+
+        result = runner.invoke(config.config.commands['interface'].commands['startup'],
+                               [interface_filter], obj=obj)
+        assert result.exit_code == 0
+
+        port_table = db.cfgdb.get_table('PORT')
+        for interface_name in expected_interfaces:
+            assert port_table[interface_name]['admin_status'] == 'up'
+
+    def test_single_asic_explicit_invalid_interface_fails(self):
+        db = Db()
+        runner = CliRunner()
+        obj = {'config_db': db.cfgdb, 'namespace': ''}
+
+        result = runner.invoke(config.config.commands['interface'].commands['shutdown'],
+                               ['Ethernet0,Ethernet999'], obj=obj)
+        assert result.exit_code != 0
+        assert "Ethernet999" in result.output
+
+    def test_sparse_port_range_with_no_valid_interfaces_fails(self):
+        db = Db()
+        runner = CliRunner()
+        obj = {'config_db': db.cfgdb, 'namespace': ''}
+
+        result = runner.invoke(config.config.commands['interface'].commands['shutdown'],
+                               ['Ethernet1-3'], obj=obj)
+        assert result.exit_code != 0
+        assert "Ethernet1, Ethernet2, Ethernet3" in result.output
+
+    @pytest.mark.parametrize("interface_name", [
+        "Ethernet320-Ethernet376",  # range bounds not numeric
+        "Ethernet0-",               # missing end of range
+        "Ethernet0-foo",            # non-numeric end of range
+        "Eth0-3",                   # range with unsupported prefix
+        "Ethernet8-4",              # start of range greater than the end
+    ])
+    def test_startup_malformed_range(self, interface_name):
+        db = Db()
+        runner = CliRunner()
+        obj = {'config_db': db.cfgdb}
+
+        result = runner.invoke(config.config.commands['interface'].commands['startup'],
+                               [interface_name], obj=obj)
+        assert result.exit_code != 0
+        assert "Invalid interface range" in result.output
+
+    @pytest.mark.parametrize("interface_name", [
+        "Ethernet320-Ethernet376",  # range bounds not numeric
+        "Ethernet0-",               # missing end of range
+        "Ethernet0-foo",            # non-numeric end of range
+        "Eth0-3",                   # range with unsupported prefix
+        "Ethernet8-4",              # start of range greater than the end
+    ])
+    def test_shutdown_malformed_range(self, interface_name):
+        db = Db()
+        runner = CliRunner()
+        obj = {'config_db': db.cfgdb}
+
+        result = runner.invoke(config.config.commands['interface'].commands['shutdown'],
+                               [interface_name], obj=obj)
+        assert result.exit_code != 0
+        assert "Invalid interface range" in result.output
+
     def teardown_method(self):
+        print("TEARDOWN")
+
+
+class TestConfigInterfaceMasic(object):
+    @classmethod
+    def setup_class(cls):
+        print("SETUP")
+        cls.original_topology = os.environ.get("UTILITIES_UNIT_TESTING_TOPOLOGY")
+        os.environ['UTILITIES_UNIT_TESTING'] = "2"
+        os.environ["UTILITIES_UNIT_TESTING_TOPOLOGY"] = "multi_asic"
+        import config.main
+        importlib.reload(config.main)
+        from .mock_tables import dbconnector
+        from .mock_tables import mock_multi_asic
+        importlib.reload(mock_multi_asic)
+        dbconnector.load_namespace_config()
+
+    def test_startup_shutdown_single_port(self, get_cmd_module, setup_multi_broadcom_masic):
+        (config, _) = get_cmd_module
+        config_db = config.ConfigDBConnector(use_unix_socket_path=True, namespace='asic0')
+        config_db.connect()
+        runner = CliRunner()
+        obj = {'config_db': config_db, 'namespace': 'asic0'}
+
+        result = runner.invoke(config.config.commands['interface'].commands['shutdown'],
+                               ['Ethernet0'], obj=obj)
+        assert result.exit_code == 0
+
+        port_table = config_db.get_table('PORT')
+        assert port_table['Ethernet0']['admin_status'] == 'down'
+
+        result = runner.invoke(config.config.commands['interface'].commands['startup'],
+                               ['Ethernet0'], obj=obj)
+        assert result.exit_code == 0
+
+        port_table = config_db.get_table('PORT')
+        assert port_table['Ethernet0']['admin_status'] == 'up'
+
+    def test_startup_shutdown_comma_separated_ports(self, get_cmd_module, setup_multi_broadcom_masic):
+        (config, _) = get_cmd_module
+        config_db = config.ConfigDBConnector(use_unix_socket_path=True, namespace='asic0')
+        config_db.connect()
+        runner = CliRunner()
+        obj = {'config_db': config_db, 'namespace': 'asic0'}
+
+        result = runner.invoke(config.config.commands['interface'].commands['shutdown'],
+                               ['Ethernet0,Ethernet4'], obj=obj)
+        assert result.exit_code == 0
+
+        port_table = config_db.get_table('PORT')
+        assert port_table['Ethernet0']['admin_status'] == 'down'
+        assert port_table['Ethernet4']['admin_status'] == 'down'
+
+        result = runner.invoke(config.config.commands['interface'].commands['startup'],
+                               ['Ethernet0,Ethernet4'], obj=obj)
+        assert result.exit_code == 0
+
+        port_table = config_db.get_table('PORT')
+        assert port_table['Ethernet0']['admin_status'] == 'up'
+        assert port_table['Ethernet4']['admin_status'] == 'up'
+
+    def test_startup_shutdown_sparse_port_range(self, get_cmd_module, setup_multi_broadcom_masic):
+        (config, _) = get_cmd_module
+        config_db = config.ConfigDBConnector(use_unix_socket_path=True, namespace='asic0')
+        config_db.connect()
+        runner = CliRunner()
+        obj = {'config_db': config_db, 'namespace': 'asic0'}
+
+        result = runner.invoke(config.config.commands['interface'].commands['shutdown'],
+                               ['Ethernet0-4'], obj=obj)
+        assert result.exit_code == 0
+
+        port_table = config_db.get_table('PORT')
+        assert port_table['Ethernet0']['admin_status'] == 'down'
+        assert port_table['Ethernet4']['admin_status'] == 'down'
+        assert 'Ethernet1' not in port_table
+
+        result = runner.invoke(config.config.commands['interface'].commands['startup'],
+                               ['Ethernet0-4'], obj=obj)
+        assert result.exit_code == 0
+
+        port_table = config_db.get_table('PORT')
+        assert port_table['Ethernet0']['admin_status'] == 'up'
+        assert port_table['Ethernet4']['admin_status'] == 'up'
+
+    @pytest.mark.parametrize("command_name,initial_status", [
+        ("shutdown", "up"),
+        ("startup", "down"),
+    ])
+    def test_startup_shutdown_mixed_filter_with_interface_in_other_namespace_fails(
+            self, get_cmd_module, setup_multi_broadcom_masic, command_name, initial_status
+    ):
+        (config, _) = get_cmd_module
+        config_db = config.ConfigDBConnector(use_unix_socket_path=True, namespace='asic0')
+        config_db.connect()
+        runner = CliRunner()
+        obj = {'config_db': config_db, 'namespace': 'asic0'}
+
+        # The explicit Ethernet0/Ethernet4 members and the generated
+        # Ethernet16/Ethernet20 members belong to asic0. Ethernet64 is also
+        # generated by the range filter but belongs to asic1
+        local_interfaces = ['Ethernet0', 'Ethernet4', 'Ethernet16', 'Ethernet20']
+        for interface_name in local_interfaces:
+            config_db.mod_entry('PORT', interface_name, {'admin_status': initial_status})
+        try:
+            result = runner.invoke(config.config.commands['interface'].commands[command_name],
+                                   ['Ethernet0,Ethernet16-64,Ethernet4'], obj=obj)
+            assert result.exit_code != 0
+            assert ("Interface(s) not in provided namespace 'asic0'. "
+                    "Interface(s) Ethernet64 exist(s) on namespace 'asic1'") in result.output
+
+            port_table = config_db.get_table('PORT')
+            for interface_name in local_interfaces:
+                assert port_table[interface_name]['admin_status'] == initial_status
+        finally:
+            for interface_name in local_interfaces:
+                config_db.mod_entry('PORT', interface_name, {'admin_status': 'up'})
+
+    @pytest.mark.parametrize("command_name,initial_status", [
+        ("shutdown", "up"),
+        ("startup", "down"),
+    ])
+    def test_startup_shutdown_explicit_invalid_interface_fails(
+            self, get_cmd_module, setup_multi_broadcom_masic, command_name, initial_status
+    ):
+        (config, _) = get_cmd_module
+        config_db = config.ConfigDBConnector(use_unix_socket_path=True, namespace='asic0')
+        config_db.connect()
+        runner = CliRunner()
+        obj = {'config_db': config_db, 'namespace': 'asic0'}
+
+        config_db.mod_entry('PORT', 'Ethernet0', {'admin_status': initial_status})
+        try:
+            result = runner.invoke(config.config.commands['interface'].commands[command_name],
+                                   ['Ethernet0,Ethernet272'], obj=obj)
+            assert result.exit_code != 0
+            assert ("Provided interface(s) : 'Ethernet272' are invalid "
+                    "in namespace 'asic0'") in result.output
+
+            port_table = config_db.get_table('PORT')
+            assert port_table['Ethernet0']['admin_status'] == initial_status
+        finally:
+            config_db.mod_entry('PORT', 'Ethernet0', {'admin_status': 'up'})
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        if cls.original_topology is None:
+            os.environ.pop("UTILITIES_UNIT_TESTING_TOPOLOGY", None)
+        else:
+            os.environ["UTILITIES_UNIT_TESTING_TOPOLOGY"] = cls.original_topology
         print("TEARDOWN")
 
 
@@ -4312,12 +4914,12 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         communicate=mock.Mock(return_value=('{"some": "config"}', None)),
         returncode=0
     )))
-    @patch('config.main.validate_patch', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.validate_patch', mock.Mock(return_value=True))
     def test_apply_patch_multiasic(self):
         # Mock open to simulate file reading
         with patch('builtins.open', mock_open(read_data=json.dumps(self.patch_content)), create=True) as mocked_open:
             # Mock GenericUpdater to avoid actual patch application
-            with patch('config.main.GenericUpdater') as mock_generic_updater:
+            with patch('generic_config_updater.main.GenericUpdater') as mock_generic_updater:
                 mock_generic_updater.return_value.apply_patch = MagicMock()
 
                 print("Multi ASIC: {}".format(multi_asic.is_multi_asic()))
@@ -4336,12 +4938,12 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         communicate=mock.Mock(return_value=('{"some": "config"}', None)),
         returncode=0
     )))
-    @patch('config.main.validate_patch', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.validate_patch', mock.Mock(return_value=True))
     def test_apply_patch_dryrun_multiasic(self):
         # Mock open to simulate file reading
         with patch('builtins.open', mock_open(read_data=json.dumps(self.patch_content)), create=True) as mocked_open:
             # Mock GenericUpdater to avoid actual patch application
-            with patch('config.main.GenericUpdater') as mock_generic_updater:
+            with patch('generic_config_updater.main.GenericUpdater') as mock_generic_updater:
                 mock_generic_updater.return_value.apply_patch = MagicMock()
 
                 # Mock ConfigDBConnector to ensure it's not called during dry-run
@@ -4375,13 +4977,13 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         communicate=mock.Mock(return_value=('{"some": "config"}', None)),
         returncode=0
     )))
-    @patch('config.main.validate_patch', mock.Mock(return_value=True))
-    @patch('config.main.concurrent.futures.wait', autospec=True)
+    @patch('generic_config_updater.main.validate_patch', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.concurrent.futures.wait', autospec=True)
     def test_apply_patch_dryrun_parallel_multiasic(self, MockThreadPoolWait):
         # Mock open to simulate file reading
         with patch('builtins.open', mock_open(read_data=json.dumps(self.patch_content)), create=True) as mocked_open:
             # Mock GenericUpdater to avoid actual patch application
-            with patch('config.main.GenericUpdater') as mock_generic_updater:
+            with patch('generic_config_updater.main.GenericUpdater') as mock_generic_updater:
                 mock_generic_updater.return_value.apply_patch = MagicMock()
 
                 # Mock ConfigDBConnector to ensure it's not called during dry-run
@@ -4419,13 +5021,13 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         communicate=mock.Mock(return_value=('{"some": "config"}', None)),
         returncode=0
     )))
-    @patch('config.main.validate_patch', mock.Mock(return_value=True))
-    @patch('config.main.concurrent.futures.wait', autospec=True)
+    @patch('generic_config_updater.main.validate_patch', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.concurrent.futures.wait', autospec=True)
     def test_apply_patch_check_running_in_parallel_multiasic(self, MockThreadPoolWait):
         # Mock open to simulate file reading
         with patch('builtins.open', mock_open(read_data=json.dumps(self.patch_content)), create=True) as mocked_open:
             # Mock GenericUpdater to avoid actual patch application
-            with patch('config.main.GenericUpdater') as mock_generic_updater:
+            with patch('generic_config_updater.main.GenericUpdater') as mock_generic_updater:
                 mock_generic_updater.return_value.apply_patch = MagicMock()
 
                 # Mock ConfigDBConnector to ensure it's not called during dry-run
@@ -4462,13 +5064,13 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         communicate=mock.Mock(return_value=('{"some": "config"}', None)),
         returncode=0
     )))
-    @patch('config.main.validate_patch', mock.Mock(return_value=True))
-    @patch('config.main.apply_patch_wrapper')
+    @patch('generic_config_updater.main.validate_patch', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main._apply_patch_wrapper')
     def test_apply_patch_check_apply_call_parallel_multiasic(self, mock_apply_patch):
         # Mock open to simulate file reading
         with patch('builtins.open', mock_open(read_data=json.dumps(self.patch_content)), create=True) as mocked_open:
             # Mock GenericUpdater to avoid actual patch application
-            with patch('config.main.GenericUpdater') as mock_generic_updater:
+            with patch('generic_config_updater.main.GenericUpdater') as mock_generic_updater:
                 mock_generic_updater.return_value.apply_patch = MagicMock()
 
                 # Mock ConfigDBConnector to ensure it's not called during dry-run
@@ -4507,13 +5109,13 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         communicate=mock.Mock(return_value=('{"some": "config"}', None)),
         returncode=0
     )))
-    @patch('config.main.validate_patch', mock.Mock(return_value=True))
-    @patch('config.main.concurrent.futures.wait', autospec=True)
+    @patch('generic_config_updater.main.validate_patch', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.concurrent.futures.wait', autospec=True)
     def test_apply_patch_check_running_in_not_parallel_multiasic(self, MockThreadPoolWait):
         # Mock open to simulate file reading
         with patch('builtins.open', mock_open(read_data=json.dumps(self.patch_content)), create=True) as mocked_open:
             # Mock GenericUpdater to avoid actual patch application
-            with patch('config.main.GenericUpdater') as mock_generic_updater:
+            with patch('generic_config_updater.main.GenericUpdater') as mock_generic_updater:
                 mock_generic_updater.return_value.apply_patch = MagicMock()
 
                 # Mock ConfigDBConnector to ensure it's not called during dry-run
@@ -4549,12 +5151,12 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         communicate=mock.Mock(return_value=('{"some": "config"}', None)),
         returncode=0
     )))
-    @patch('config.main.validate_patch', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.validate_patch', mock.Mock(return_value=True))
     def test_apply_patch_parallel_with_error_multiasic(self):
         # Mock open to simulate file reading
         with patch('builtins.open', mock_open(read_data=json.dumps(self.patch_content)), create=True) as mocked_open:
             # Mock GenericUpdater to avoid actual patch application
-            with patch('config.main.GenericUpdater') as mock_generic_updater:
+            with patch('generic_config_updater.main.GenericUpdater') as mock_generic_updater:
                 mock_generic_updater.return_value.apply_patch = MagicMock()
 
                 # Mock ConfigDBConnector to ensure it's not called during dry-run
@@ -4586,7 +5188,7 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
                     mock_config_db_connector.assert_not_called()
 
     def test_filter_duplicate_patch_operations_basic_multiasic(self):
-        from config.main import filter_duplicate_patch_operations
+        from generic_config_updater.main import filter_duplicate_patch_operations
         import jsonpatch
         # Multi-ASIC config: each ASIC has its own ACL_TABLE
         config = {
@@ -4627,7 +5229,7 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         self.assertEqual(len(filtered_ops), 0, "All adds are duplicates, should be filtered out in multi-asic config")
 
     def test_filter_duplicate_patch_operations_no_duplicates_multiasic(self):
-        from config.main import filter_duplicate_patch_operations
+        from generic_config_updater.main import filter_duplicate_patch_operations
         import jsonpatch
         # Multi-ASIC config: each ASIC has its own ACL_TABLE
         config = {
@@ -4672,7 +5274,7 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         )
 
     def test_filter_duplicate_patch_operations_mixed_multiasic(self):
-        from config.main import filter_duplicate_patch_operations
+        from generic_config_updater.main import filter_duplicate_patch_operations
         import jsonpatch
         # Multi-ASIC config: each ASIC has its own ACL_TABLE
         config = {
@@ -4717,7 +5319,7 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         )
 
     def test_filter_duplicate_patch_operations_empty_config_multiasic(self):
-        from config.main import filter_duplicate_patch_operations
+        from generic_config_updater.main import filter_duplicate_patch_operations
         import jsonpatch
         config = {
             "localhost": {
@@ -4762,7 +5364,7 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         )
 
     def test_test_append_emptytables_if_required_basic_config_multiasic(self):
-        from config.main import append_emptytables_if_required
+        from generic_config_updater.main import append_emptytables_if_required
         # Multi-ASIC config: each ASIC has its own PORT table
         config = {
             "localhost": {
@@ -4804,7 +5406,7 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         assert updated_patch_list[5] == patch_ops[2]
 
     def test_test_append_emptytables_if_required_no_additional_tables_multiasic(self):
-        from config.main import append_emptytables_if_required
+        from generic_config_updater.main import append_emptytables_if_required
         # Multi-ASIC config: each ASIC has its own PORT table
         config = {
             "localhost": {
@@ -4838,8 +5440,8 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         updated_patch = append_emptytables_if_required(patch_ops, config)
         assert len(updated_patch) == len(patch_ops), "No additional tables should be added to the patch"
 
-    @patch('config.main.subprocess.Popen')
-    @patch('config.main.SonicYangCfgDbGenerator.validate_config_db_json', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.subprocess.Popen')
+    @patch('sonic_yang_cfg_generator.SonicYangCfgDbGenerator.validate_config_db_json', mock.Mock(return_value=True))
     def test_apply_patch_validate_patch_multiasic(self, mock_subprocess_popen):
         mock_instance = MagicMock()
         mock_instance.communicate.return_value = (json.dumps(self.all_config), 0)
@@ -4849,7 +5451,7 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         # Mock open to simulate file reading
         with patch('builtins.open', mock_open(read_data=json.dumps(self.patch_content)), create=True) as mocked_open:
             # Mock GenericUpdater to avoid actual patch application
-            with patch('config.main.GenericUpdater') as mock_generic_updater:
+            with patch('generic_config_updater.main.GenericUpdater') as mock_generic_updater:
                 mock_generic_updater.return_value.apply_patch = MagicMock()
 
                 print("Multi ASIC: {}".format(multi_asic.is_multi_asic()))
@@ -4866,8 +5468,8 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
                 # Verify mocked_open was called as expected
                 mocked_open.assert_called_with(self.patch_file_path, 'r')
 
-    @patch('config.main.subprocess.Popen')
-    @patch('config.main.SonicYangCfgDbGenerator.validate_config_db_json', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.subprocess.Popen')
+    @patch('sonic_yang_cfg_generator.SonicYangCfgDbGenerator.validate_config_db_json', mock.Mock(return_value=True))
     def test_apply_patch_validate_patch_with_badpath_multiasic(self, mock_subprocess_popen):
         mock_instance = MagicMock()
         mock_instance.communicate.return_value = (json.dumps(self.all_config), 0)
@@ -4886,7 +5488,7 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         # Mock open to simulate file reading
         with patch('builtins.open', mock_open(read_data=json.dumps(bad_patch)), create=True) as mocked_open:
             # Mock GenericUpdater to avoid actual patch application
-            with patch('config.main.GenericUpdater') as mock_generic_updater:
+            with patch('generic_config_updater.main.GenericUpdater') as mock_generic_updater:
                 mock_generic_updater.return_value.apply_patch = MagicMock()
 
                 print("Multi ASIC: {}".format(multi_asic.is_multi_asic()))
@@ -4903,8 +5505,8 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
                 # Verify mocked_open was called as expected
                 mocked_open.assert_called_with(self.patch_file_path, 'r')
 
-    @patch('config.main.subprocess.Popen')
-    @patch('config.main.SonicYangCfgDbGenerator.validate_config_db_json', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.subprocess.Popen')
+    @patch('sonic_yang_cfg_generator.SonicYangCfgDbGenerator.validate_config_db_json', mock.Mock(return_value=True))
     def test_apply_patch_parallel_badpath_multiasic(self, mock_subprocess_popen):
         mock_instance = MagicMock()
         mock_instance.communicate.return_value = (json.dumps(self.all_config), 0)
@@ -4923,7 +5525,7 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         # Mock open to simulate file reading
         with patch('builtins.open', mock_open(read_data=json.dumps(bad_patch)), create=True) as mocked_open:
             # Mock GenericUpdater to avoid actual patch application
-            with patch('config.main.GenericUpdater') as mock_generic_updater:
+            with patch('generic_config_updater.main.GenericUpdater') as mock_generic_updater:
                 mock_generic_updater.return_value.apply_patch = MagicMock()
 
                 print("Multi ASIC: {}".format(multi_asic.is_multi_asic()))
@@ -4941,8 +5543,8 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
                 # Verify mocked_open was called as expected
                 mocked_open.assert_called_with(self.patch_file_path, 'r')
 
-    @patch('config.main.subprocess.Popen')
-    @patch('config.main.SonicYangCfgDbGenerator.validate_config_db_json', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.subprocess.Popen')
+    @patch('sonic_yang_cfg_generator.SonicYangCfgDbGenerator.validate_config_db_json', mock.Mock(return_value=True))
     def test_apply_patch_validate_patch_with_wrong_fetch_config(self, mock_subprocess_popen):
         mock_instance = MagicMock()
         mock_instance.communicate.return_value = (json.dumps(self.all_config), 2)
@@ -4951,7 +5553,7 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         # Mock open to simulate file reading
         with patch('builtins.open', mock_open(read_data=json.dumps(self.patch_content)), create=True) as mocked_open:
             # Mock GenericUpdater to avoid actual patch application
-            with patch('config.main.GenericUpdater') as mock_generic_updater:
+            with patch('generic_config_updater.main.GenericUpdater') as mock_generic_updater:
                 mock_generic_updater.return_value.apply_patch = MagicMock()
 
                 print("Multi ASIC: {}".format(multi_asic.is_multi_asic()))
@@ -5107,7 +5709,7 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
         communicate=mock.Mock(return_value=('{"some": "config"}', None)),
         returncode=0
     )))
-    @patch('config.main.validate_patch', mock.Mock(return_value=True))
+    @patch('generic_config_updater.main.validate_patch', mock.Mock(return_value=True))
     def test_apply_patch__path_trace_option_multiasic__trace_file_opened_and_passed(self):
         # Arrange
         import tempfile
@@ -5132,7 +5734,7 @@ class TestApplyPatchMultiAsic(unittest.TestCase):
                 mock_open_func.side_effect = open_side_effect
 
                 # Mock GenericUpdater to avoid actual patch application
-                with patch('config.main.GenericUpdater') as mock_generic_updater:
+                with patch('generic_config_updater.main.GenericUpdater') as mock_generic_updater:
                     mock_generic_updater.return_value.apply_patch = MagicMock()
 
                     print("Multi ASIC: {}".format(multi_asic.is_multi_asic()))
@@ -5271,3 +5873,165 @@ class TestConfigBanner(object):
     @classmethod
     def teardown_class(cls):
         print('TEARDOWN')
+
+
+class TestSwssReady(object):
+    """Tests for the 'config reload' swss readiness gate on platforms without
+    swss (e.g. BMC), plus regression guards for normal switches."""
+
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "1"
+        import config.main
+        importlib.reload(config.main)
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+
+    def test_swss_ready_when_service_not_found(self):
+        # BMC: swss not built in -> not-found -> ready, only LoadState queried.
+        with mock.patch('config.main.clicommon.run_command',
+                        mock.MagicMock(return_value=("not-found", 0))) as mock_run:
+            assert config._per_namespace_swss_ready("swss.service") is True
+            assert mock_run.call_count == 1
+
+    def test_swss_ready_when_service_masked(self):
+        # Masked service -> ready, same as not-found.
+        with mock.patch('config.main.clicommon.run_command',
+                        mock.MagicMock(return_value=("masked", 0))) as mock_run:
+            assert config._per_namespace_swss_ready("swss.service") is True
+            assert mock_run.call_count == 1
+
+    def test_swss_not_ready_when_loaded_but_inactive(self):
+        # Switch still booting: loaded but inactive -> not ready.
+        side_effect = [("loaded", 0), ("inactive", 0)]
+        with mock.patch('config.main.clicommon.run_command',
+                        mock.MagicMock(side_effect=side_effect)):
+            assert config._per_namespace_swss_ready("swss.service") is False
+
+    def test_swss_not_ready_when_active_but_not_settled(self):
+        # Active for < 120s -> not ready.
+        side_effect = [("loaded", 0), ("active", 0), ("1000000000", 0)]  # up = 1000s
+        with mock.patch('config.main.clicommon.run_command',
+                        mock.MagicMock(side_effect=side_effect)), \
+                mock.patch('config.main.time.monotonic',
+                           mock.MagicMock(return_value=1050.0)):  # 50s < 120s
+            assert config._per_namespace_swss_ready("swss.service") is False
+
+    def test_swss_ready_when_active_and_settled(self):
+        # Active for > 120s -> ready.
+        side_effect = [("loaded", 0), ("active", 0), ("1000000000", 0)]  # up = 1000s
+        with mock.patch('config.main.clicommon.run_command',
+                        mock.MagicMock(side_effect=side_effect)), \
+                mock.patch('config.main.time.monotonic',
+                           mock.MagicMock(return_value=2000.0)):  # 1000s > 120s
+            assert config._per_namespace_swss_ready("swss.service") is True
+
+    def test_swss_ready_single_asic_not_found(self):
+        # _swss_ready() end-to-end, single-ASIC, swss not-found.
+        with mock.patch('config.main.multi_asic.get_num_asics',
+                        mock.MagicMock(return_value=1)), \
+                mock.patch('config.main.clicommon.run_command',
+                           mock.MagicMock(return_value=("not-found", 0))):
+            assert config._swss_ready() is True
+
+
+class TestGetMonitServicesByPrefix(object):
+    """Tests for _get_monit_services_by_prefix()."""
+
+    @mock.patch('config.main.subprocess.check_output')
+    def test_finds_container_memory_services(self, mock_check_output):
+        mock_check_output.return_value = (
+            "Monit 5.33.0 uptime: 1h 2m\n"
+            " routeCheck                       OK                          Program\n"
+            " container_checker                OK                          Program\n"
+            " container_memory_snmp            OK                          Program\n"
+            " container_memory_gnmi            OK                          Program\n"
+            " container_memory_bmp             OK                          Program\n"
+        )
+        result = config._get_monit_services_by_prefix('container_memory_')
+        assert result == ['container_memory_snmp', 'container_memory_gnmi', 'container_memory_bmp']
+
+    @mock.patch('config.main.subprocess.check_output')
+    def test_no_matching_services(self, mock_check_output):
+        mock_check_output.return_value = (
+            " routeCheck                       OK                          Program\n"
+            " container_checker                OK                          Program\n"
+        )
+        result = config._get_monit_services_by_prefix('container_memory_')
+        assert result == []
+
+    @mock.patch('config.main.subprocess.check_output',
+                side_effect=subprocess.CalledProcessError(1, 'monit'))
+    def test_monit_not_running(self, mock_check_output):
+        result = config._get_monit_services_by_prefix('container_memory_')
+        assert result == []
+
+
+class TestRestartServicesMonitOrdering(object):
+    """Regression test for sonic-net/sonic-utilities#4774.
+
+    `monit monitor <service>` is asynchronous. If `monit reload` runs before
+    the monitor action for a container_memory_* service has completed, that
+    service can be left "Not monitored" permanently. This test verifies that
+    every container_memory_* service discovered by
+    _get_monit_services_by_prefix() is both monitored and waited on (via
+    _wait_for_monit_service_monitored()) strictly before `monit reload`.
+    """
+
+    @mock.patch('config.main.reset_mgmt_interface_if_usb_not_running')
+    @mock.patch('config.main.get_device_name', return_value=None)
+    @mock.patch('config.main._monit_service_exists', return_value=False)
+    @mock.patch('config.main.subprocess.check_call')
+    @mock.patch('config.main.wait_service_restart_finish')
+    @mock.patch('config.main.get_service_finish_timestamp', return_value="0")
+    @mock.patch('config.main._get_monit_services_by_prefix',
+                return_value=['container_memory_snmp', 'container_memory_gnmi'])
+    @mock.patch('config.main._wait_for_monit_service_monitored')
+    @mock.patch('config.main.clicommon.run_command')
+    def test_memory_services_monitored_and_waited_before_reload(
+        self, run_cmd, wait_mock, get_svcs, _gst, _wsrf, _check_call,
+        _monit_exists, _get_dev, _reset_usb,
+    ):
+        # Shared event recorder so ordering across the two independent mocks
+        # (clicommon.run_command and _wait_for_monit_service_monitored) can
+        # actually be compared on a single timeline.
+        events = []
+
+        def run_command_side_effect(cmd, *args, **kwargs):
+            if cmd[:3] == ['sudo', 'monit', 'monitor']:
+                events.append(('monitor', cmd[3]))
+            elif cmd == ['sudo', 'monit', 'reload']:
+                events.append(('reload', None))
+            return ("", 0)
+
+        def wait_side_effect(service, timeout=10):
+            events.append(('wait', service))
+
+        run_cmd.side_effect = run_command_side_effect
+        wait_mock.side_effect = wait_side_effect
+
+        config._restart_services()
+
+        memory_services = {'container_memory_snmp', 'container_memory_gnmi'}
+        monitored = [svc for kind, svc in events if kind == 'monitor']
+        waited = [svc for kind, svc in events if kind == 'wait']
+
+        # sudo monit monitor container_checker / container_memory_snmp / container_memory_gnmi
+        assert 'container_checker' in monitored
+        assert memory_services <= set(monitored)
+
+        # _wait_for_monit_service_monitored() called for container_checker and
+        # both container_memory_* services.
+        assert 'container_checker' in waited
+        assert memory_services <= set(waited)
+
+        # All memory-service waits must occur strictly before monit reload.
+        reload_idx = next(i for i, e in enumerate(events) if e[0] == 'reload')
+        memory_wait_idxs = [
+            i for i, (kind, svc) in enumerate(events)
+            if kind == 'wait' and svc in memory_services
+        ]
+        assert memory_wait_idxs, "no wait recorded for container_memory_* services"
+        assert all(i < reload_idx for i in memory_wait_idxs)

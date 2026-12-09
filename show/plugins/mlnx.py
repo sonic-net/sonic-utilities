@@ -120,7 +120,7 @@ def is_issu_status_enabled_container(container_name):
     sai_xml_content, _ = run_command(DOCKER_CAT_COMMAND, print_to_console=False)
 
     try:
-        root = ET.fromstring(sai_xml_content)
+        root = ET.fromstring(sai_xml_content.encode())
     except ET.ParseError as err:
         click.echo(f"Failed to parse SAI xml: {err}", err=True)
         sys.exit(1)
@@ -128,7 +128,7 @@ def is_issu_status_enabled_container(container_name):
     el = root.find('platform_info').find('issu-enabled')
 
     if el is not None:
-        issu_enabled = int(el.text) == 1
+        issu_enabled = int(el.text) in (1, 2)
 
     return issu_enabled
 

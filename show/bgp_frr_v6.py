@@ -1,8 +1,10 @@
 import click
 
 from sonic_py_common import multi_asic
+from swsscommon.swsscommon import isInterfaceNameValid
 import utilities_common.cli as clicommon
 from show.main import ipv6
+from show import bgp_cli
 import utilities_common.multi_asic as multi_asic_util
 import utilities_common.bgp_util as bgp_util
 import utilities_common.constants as constants
@@ -30,7 +32,7 @@ def summary(namespace, display):
 
 # 'neighbors' subcommand ("show ipv6 bgp neighbors")
 @bgp.command()
-@click.argument('ipaddress', required=False)
+@click.argument('ipaddress', metavar='[<ipv6-address>|<interface-name>]', required=False)
 @click.argument('info_type',
                 type=click.Choice(
                     ['routes', 'advertised-routes', 'received-routes']),
@@ -44,7 +46,7 @@ def summary(namespace, display):
               help='Namespace name or all',
               callback=multi_asic_util.multi_asic_namespace_validation_callback)
 def neighbors(ipaddress, info_type, namespace):
-    """Show IPv6 BGP neighbors"""
+    """Show IPv6 BGP neighbors by IPv6 address or configured interface name."""
     neighbors_helper(ipaddress, info_type, namespace)
 
 
@@ -72,6 +74,14 @@ def network(ipaddress, info_type, namespace):
     network_helper(ipaddress, info_type, namespace)
 
 
+# 'aggregate-address' subcommand ("show ipv6 bgp aggregate-address")
+@bgp.command('aggregate-address')
+@clicommon.pass_db
+def aggregate_address(db):
+    """Show IPv6 BGP aggregate addresses"""
+    bgp_cli.show_aggregate_address(db, "ipv6")
+
+
 @bgp.group(cls=clicommon.AliasedGroup)
 @click.argument('vrf', required=True)
 @click.pass_context
@@ -92,7 +102,7 @@ def vrf_summary(ctx, namespace, display):
 
 # 'neighbors' subcommand ("show ipv6 bgp vrf neighbors")
 @vrf.command('neighbors')
-@click.argument('ipaddress', required=False)
+@click.argument('ipaddress', metavar='[<ipv6-address>|<interface-name>]', required=False)
 @click.argument('info_type',
                 type=click.Choice(
                     ['routes', 'advertised-routes', 'received-routes']),
@@ -107,7 +117,7 @@ def vrf_summary(ctx, namespace, display):
               callback=multi_asic_util.multi_asic_namespace_validation_callback)
 @click.pass_context
 def vrf_neighbors(ctx, ipaddress, info_type, namespace):
-    """Show IPv6 BGP neighbors"""
+    """Show IPv6 BGP neighbors by IPv6 address or configured interface name."""
     vrf = ctx.parent.params['vrf']
     neighbors_helper(ipaddress, info_type, namespace, vrf)
 
@@ -138,23 +148,24 @@ def vrf_network(ctx, ipaddress, info_type, namespace):
     network_helper(ipaddress, info_type, namespace, vrf)
 
 
-def summary_helper(namespace, display, vrf=None):
-    bgp_summary = bgp_util.get_bgp_summary_from_all_bgp_instances(constants.IPV6, namespace, display, vrf)
-    bgp_util.display_bgp_summary(bgp_summary=bgp_summary, af=constants.IPV6)
+def summary_helper(namespace, display, vrf=constants.DEFAULT_VRF):
+    vrf_summaries = bgp_util.get_bgp_summary_from_all_bgp_instances(constants.IPV6, namespace, display, vrf)
+    for _, bgp_summary in vrf_summaries:
+        bgp_util.display_bgp_summary(bgp_summary=bgp_summary, af=constants.IPV6)
 
 
-def neighbors_helper(ipaddress, info_type, namespace, vrf=None):
-    command = 'show bgp'
-    if vrf is not None:
-        command += ' vrf {}'.format(vrf)
+def neighbors_helper(ipaddress, info_type, namespace, vrf=constants.DEFAULT_VRF):
+    command = 'show bgp vrf {}'.format(vrf)
 
     if ipaddress is not None:
-        if not bgp_util.is_ipv6_address(ipaddress):
+        valid_address = bgp_util.is_ipv6_address(ipaddress)
+        if not valid_address and (
+                bgp_util.is_ipv4_address(ipaddress) or not isInterfaceNameValid(ipaddress)):
             ctx = click.get_current_context()
             ctx.fail("{} is not valid ipv6 address\n".format(ipaddress))
         try:
             actual_namespace = bgp_util.get_namespace_for_bgp_neighbor(
-                ipaddress)
+                ipaddress, vrf)
             if namespace is not None and namespace != actual_namespace:
                 click.echo(
                     "bgp neighbor {} is present in namespace {} not in {}"
@@ -164,6 +175,8 @@ def neighbors_helper(ipaddress, info_type, namespace, vrf=None):
             namespace = actual_namespace
         except ValueError as err:
             ctx = click.get_current_context()
+            if not valid_address:
+                ctx.fail("{} is not valid ipv6 address\n".format(ipaddress))
             ctx.fail("{}\n".format(err))
     else:
         ipaddress = ""
@@ -180,11 +193,8 @@ def neighbors_helper(ipaddress, info_type, namespace, vrf=None):
     click.echo(output.rstrip('\n'))
 
 
-def network_helper(ipaddress, info_type, namespace, vrf=None):
-    command = 'show bgp'
-    if vrf is not None:
-        command += ' vrf {}'.format(vrf)
-    command += ' ipv6'
+def network_helper(ipaddress, info_type, namespace, vrf=constants.DEFAULT_VRF):
+    command = 'show bgp vrf {} ipv6'.format(vrf)
 
     if multi_asic.is_multi_asic() and namespace not in multi_asic.get_namespace_list():
         ctx = click.get_current_context()
