@@ -7,6 +7,7 @@ from acl_loader import *
 from acl_loader.main import AclLoader
 from importlib import reload
 from unittest.mock import Mock
+from utilities_common import redis_protection
 
 root_path = os.path.dirname(os.path.abspath(__file__))
 modules_path = os.path.dirname(root_path)
@@ -97,6 +98,20 @@ def test_acl_loader_dispatch_selects_credentials(monkeypatch, arguments, authent
     result = CliRunner().invoke(acl_loader_show.cli, arguments)
     assert result.exit_code == 0, result.output
     factory.assert_called_once_with(authenticate=authenticate)
+
+
+def test_acl_loader_show_reports_invalid_policy_on_one_line(tmp_path, monkeypatch):
+    policy = tmp_path / 'local.json'
+    policy.write_text('[{}]')
+    monkeypatch.setattr(redis_protection, 'REDIS_ENDPOINT_POLICY', policy)
+    connect = Mock()
+    monkeypatch.setattr(acl_loader_show, 'ConfigDBConnector', connect)
+
+    result = CliRunner().invoke(acl_loader_show.cli, ['show', 'table'])
+
+    assert result.exit_code == 1
+    assert result.output == f'Error: Invalid Redis endpoint policy in {policy}\n'
+    connect.assert_not_called()
 
 
 @pytest.mark.parametrize('protected_namespaces', [(), ('', 'asic1')])

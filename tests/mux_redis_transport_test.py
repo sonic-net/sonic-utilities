@@ -6,6 +6,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
+from click.testing import CliRunner
 import pytest
 
 from utilities_common import redis_protection, redis_transport
@@ -79,13 +80,30 @@ def test_runtime_policy_selects_only_the_matching_namespace_socket(tmp_path, mon
     assert load_config.call_count == 2
 
 
-@pytest.mark.parametrize('payload', ['bad json', '[{}]', 'false'])
+@pytest.mark.parametrize('payload', [b'bad json', b'[{}]', b'false', b'\xff'])
 def test_invalid_runtime_policy_is_an_error(tmp_path, monkeypatch, payload):
     policy = tmp_path / 'local.json'
-    policy.write_text(payload)
+    policy.write_bytes(payload)
     monkeypatch.setattr(redis_protection, 'REDIS_ENDPOINT_POLICY', policy)
-    with pytest.raises(ValueError):
+    with pytest.raises(redis_protection.InvalidRedisEndpointPolicy):
         redis_transport.redis_socket_is_protected('APPL_DB', 'asic0')
+
+
+@pytest.mark.parametrize('payload', [b'bad json', b'[{}]', b'\xff'])
+def test_show_muxcable_reports_invalid_policy_on_one_line(tmp_path, monkeypatch, payload):
+    from show import main, muxcable
+
+    policy = tmp_path / 'local.json'
+    policy.write_bytes(payload)
+    monkeypatch.setattr(redis_protection, 'REDIS_ENDPOINT_POLICY', policy)
+    connect = Mock()
+    monkeypatch.setattr(muxcable, 'Db', connect)
+
+    result = CliRunner().invoke(main.cli, ['muxcable', 'status'])
+
+    assert result.exit_code == 1
+    assert result.output == f'Error: Invalid Redis endpoint policy in {policy}\n'
+    connect.assert_not_called()
 
 
 def test_front_end_discovery_uses_config_db_transport_per_namespace(tmp_path, monkeypatch):

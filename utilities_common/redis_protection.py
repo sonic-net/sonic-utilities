@@ -7,6 +7,13 @@ from pathlib import Path
 REDIS_ENDPOINT_POLICY = Path("/run/redis-auth/local.json")
 
 
+class InvalidRedisEndpointPolicy(ValueError):
+    """The published policy cannot be parsed or has an invalid structure."""
+
+    def __init__(self, path):
+        super().__init__(f"Invalid Redis endpoint policy in {path}")
+
+
 def redis_socket_is_protected(db_name, namespace="", *, strict_policy=False):
     """Select the transport using the nonsecret policy published at startup.
 
@@ -20,9 +27,9 @@ def redis_socket_is_protected(db_name, namespace="", *, strict_policy=False):
         if strict_policy:
             return False
         raise
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         if strict_policy:
-            raise
+            raise InvalidRedisEndpointPolicy(REDIS_ENDPOINT_POLICY) from exc
         return False
     if isinstance(policy, dict):
         policy = [policy]
@@ -31,7 +38,7 @@ def redis_socket_is_protected(db_name, namespace="", *, strict_policy=False):
         or not entry["unix_socket"] for entry in policy
     ):
         if strict_policy:
-            raise ValueError("Invalid Redis endpoint policy")
+            raise InvalidRedisEndpointPolicy(REDIS_ENDPOINT_POLICY)
         return False
     if not policy:
         return False

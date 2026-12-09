@@ -12,6 +12,7 @@ import utilities_common.multi_asic as multi_asic_util
 from importlib import reload
 from natsort import natsorted
 from sonic_py_common import device_info
+from utilities_common.redis_protection import InvalidRedisEndpointPolicy
 from utilities_common.redis_transport import cli_uses_unix_socket
 from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector
 from tabulate import tabulate
@@ -285,9 +286,18 @@ CONTEXT_SETTINGS = dict(help_option_names=['-h', '--help', '-?'])
 # 'cli' group (root group)
 #
 
+
+class ShowGroup(clicommon.AliasedGroup):
+    def invoke(self, ctx):
+        try:
+            return super().invoke(ctx)
+        except InvalidRedisEndpointPolicy as exc:
+            raise click.ClickException(str(exc)) from exc
+
+
 # This is our entrypoint - the main "show" command
 # TODO: Consider changing function name to 'show' for better understandability
-@click.group(cls=clicommon.AliasedGroup, context_settings=CONTEXT_SETTINGS)
+@click.group(cls=ShowGroup, context_settings=CONTEXT_SETTINGS)
 @click.pass_context
 def cli(ctx):
     """SONiC command line - 'show' command"""

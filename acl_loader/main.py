@@ -13,6 +13,7 @@ from natsort import natsorted
 from sonic_py_common import multi_asic
 from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector
 from utilities_common.general import load_db_config
+from utilities_common.redis_protection import InvalidRedisEndpointPolicy
 from utilities_common.redis_transport import redis_front_end_namespaces, redis_socket_is_protected
 
 def info(msg):
@@ -1204,11 +1205,11 @@ def cli(ctx):
     """
     Utility entry point.
     """
-    context = {
-        "acl_loader": AclLoader(authenticate=ctx.invoked_subcommand != "show")
-    }
-
-    ctx.obj = context
+    try:
+        loader = AclLoader(authenticate=ctx.invoked_subcommand != "show")
+    except InvalidRedisEndpointPolicy as exc:
+        raise click.ClickException(str(exc)) from exc
+    ctx.obj = {"acl_loader": loader}
 
 
 @cli.group()
