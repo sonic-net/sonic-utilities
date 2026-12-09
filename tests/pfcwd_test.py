@@ -2,6 +2,7 @@ import importlib
 import json
 import os
 import sys
+from contextlib import ExitStack
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -393,8 +394,101 @@ class TestPfcwd(object):
     def test_pfcwd_show_config_invalid_port(self):
         self.executor(test_vectors.testData['pfcwd_show_config_invalid_port'])
 
+    @pytest.mark.parametrize('ports', [[], ['Ethernet0']])
+    @pytest.mark.parametrize('global_config, expected_globals', [
+        ({}, ''),
+        ({'POLL_INTERVAL': '100'}, 'Changed polling interval to 100ms\n'),
+        ({'BIG_RED_SWITCH': 'disable'}, 'BIG_RED_SWITCH status is disable\n'),
+        ({'BIG_RED_SWITCH': 'enable'}, 'BIG_RED_SWITCH status is enable\n'),
+        (
+            {'POLL_INTERVAL': '100', 'BIG_RED_SWITCH': 'disable'},
+            (
+                'Changed polling interval to 100ms\n'
+                'BIG_RED_SWITCH status is disable\n'
+            ),
+        ),
+        (
+            {'POLL_INTERVAL': '100', 'BIG_RED_SWITCH': 'enable'},
+            (
+                'Changed polling interval to 100ms\n'
+                'BIG_RED_SWITCH status is enable\n'
+            ),
+        ),
+    ])
+    def test_pfcwd_show_config_without_port_entries(
+        self, ports, global_config, expected_globals
+    ):
+        import pfcwd.main as pfcwd
+        db = Db()
+        original_get_entry = db.cfgdb.get_entry
+
+        def get_entry(table, key):
+            if table == 'PFC_WD':
+                return dict(global_config) if key == 'GLOBAL' else {}
+            return original_get_entry(table, key)
+
+        with patch.object(db.cfgdb, 'get_entry', side_effect=get_entry):
+            result = CliRunner().invoke(
+                pfcwd.cli.commands['show'].commands['config'], ports, obj=db
+            )
+
+        assert result.exit_code == 0, result.output
+        assert result.output == (
+            expected_globals + test_vectors.pfcwd_show_config_empty_output
+        )
+
     def test_pfcwd_show_stats(self):
         self.executor(test_vectors.testData['pfcwd_show_stats'])
+
+    @pytest.mark.parametrize('hardware_mode', [False, True])
+    @pytest.mark.parametrize('json_output', [False, True])
+    def test_pfcwd_show_config_without_ports_output_modes(
+        self, hardware_mode, json_output
+    ):
+        import pfcwd.main as pfcwd
+        db = Db()
+        original_get_entry = db.cfgdb.get_entry
+        global_config = {'POLL_INTERVAL': '100', 'BIG_RED_SWITCH': 'disable'}
+
+        def get_entry(table, key):
+            if table == 'PFC_WD':
+                return dict(global_config) if key == 'GLOBAL' else {}
+            return original_get_entry(table, key)
+
+        get_all = _hw_get_all if hardware_mode else _orig_sonic_get_all
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(db.cfgdb, 'get_entry', side_effect=get_entry)
+            )
+            stack.enter_context(patch.object(
+                swsscommon.SonicV2Connector, 'get_all', new=get_all
+            ))
+            result = CliRunner().invoke(
+                pfcwd.cli.commands['show'].commands['config'],
+                ['--json'] if json_output else [], obj=db
+            )
+
+        assert result.exit_code == 0, result.output
+        if json_output:
+            expected = {
+                'mode': 'hardware' if hardware_mode else 'software',
+                'ports': {},
+                'poll_interval': '100',
+                'big_red_switch': 'disable',
+            }
+            if hardware_mode:
+                expected['hw_detection_time_ms'] = {'min': 100, 'max': 5000}
+                expected['hw_restoration_time_ms'] = {'min': 100, 'max': 60000}
+            assert json.loads(result.output) == expected
+        else:
+            prefix = (
+                'Recovery mode: hardware\n' if hardware_mode else
+                'Changed polling interval to 100ms\n'
+                'BIG_RED_SWITCH status is disable\n'
+            )
+            assert result.output == (
+                prefix + test_vectors.pfcwd_show_config_empty_output
+            )
 
     @patch.object(swsscommon.SonicV2Connector, 'get_all', new=_hw_get_all)
     def test_pfcwd_show_stats_hw_mode(self):
@@ -1484,6 +1578,39 @@ class TestMultiAsicPfcwdShow(object):
         dbconnector.load_namespace_config()
         import pfcwd.main
         importlib.reload(pfcwd.main)
+
+    def test_pfcwd_config_without_port_entries(self):
+        import pfcwd.main as pfcwd
+        db = Db()
+        args = ['--display', 'all']
+        namespaces = ['asic0', 'asic1']
+
+        def get_entry(table, key):
+            assert table == 'PFC_WD'
+            return (
+                {'POLL_INTERVAL': '100', 'BIG_RED_SWITCH': 'disable'}
+                if key == 'GLOBAL' else {}
+            )
+
+        command = pfcwd.cli.commands['show'].commands['config']
+        with ExitStack() as stack:
+            for config_db in db.cfgdb_clients.values():
+                stack.enter_context(
+                    patch.object(config_db, 'get_entry', side_effect=get_entry)
+                )
+            result = CliRunner().invoke(
+                command, args, obj=db
+            )
+
+        expected_globals = ''.join(
+            'Changed polling interval to 100ms on {0}\n'
+            'BIG_RED_SWITCH status is disable on {0}\n'.format(ns)
+            for ns in namespaces
+        )
+        assert result.exit_code == 0, result.output
+        assert result.output == (
+            expected_globals + test_vectors.pfcwd_show_config_empty_output
+        )
 
     @patch('pfcwd.main.os.geteuid', MagicMock(return_value=8))
     def test_pfcwd_start_nonroot(self):

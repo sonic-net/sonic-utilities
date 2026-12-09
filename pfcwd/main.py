@@ -576,14 +576,12 @@ class PfcwdCli(object):
                 low, high = ranges.get(field, (None, None))
                 self.json_globals['hw_{}_ms'.format(field)] = {'min': low, 'max': high}
 
-        ports_found = False
         for port in ports:
             config_entry = self.config_db.get_entry(
                 CONFIG_DB_PFC_WD_TABLE_NAME, port
             )
             if config_entry is None or config_entry == {}:
                 continue
-            ports_found = True
             if hw_mode:
                 hw_state = self.state_db.get_all(
                     self.state_db.STATE_DB,
@@ -606,9 +604,6 @@ class PfcwdCli(object):
                 port_json['hw_restoration_time'] = hw_state.get('hw_restoration_time')
                 port_json['hw_status'] = hw_state.get('status')
             self.json_ports[port] = port_json
-
-        if not ports_found:
-            return
 
         poll_interval = glob_entry.get('POLL_INTERVAL')
 

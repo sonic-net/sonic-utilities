@@ -147,6 +147,7 @@ DSCP_RANGE = click.IntRange(min=0, max=63)
 TTL_RANGE = click.IntRange(min=0, max=255)
 QUEUE_RANGE = click.IntRange(min=0, max=255)
 GRE_TYPE_RANGE = click.IntRange(min=0, max=65535)
+UDP_PORT_RANGE = click.IntRange(min=1, max=65535)
 ADHOC_VALIDATION = True
 
 if os.environ.get("UTILITIES_UNIT_TESTING", "0") in ("1", "2"):
@@ -3332,6 +3333,9 @@ def add_portchannel_member(ctx, portchannel_name, port_name):
         except Exception as e:
             ctx.fail(str(e))
 
+    # YANG cannot read the STATE_DB capability, so this check does not depend on ADHOC_VALIDATION.
+    validate_hwsflow_portchannel_member(ctx, ctx.obj['namespace'], db, port_name)
+
     try:
         db.set_entry('PORTCHANNEL_MEMBER', (portchannel_name, port_name),
                 {'NULL': 'NULL'})
@@ -3476,6 +3480,8 @@ def mirror_session():
 
 # Sampled source bindings: config mirror_session sample add/remove/enable/disable
 def validate_sample_rate(ctx, param, value):
+    if value is None:
+        return None
     return click.IntRange(SAMPLE_RATE_MIN, SAMPLE_RATE_MAX).convert(value, param, ctx)
 
 
@@ -3529,6 +3535,39 @@ def validate_mirror_sample_capabilities(ctx, namespace, directions, truncate_siz
         ctx.fail(f"Sampled mirror direction '{unsupported[0]}' is not supported by the ASIC")
     if truncation_unsupported:
         ctx.fail('Sampled mirror truncation is not supported by the ASIC')
+
+
+def lag_samples_hwsflow(ctx, namespace):
+    """SAI forbids member port sampling, in either direction, while the PortChannel samples."""
+    try:
+        state_db = SonicV2Connector(use_unix_socket_path=True, namespace=namespace)
+        state_db.connect(state_db.STATE_DB, False)
+        fields = ('LAG_INGRESS_SAMPLE_MIRROR_CAPABLE', 'LAG_EGRESS_SAMPLE_MIRROR_CAPABLE')
+        return any(state_db.get(state_db.STATE_DB, 'SWITCH_CAPABILITY|switch', field) == 'true'
+                   for field in fields)
+    except Exception as error:
+        ctx.fail(f'Unable to read sampled mirror capabilities: {error}')
+
+
+def validate_hwsflow_sample_source(ctx, namespace, database, port):
+    """Reject a PortChannel member port where the ASIC samples at the PortChannel."""
+    members = [port_mirror.binding_key(key) for key in database.get_keys('PORTCHANNEL_MEMBER')]
+    lag = next((lag for lag, member in members if member == port), None)
+    if lag is not None and lag_samples_hwsflow(ctx, namespace):
+        ctx.fail(f'{port} is a member of {lag}; bind {lag} instead.')
+
+
+def validate_hwsflow_portchannel_member(ctx, namespace, database, port):
+    """Reject a port with an HWSFLOW binding, enabled or not, where the ASIC samples at the PortChannel."""
+    for key, entry in database.get_table(port_mirror.SAMPLE_TABLE).items():
+        session = entry.get('mirror_session', '')
+        if port_mirror.binding_key(key)[0] != port:
+            continue
+        if database.get_entry('MIRROR_SESSION', session).get('type') != 'HWSFLOW':
+            continue
+        if lag_samples_hwsflow(ctx, namespace):
+            ctx.fail(f'{port} has an HWSFLOW binding to {session}; remove the binding first.')
+        return
 
 
 def resolve_mirror_sample_sources(ctx, databases, ports, removing=False):
@@ -3604,14 +3643,14 @@ def apply_mirror_sample_bindings(ctx, database, namespace, entries, update=False
 
 @mirror_session.group(cls=clicommon.AbbreviationGroup, name='sample')
 def sample():
-    """Configure per-port sampled ERSPAN bindings."""
+    """Configure per-port sampled mirror bindings."""
 
 
 @sample.command('add')
 @click.argument('session_name', metavar='<session_name>')
 @click.argument('port', metavar='<source_ports>')
 @click.argument('direction', type=click.Choice(['rx', 'tx', 'both']))
-@click.option('--sample_rate', required=True, type=int, callback=validate_sample_rate,
+@click.option('--sample_rate', type=int, callback=validate_sample_rate, default=None,
               help='Sample one in every N packets.')
 @click.option('--truncate_size', type=int, callback=validate_truncate_size, default=None,
               help='Truncation size in bytes.')
@@ -3619,14 +3658,15 @@ def sample():
 @click.pass_context
 @try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def sample_add(ctx, session_name, port, direction, sample_rate, truncate_size, disabled):
-    """Add sampled ERSPAN bindings for one or more source ports."""
+    """Add sampled mirror bindings for one or more source ports."""
     databases = port_mirror.config_databases()
     sources = resolve_mirror_sample_sources(ctx, databases, port)
     port_mirror.reject_sample_bindings_with_sflow_global(
         ctx, {namespace: database for namespace, database, _ in sources})
     directions = ['rx', 'tx'] if direction == 'both' else [direction]
-    value = {'mirror_session': session_name, 'sample_rate': str(sample_rate),
-             'admin_state': 'down' if disabled else 'up'}
+    value = {'mirror_session': session_name, 'admin_state': 'down' if disabled else 'up'}
+    if sample_rate is not None:
+        value['sample_rate'] = str(sample_rate)
     if truncate_size is not None:
         value['truncate_size'] = str(truncate_size)
     grouped = {}
@@ -3635,13 +3675,21 @@ def sample_add(ctx, session_name, port, direction, sample_rate, truncate_size, d
             session = database.get_entry('MIRROR_SESSION', session_name)
             if not session:
                 ctx.fail(f'Mirror session {session_name} does not exist in the source namespace.')
-            if session.get('type', 'ERSPAN') != 'ERSPAN':
-                ctx.fail('A sampled binding must reference an ERSPAN session.')
+            session_type = session.get('type', 'ERSPAN')
+            if session_type not in ('ERSPAN', 'HWSFLOW'):
+                ctx.fail('A sampled binding must reference a sampled mirror session.')
+            if session_type == 'HWSFLOW' and (sample_rate is not None or truncate_size is not None):
+                ctx.fail('An HWSFLOW session carries the sample rate and truncate size; '
+                         'do not set them on the binding.')
+            if session_type == 'ERSPAN' and sample_rate is None:
+                ctx.fail("Missing option '--sample_rate'.")
             if 'src_port' in session:
                 ctx.fail('A sampled export session must not configure src_port.')
             validate_mirror_sample_capabilities(ctx, namespace, directions, truncate_size)
             grouped[namespace] = []
         entries = grouped[namespace]
+        if database.get_entry('MIRROR_SESSION', session_name).get('type') == 'HWSFLOW':
+            validate_hwsflow_sample_source(ctx, namespace, database, source)
         validate_mirror_sample_source_overlap(ctx, database, source, directions, [key for key, _ in entries])
         entries.extend(((source, d), dict(value)) for d in directions)
     # Validate every source, including cross-namespace requests, before writes.
@@ -3656,7 +3704,7 @@ def sample_add(ctx, session_name, port, direction, sample_rate, truncate_size, d
 @click.pass_context
 @try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def sample_remove(ctx, session_name, port, direction):
-    """Remove sampled ERSPAN bindings for one or more source ports."""
+    """Remove sampled mirror bindings for one or more source ports."""
     databases = port_mirror.config_databases()
     # Use a stored canonical source name even if the interface was removed.
     sources = resolve_mirror_sample_sources(ctx, databases, port, removing=True)
@@ -3710,7 +3758,7 @@ def set_mirror_sample_admin_state(ctx, session_name, port, direction, admin_stat
 @click.pass_context
 @try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def sample_enable(ctx, session_name, port, direction):
-    """Enable existing sampled ERSPAN bindings without changing their policy."""
+    """Enable existing sampled mirror bindings without changing their policy."""
     set_mirror_sample_admin_state(ctx, session_name, port, direction, 'up')
 
 
@@ -3721,7 +3769,7 @@ def sample_enable(ctx, session_name, port, direction):
 @click.pass_context
 @try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def sample_disable(ctx, session_name, port, direction):
-    """Disable existing sampled ERSPAN bindings without removing their configuration."""
+    """Disable existing sampled mirror bindings without removing their configuration."""
     set_mirror_sample_admin_state(ctx, session_name, port, direction, 'down')
 
 
@@ -3731,8 +3779,8 @@ def sample_disable(ctx, session_name, port, direction):
 
 @mirror_session.command('add')
 @click.argument('session_name', metavar='<session_name>', required=True)
-@click.argument('src_ip', metavar='<src_ip>', callback=validate_ipv4_address, required=True)
-@click.argument('dst_ip', metavar='<dst_ip>', callback=validate_ipv4_address, required=True)
+@click.argument('src_ip', metavar='<src_ip>', required=True)
+@click.argument('dst_ip', metavar='<dst_ip>', required=True)
 @click.argument('dscp', metavar='<dscp>', type=DSCP_RANGE, required=True)
 @click.argument('ttl', metavar='<ttl>', type=TTL_RANGE, required=True)
 @click.argument('gre_type', metavar='[gre_type]', callback=validate_gre_type, required=False)
@@ -3759,8 +3807,8 @@ def erspan(ctx):
 
 @erspan.command('add')
 @click.argument('session_name', metavar='<session_name>', required=True)
-@click.argument('src_ip', metavar='<src_ip>', callback=validate_ipv4_address, required=True)
-@click.argument('dst_ip', metavar='<dst_ip>', callback=validate_ipv4_address,required=True)
+@click.argument('src_ip', metavar='<src_ip>', required=True)
+@click.argument('dst_ip', metavar='<dst_ip>', required=True)
 @click.argument('dscp', metavar='<dscp>', type=DSCP_RANGE, required=True)
 @click.argument('ttl', metavar='<ttl>', type=TTL_RANGE, required=True)
 @click.argument('gre_type', metavar='[gre_type]', callback=validate_gre_type, required=False)
@@ -3802,6 +3850,17 @@ def gather_session_info(session_info, queue=None, src_port=None, direction=None,
 def add_erspan(session_name, src_ip, dst_ip, dscp, ttl,
                gre_type=None, queue=None, src_port=None, direction=None,
                label=None, policer=None):
+    ctx = click.get_current_context()
+    try:
+        src_addr = ipaddress.ip_address(src_ip)
+        dst_addr = ipaddress.ip_address(dst_ip)
+    except ValueError as error:
+        ctx.fail(str(error))
+    if src_addr.version != dst_addr.version:
+        ctx.fail("src_ip and dst_ip must have the same IP version.")
+    if '%' in src_ip or '%' in dst_ip:
+        ctx.fail("ERSPAN endpoints must not include a zone identifier.")
+
     session_info = {
             "type" : "ERSPAN",
             "src_ip": src_ip,
@@ -3816,7 +3875,6 @@ def add_erspan(session_name, src_ip, dst_ip, dscp, ttl,
     session_info = gather_session_info(session_info, queue=queue, src_port=src_port, direction=direction,
                                        label=label, policer=policer)
     raw_src_port = session_info.get('src_port')
-    ctx = click.get_current_context()
 
     """
     For multi-npu platforms we need to program all front asic namespaces
@@ -3925,6 +3983,110 @@ def add_erspan(session_name, src_ip, dst_ip, dscp, ttl,
             except ValueError as e:
                 ctx.fail("Invalid ConfigDB. Error: {}".format(e))
         log_mirror_session_created(session_name, session_info)
+
+
+@mirror_session.group(cls=clicommon.AbbreviationGroup, name='hwsflow')
+@click.pass_context
+def hwsflow(ctx):
+    """ HWSFLOW mirror session """
+    pass
+
+
+#
+# 'add' subcommand
+#
+
+@hwsflow.command('add')
+@click.argument('session_name', metavar='<session_name>', required=True)
+@click.argument('src_ip', metavar='<src_ip>', callback=validate_ipv4_address, required=True)
+@click.argument('dst_ip', metavar='<dst_ip>', callback=validate_ipv4_address, required=True)
+@click.argument('dscp', metavar='<dscp>', type=DSCP_RANGE, required=True)
+@click.argument('ttl', metavar='<ttl>', type=TTL_RANGE, required=True)
+@click.option('--sample_rate', required=True, type=int, callback=validate_sample_rate,
+              help='Sample one in every N packets.')
+@click.option('--truncate_size', type=int, callback=validate_truncate_size, default=None,
+              help='Truncation size in bytes. Default: 128.')
+@click.option('--udp_src_port', type=UDP_PORT_RANGE,
+              help='UDP source port of the sFlow datagram. Default: 6343')
+@click.option('--udp_dst_port', type=UDP_PORT_RANGE,
+              help='UDP destination port of the sFlow datagram. Default: 6343')
+@click.pass_context
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
+def hwsflow_add(ctx, session_name, src_ip, dst_ip, dscp, ttl, sample_rate, truncate_size,
+                udp_src_port, udp_dst_port):
+    """ Add HWSFLOW mirror session """
+    session_info = {
+            "type": "HWSFLOW",
+            "src_ip": src_ip,
+            "dst_ip": dst_ip,
+            "dscp": dscp,
+            "ttl": ttl,
+            "sample_rate": sample_rate
+            }
+    for field, value in (('truncate_size', truncate_size), ('udp_src_port', udp_src_port),
+                         ('udp_dst_port', udp_dst_port)):
+        if value is not None:
+            session_info[field] = value
+
+    """
+    For multi-npu platforms we need to program all front asic namespaces
+    """
+    namespaces = multi_asic.get_all_namespaces()
+    if not namespaces['front_ns']:
+        config_db = ValidatedConfigDBConnector(ConfigDBConnector())
+        config_db.connect()
+        if ADHOC_VALIDATION:
+            if validate_mirror_session_config(config_db, session_name, None, None, None) is False:
+                return
+        validate_hwsflow_session_capability(ctx, DEFAULT_NAMESPACE, truncate_size)
+        try:
+            config_db.set_entry("MIRROR_SESSION", session_name, session_info)
+        except ValueError as e:
+            ctx.fail("Invalid ConfigDB. Error: {}".format(e))
+    else:
+        per_npu_configdb = {}
+        for front_asic_namespaces in namespaces['front_ns']:
+            per_npu_configdb[front_asic_namespaces] = ValidatedConfigDBConnector(
+                ConfigDBConnector(use_unix_socket_path=True, namespace=front_asic_namespaces)
+            )
+            per_npu_configdb[front_asic_namespaces].connect()
+
+        for front_asic_namespaces in namespaces['front_ns']:
+            if ADHOC_VALIDATION:
+                if validate_mirror_session_config(per_npu_configdb[front_asic_namespaces], session_name,
+                                                  None, None, None) is False:
+                    return
+            validate_hwsflow_session_capability(ctx, front_asic_namespaces, truncate_size)
+
+        for front_asic_namespaces in namespaces['front_ns']:
+            try:
+                per_npu_configdb[front_asic_namespaces].set_entry("MIRROR_SESSION", session_name, session_info)
+            except ValueError as e:
+                ctx.fail("Invalid ConfigDB. Error: {}".format(e))
+    log_mirror_session_created(session_name, session_info)
+
+
+def validate_hwsflow_session_capability(ctx, namespace, truncate_size):
+    """Fail if STATE_DB reports a needed capability as false. A missing field passes; a read error fails."""
+    try:
+        state_db = SonicV2Connector(use_unix_socket_path=True, namespace=namespace)
+        state_db.connect(state_db.STATE_DB, False)
+
+        def unsupported(field):
+            return state_db.get(state_db.STATE_DB, 'SWITCH_CAPABILITY|switch', field) == 'false'
+
+        session_unsupported = unsupported('MIRROR_SESSION_HWSFLOW_CAPABLE')
+        rate_unsupported = unsupported('MIRROR_SESSION_SAMPLE_RATE_CAPABLE')
+        truncation_unsupported = truncate_size is not None and unsupported('MIRROR_SESSION_TRUNCATION_CAPABLE')
+    except Exception as error:
+        ctx.fail(f'Unable to read HWSFLOW mirror capabilities: {error}')
+    if session_unsupported:
+        ctx.fail('HWSFLOW mirror session is not supported by the ASIC')
+    if rate_unsupported:
+        ctx.fail('HWSFLOW mirror session sample rate is not supported by the ASIC')
+    if truncation_unsupported:
+        ctx.fail('HWSFLOW mirror session truncation is not supported by the ASIC')
+
 
 @mirror_session.group(cls=clicommon.AbbreviationGroup, name='span')
 @click.pass_context
@@ -10009,29 +10171,6 @@ def ntp(ctx):
         config_db.connect()
         ctx.obj = {'db': config_db}
 
-
-def _restart_chrony_if_needed(ctx, db):
-    # YANG validation already restarts chrony through GCU.
-    if db.yang_enabled:
-        return
-    # Type=simple reports hostcfgd active while it waits for warm/fast boot,
-    # before subscribing to NTP changes. Its initial load only seeds the cache.
-    if subprocess.call(['systemctl', 'is-active', '--quiet', 'hostcfgd']) == 0:
-        try:
-            state_db = swsscommon.DBConnector('STATE_DB', 0)
-            if not swsscommon.RestartWaiter.isAdvancedBootInProgress(state_db):
-                return
-        except RuntimeError as e:
-            log.log_warning(
-                "Unable to check warm/fast boot state: {}; restarting chrony synchronously.".format(e),
-                also_print_to_console=True)
-    try:
-        click.echo("Restarting chrony service...")
-        clicommon.run_command(['systemctl', 'restart', 'chrony'], display_cmd=False)
-    except SystemExit as e:
-        ctx.fail("Restart service chrony failed with error {}".format(e))
-
-
 @ntp.command('add')
 @click.argument('ntp_ip_address', metavar='<ntp_ip_address>', required=True)
 @click.option('--association-type', type=click.Choice(["server", "pool"], case_sensitive=False), default="server",
@@ -10062,7 +10201,6 @@ def add_ntp_server(ctx, ntp_ip_address, association_type, iburst, version):
         except ValueError as e:
             ctx.fail("Invalid ConfigDB. Error: {}".format(e))
         click.echo("NTP server {} added to configuration".format(ntp_ip_address))
-        _restart_chrony_if_needed(ctx, db)
 
 @ntp.command('del')
 @click.argument('ntp_ip_address', metavar='<ntp_ip_address>', required=True)
@@ -10079,7 +10217,6 @@ def del_ntp_server(ctx, ntp_ip_address):
         click.echo("NTP server {} removed from configuration".format(ntp_ip_address))
     else:
         ctx.fail("NTP server {} is not configured.".format(ntp_ip_address))
-    _restart_chrony_if_needed(ctx, db)
 
 #
 # 'sflow' group ('config sflow ...')

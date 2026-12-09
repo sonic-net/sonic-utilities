@@ -263,22 +263,23 @@ def connect_config_db():
     return config_db
 
 def is_gearbox_configured():
-    """
-    Checks whether Gearbox is configured or not
-    """
-    app_db = SonicV2Connector(use_unix_socket_path=cli_uses_unix_socket())
+    """Check whether gearbox is configured in any ASIC namespace."""
     try:
-        app_db.connect(app_db.APPL_DB)
-
-        keys = app_db.keys(app_db.APPL_DB, '*')
-
-        # If any _GEARBOX_TABLE:phy:* records present in APPL_DB, then the gearbox is configured
-        if any(re.match(GEARBOX_TABLE_PHY_PATTERN, key) for key in keys):
-            return True
-        else:
-            return False
+        # This check runs during module import, before cli() initializes DB config.
+        load_db_config()
     except RuntimeError:
         return False
+
+    for namespace in multi_asic.get_namespace_list():
+        try:
+            app_db = SonicV2Connector(namespace=namespace, use_unix_socket_path=cli_uses_unix_socket())
+            app_db.connect(app_db.APPL_DB)
+            if app_db.keys(app_db.APPL_DB, GEARBOX_TABLE_PHY_PATTERN):
+                return True
+        except RuntimeError:
+            continue
+
+    return False
 
 CONTEXT_SETTINGS = dict(help_option_names=['-h', '--help', '-?'])
 
@@ -2506,13 +2507,21 @@ def mirror_session(session_name, verbose, explicit_session_name):
         return
     if session_name == 'sample':
         rows = []
+        state_db = SonicV2Connector(host='127.0.0.1')
+        state_db.connect(state_db.STATE_DB)
+        hwsflow_truncate = 'Disabled' if state_db.get(state_db.STATE_DB, 'SWITCH_CAPABILITY|switch',
+                                                      'MIRROR_SESSION_TRUNCATION_CAPABLE') == 'false' else '128'
         databases = port_mirror.config_databases()
         for namespace, database in databases.items():
             for key, value in database.get_table(port_mirror.SAMPLE_TABLE).items():
                 source, direction = port_mirror.binding_key(key)
+                # An HWSFLOW binding shows the sample rate and truncate size of its session.
+                session = database.get_entry('MIRROR_SESSION', value.get('mirror_session', ''))
+                hwsflow = session.get('type') == 'HWSFLOW'
+                policy = session if hwsflow else value
                 row = [source, direction, value.get('mirror_session', ''),
-                       value.get('admin_state', 'down'), value.get('sample_rate', ''),
-                       value.get('truncate_size', 'Disabled')]
+                       value.get('admin_state', 'down'), policy.get('sample_rate', ''),
+                       policy.get('truncate_size', hwsflow_truncate if hwsflow else 'Disabled')]
                 if len(databases) > 1:
                     row.insert(0, namespace or 'host')
                 rows.append(row)
@@ -2520,7 +2529,7 @@ def mirror_session(session_name, verbose, explicit_session_name):
                    'Sample Rate', 'Truncate Size']
         if len(databases) > 1:
             headers.insert(0, 'Namespace')
-        click.echo('Sampled ERSPAN Bindings')
+        click.echo('Sampled Mirror Bindings')
         click.echo(tabulate(natsorted(rows), headers=headers))
         return
     cmd = ['acl-loader', 'show', 'session']
