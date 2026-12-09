@@ -42,6 +42,7 @@ try:
 except KeyError:
     pass
 
+from swsscommon.swsscommon import SonicV2Connector
 from utilities_common import constants
 from utilities_common.intf_filter import parse_interface_in_filter
 
@@ -80,7 +81,9 @@ def _reset_fec_rate_fields(portstat):
                 counter_port_name_map = db.get_all(db_name, COUNTERS_PORT_NAME_MAP) or {}
                 if not counter_port_name_map:
                     continue
-                redis_client = db.get_redis_client(db_name)
+                writer = SonicV2Connector(use_unix_socket_path=True, namespace=ns, authenticate=True)
+                writer.connect(db_name, retry_on=False)
+                redis_client = writer.get_redis_client(db_name)
                 for oid in dict.fromkeys(counter_port_name_map.values()):
                     redis_client.hdel(RATES_TABLE_PREFIX + oid, FEC_RATE_RESET_FIELDS)
             except Exception as e:

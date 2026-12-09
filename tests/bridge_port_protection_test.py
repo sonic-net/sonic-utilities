@@ -186,7 +186,7 @@ def test_portchannel_protection_uses_explicit_namespace(cli, monkeypatch):
                            ["-n", "asic0", "protection", "PortChannel0", "admin_mode", "auto"],
                            obj=cli[1])
     assert result.exit_code == 0, result.output
-    connector.assert_called_once_with(use_unix_socket_path=True, namespace="asic0")
+    connector.assert_called_once_with(use_unix_socket_path=True, namespace="asic0", authenticate=True)
     assert cli[1].cfgdb.get_entry(policy.TABLE, "PortChannel0") == {"admin_mode": "AUTO"}
 
 

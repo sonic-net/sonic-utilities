@@ -844,7 +844,8 @@ class TestPortStat(object):
         loader.exec_module(module)
         return module
 
-    def test_reset_fec_rate_fields(self):
+    @pytest.mark.parametrize('namespace', ['', 'asic0'])
+    def test_reset_fec_rate_fields(self, namespace):
         # Verify _reset_fec_rate_fields issues an HDEL for every port OID
         # in COUNTERS_PORT_NAME_MAP, targeting exactly the FEC running-max
         # fields declared in scripts/portstat.
@@ -862,14 +863,22 @@ class TestPortStat(object):
         mock_db.COUNTERS_DB = 'COUNTERS_DB'
         mock_db.get_all.return_value = port_name_map
         mock_redis = mock.MagicMock()
-        mock_db.get_redis_client.return_value = mock_redis
 
         mock_portstat = mock.MagicMock()
-        mock_portstat.multi_asic.get_ns_list_based_on_options.return_value = ['']
+        mock_portstat.multi_asic.get_ns_list_based_on_options.return_value = [namespace]
         mock_portstat.get_db_client.return_value = mock_db
 
-        portstat_script._reset_fec_rate_fields(mock_portstat)
+        with mock.patch.object(portstat_script, 'SonicV2Connector') as mock_connector:
+            mock_writer = mock_connector.return_value
+            mock_writer.get_redis_client.return_value = mock_redis
+            portstat_script._reset_fec_rate_fields(mock_portstat)
 
+        mock_portstat.get_db_client.assert_called_once_with(namespace)
+        mock_db.get_all.assert_called_once_with('COUNTERS_DB', portstat_script.COUNTERS_PORT_NAME_MAP)
+        mock_db.get_redis_client.assert_not_called()
+        mock_connector.assert_called_once_with(use_unix_socket_path=True, namespace=namespace, authenticate=True)
+        mock_writer.connect.assert_called_once_with('COUNTERS_DB', retry_on=False)
+        mock_writer.get_redis_client.assert_called_once_with('COUNTERS_DB')
         assert mock_redis.hdel.call_count == len(port_name_map)
         called_keys = set()
         for call in mock_redis.hdel.call_args_list:
@@ -904,11 +913,12 @@ class TestPortStat(object):
         mock_portstat.multi_asic.get_ns_list_based_on_options.return_value = ['']
         mock_portstat.get_db_client.return_value = mock_db
 
-        portstat_script._reset_fec_rate_fields(mock_portstat)
+        with mock.patch.object(portstat_script, 'SonicV2Connector') as mock_connector:
+            portstat_script._reset_fec_rate_fields(mock_portstat)
 
-        mock_db.get_redis_client.assert_not_called()
+        mock_connector.assert_not_called()
 
-    def test_reset_fec_rate_fields_redis_exception(self):
+    def test_reset_fec_rate_fields_redis_exception(self, capsys):
         # A per-namespace redis failure must be warned about and must not
         # prevent other namespaces from being processed.
         portstat_script = self._load_portstat_script()
@@ -916,14 +926,25 @@ class TestPortStat(object):
         mock_db = mock.MagicMock()
         mock_db.COUNTERS_DB = 'COUNTERS_DB'
         mock_db.get_all.return_value = {'Ethernet0': 'oid:0x1000000000001'}
-        mock_db.get_redis_client.side_effect = Exception("redis down")
 
         mock_portstat = mock.MagicMock()
-        mock_portstat.multi_asic.get_ns_list_based_on_options.return_value = ['asic0']
+        mock_portstat.multi_asic.get_ns_list_based_on_options.return_value = ['asic0', 'asic1']
         mock_portstat.get_db_client.return_value = mock_db
 
-        # Should not raise despite the redis failure.
-        portstat_script._reset_fec_rate_fields(mock_portstat)
+        failed_writer = mock.MagicMock()
+        failed_writer.connect.side_effect = RuntimeError("redis down")
+        mock_writer = mock.MagicMock()
+        with mock.patch.object(portstat_script, 'SonicV2Connector',
+                               side_effect=[failed_writer, mock_writer]) as mock_connector:
+            portstat_script._reset_fec_rate_fields(mock_portstat)
+
+        assert mock_connector.call_args_list == [
+            mock.call(use_unix_socket_path=True, namespace='asic0', authenticate=True),
+            mock.call(use_unix_socket_path=True, namespace='asic1', authenticate=True),
+        ]
+        assert 'redis down' in capsys.readouterr().err
+        mock_writer.get_redis_client.return_value.hdel.assert_called_once_with(
+            'RATES:oid:0x1000000000001', portstat_script.FEC_RATE_RESET_FIELDS)
 
     def _run_portstat_clear_main(self, argv):
         # Run scripts/portstat main() in-process for a clear, with the DB
@@ -1620,12 +1641,15 @@ class TestPortstatNamespaceClear(object):
             snapshot.update(current[ns])
 
         databases = {}
+        writers = {}
         for ns, counters in current.items():
             db = mock.MagicMock()
             db.COUNTERS_DB = 'COUNTERS_DB'
+            db.get_db_list.return_value = ['COUNTERS_DB']
             db.get_all.return_value = {name: 'oid:{}'.format(i)
                                        for i, name in enumerate(counters)}
             databases[ns] = db
+            writers[ns] = mock.Mock()
 
         portstat = mock.MagicMock()
         portstat.get_cnstat_dict.return_value = (snapshot, {})
@@ -1638,8 +1662,11 @@ class TestPortstatNamespaceClear(object):
             argv += ['-n', namespace]
         if tag_name is not None:
             argv += ['-t', tag_name]
+        expected_ns = namespaces if tag_name is None else []
         with mock.patch.object(portstat_script, 'Portstat', return_value=portstat) as portstat_cls, \
                 mock.patch.object(portstat_script, 'UserCache', return_value=cache), \
+                mock.patch.object(portstat_script, 'SonicV2Connector',
+                                  side_effect=[writers[ns] for ns in expected_ns]) as connect, \
                 mock.patch.object(portstat_script.sys, 'argv', argv):
             with pytest.raises(SystemExit) as exit_info:
                 portstat_script.main()
@@ -1649,20 +1676,26 @@ class TestPortstatNamespaceClear(object):
         expected = dict(baseline) if namespace is not None and existing_cache else {}
         expected.update(snapshot)
         assert json.loads(cache_file.read_text()) == expected
-        expected_ns = namespaces if tag_name is None else []
         # Snapshot reads also visit the selected ASICs, including tagged clears.
         assert portstat.get_db_client.call_args_list == [
             mock.call(ns) for ns in namespaces + expected_ns
         ]
+        assert connect.call_args_list == [
+            mock.call(use_unix_socket_path=True, namespace=ns, authenticate=True) for ns in expected_ns
+        ]
         for ns, db in databases.items():
-            redis = db.get_redis_client.return_value
+            db.get_redis_client.assert_not_called()
+            writer = writers[ns]
+            redis = writer.get_redis_client.return_value
             if ns in expected_ns:
+                writer.connect.assert_called_once_with('COUNTERS_DB', retry_on=False)
                 assert redis.hdel.call_args_list == [
                     mock.call('RATES:' + oid, ('FEC_PRE_BER_MAX',))
                     for oid in db.get_all.return_value.values()
                 ]
             else:
                 db.get_all.assert_not_called()
+                writer.connect.assert_not_called()
                 redis.hdel.assert_not_called()
 
     @pytest.mark.parametrize('snapshot', ['{invalid json', '[]', 'null', '42', '"invalid"'])
@@ -1701,7 +1734,7 @@ class TestPortstatGetDbClient(object):
 
             result = portstat.get_db_client('asic0')
 
-            mock_connect.assert_called_once_with('asic0')
+            mock_connect.assert_called_once_with('asic0', use_tcp=True)
 
             assert result == mock_db_client
 
@@ -1720,7 +1753,7 @@ class TestPortstatGetDbClient(object):
             mock_connect.return_value = mock_db_client
             result1 = portstat.get_db_client('asic0')
             result2 = portstat.get_db_client('asic0')
-            mock_connect.assert_called_once_with('asic0')
+            mock_connect.assert_called_once_with('asic0', use_tcp=True)
 
             assert result1 == result2
             assert result1 == mock_db_client
@@ -1737,7 +1770,7 @@ class TestPortstatGetDbClient(object):
             mock_db_client_asic0 = mock.MagicMock()
             mock_db_client_asic1 = mock.MagicMock()
 
-            def side_effect(ns):
+            def side_effect(ns, *, use_tcp):
                 if ns == 'asic0':
                     return mock_db_client_asic0
                 elif ns == 'asic1':
@@ -1747,8 +1780,8 @@ class TestPortstatGetDbClient(object):
             result_asic0 = portstat.get_db_client('asic0')
             result_asic1 = portstat.get_db_client('asic1')
             assert mock_connect.call_count == 2
-            mock_connect.assert_any_call('asic0')
-            mock_connect.assert_any_call('asic1')
+            mock_connect.assert_any_call('asic0', use_tcp=True)
+            mock_connect.assert_any_call('asic1', use_tcp=True)
             assert result_asic0 == mock_db_client_asic0
             assert result_asic1 == mock_db_client_asic1
             assert portstat.db_clients['asic0'] == mock_db_client_asic0

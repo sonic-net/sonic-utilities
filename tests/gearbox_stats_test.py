@@ -34,7 +34,7 @@ def clear_env(tmp_path, monkeypatch):
     monkeypatch.setenv('SONIC_CLI_CACHE_DIR', str(tmp_path))
     portstat = load_script('portstat')
     gearbox = load_script('gearboxutil')
-    data, databases, deleted = {}, {}, []
+    data, databases, writers, deleted = {}, {}, {}, []
     for ns, count in (('asic0', 100), ('asic1', 300)):
         # Deliberately reuse OIDs and port names across namespaces.
         data[ns] = {
@@ -68,8 +68,10 @@ def clear_env(tmp_path, monkeypatch):
             client.hdel.side_effect = hdel
             return client
 
-        db.get_redis_client.side_effect = redis_client
         databases[ns] = db
+        writer = mock.Mock()
+        writer.get_redis_client.side_effect = redis_client
+        writers[ns] = writer
 
     instances = []
 
@@ -85,7 +87,12 @@ def clear_env(tmp_path, monkeypatch):
         instances.append(instance)
         return instance
 
+    def writer_factory(*, use_unix_socket_path, namespace, authenticate):
+        assert use_unix_socket_path and authenticate
+        return writers[namespace]
+
     monkeypatch.setattr(portstat, 'Portstat', portstat_factory)
+    monkeypatch.setattr(portstat, 'SonicV2Connector', writer_factory)
     monkeypatch.setattr(gearbox, 'SonicV2Connector',
                         lambda namespace='', **kwargs: databases[namespace or 'asic0'])
 
@@ -108,6 +115,30 @@ def clear_env(tmp_path, monkeypatch):
 
 def cache_file(tag=None):
     return Path(UserCache(app_name='portstat', tag=tag).get_directory()) / 'portstat'
+
+
+@pytest.mark.parametrize('use_socket', [False, True])
+def test_show_gearbox_detects_each_asic_over_cli_transport(monkeypatch, use_socket):
+    from show import main as show
+
+    first = mock.Mock(APPL_DB='APPL_DB')
+    second = mock.Mock(APPL_DB='APPL_DB')
+    first.keys.return_value = []
+    second.keys.return_value = ['_GEARBOX_TABLE:phy:0']
+    connect = mock.Mock(side_effect=[first, second])
+    monkeypatch.setattr(show, 'load_db_config', mock.Mock())
+    monkeypatch.setattr(show.multi_asic, 'get_namespace_list', lambda: ['asic0', 'asic1'])
+    monkeypatch.setattr(show, 'cli_uses_unix_socket', lambda: use_socket)
+    monkeypatch.setattr(show, 'SonicV2Connector', connect)
+
+    assert show.is_gearbox_configured()
+    assert connect.call_args_list == [
+        mock.call(namespace=namespace, use_unix_socket_path=use_socket)
+        for namespace in ('asic0', 'asic1')
+    ]
+    for app_db in (first, second):
+        app_db.connect.assert_called_once_with('APPL_DB')
+        app_db.keys.assert_called_once_with('APPL_DB', show.GEARBOX_TABLE_PHY_PATTERN)
 
 
 def test_snapshot_keeps_both_sides_and_only_fec_fields(clear_env):
@@ -142,7 +173,9 @@ def test_clear_and_show_all_asics_both_sides(clear_env, capsys):
     # The valid histogram header contains "Symbol Errors Per Codeword".
     assert not any(line.lstrip().startswith('Error')
                    for line in capsys.readouterr().out.splitlines())
-    assert {row[0] for row in clear_env.deleted} == {'asic0', 'asic1'}
+    assert {(ns, database) for ns, database, _, _ in clear_env.deleted} == {
+        (ns, database) for ns in ('asic0', 'asic1') for database in ('COUNTERS_DB', GB)
+    }
     assert all(row[3] == ('FEC_PRE_BER_MAX',) for row in clear_env.deleted)
 
 

@@ -248,23 +248,23 @@ Released lock on {0}
 """
 
 save_config_output = """\
-Running command: /usr/local/bin/sonic-cfggen -d --print-data > /etc/sonic/config_db.json
+Running command: /usr/local/bin/sonic-cfggen -d --redis-unix-socket --print-data > /etc/sonic/config_db.json
 """
 
 save_config_filename_output = """\
-Running command: /usr/local/bin/sonic-cfggen -d --print-data > /tmp/config_db.json
+Running command: /usr/local/bin/sonic-cfggen -d --redis-unix-socket --print-data > /tmp/config_db.json
 """
 
 save_config_masic_output = """\
-Running command: /usr/local/bin/sonic-cfggen -d --print-data > /etc/sonic/config_db.json
-Running command: /usr/local/bin/sonic-cfggen -n asic0 -d --print-data > /etc/sonic/config_db0.json
-Running command: /usr/local/bin/sonic-cfggen -n asic1 -d --print-data > /etc/sonic/config_db1.json
+Running command: /usr/local/bin/sonic-cfggen -d --redis-unix-socket --print-data > /etc/sonic/config_db.json
+Running command: /usr/local/bin/sonic-cfggen -n asic0 -d --redis-unix-socket --print-data > /etc/sonic/config_db0.json
+Running command: /usr/local/bin/sonic-cfggen -n asic1 -d --redis-unix-socket --print-data > /etc/sonic/config_db1.json
 """
 
 save_config_filename_masic_output = """\
-Running command: /usr/local/bin/sonic-cfggen -d --print-data > config_db.json
-Running command: /usr/local/bin/sonic-cfggen -n asic0 -d --print-data > config_db0.json
-Running command: /usr/local/bin/sonic-cfggen -n asic1 -d --print-data > config_db1.json
+Running command: /usr/local/bin/sonic-cfggen -d --redis-unix-socket --print-data > config_db.json
+Running command: /usr/local/bin/sonic-cfggen -n asic0 -d --redis-unix-socket --print-data > config_db0.json
+Running command: /usr/local/bin/sonic-cfggen -n asic1 -d --redis-unix-socket --print-data > config_db1.json
 """
 
 save_config_onefile_masic_output = """\
@@ -1442,7 +1442,7 @@ class TestLoadMinigraph(object):
             }
         }
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value="dummy_path"))
     @mock.patch('config.main.subprocess.check_call')
     def test_load_minigraph(self, mock_check_call, get_cmd_module, setup_single_broadcom_asic):
         with mock.patch("utilities_common.cli.run_command", mock.MagicMock(side_effect=mock_run_command_side_effect)) as mock_run_command:
@@ -1460,8 +1460,8 @@ class TestLoadMinigraph(object):
             mock_run_command.assert_any_call(['systemctl', 'reset-failed', 'pmon'])
             assert mock_run_command.call_count == 23
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs',
-                mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
+                mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_lock_failure(self, get_cmd_module, setup_single_broadcom_asic):
         with mock.patch("utilities_common.cli.run_command",
                         mock.MagicMock(side_effect=mock_run_command_side_effect)) as mock_run_command:
@@ -1483,8 +1483,8 @@ class TestLoadMinigraph(object):
             finally:
                 flock.release_flock(fd)
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs',
-                mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
+                mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_bypass_lock(self, get_cmd_module, setup_single_broadcom_asic):
         with mock.patch("utilities_common.cli.run_command",
                         mock.MagicMock(side_effect=mock_run_command_side_effect)) as mock_run_command:
@@ -1508,7 +1508,8 @@ class TestLoadMinigraph(object):
             finally:
                 flock.release_flock(fd)
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=(load_minigraph_platform_path, None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
+                mock.MagicMock(return_value=load_minigraph_platform_path))
     def test_load_minigraph_platform_plugin(self, get_cmd_module, setup_single_broadcom_asic):
         with mock.patch("utilities_common.cli.run_command", mock.MagicMock(side_effect=mock_run_command_side_effect)) as mock_run_command:
             (config, show) = get_cmd_module
@@ -1525,7 +1526,8 @@ class TestLoadMinigraph(object):
             mock_run_command.assert_any_call(['systemctl', 'reset-failed', 'pmon'])
             assert mock_run_command.call_count == 17
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=(load_minigraph_platform_false_path, None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
+                mock.MagicMock(return_value=load_minigraph_platform_false_path))
     def test_load_minigraph_platform_plugin_fail(self, get_cmd_module, setup_single_broadcom_asic):
         print(load_minigraph_platform_false_path)
         with mock.patch("utilities_common.cli.run_command", mock.MagicMock(side_effect=mock_run_command_side_effect)) as mock_run_command:
@@ -1538,7 +1540,7 @@ class TestLoadMinigraph(object):
             assert result.exit_code != 0
             assert "Platform plugin failed" in result.output
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_with_port_config_bad_format(self, get_cmd_module, setup_single_broadcom_asic):
         with mock.patch(
             "utilities_common.cli.run_command",
@@ -1553,7 +1555,7 @@ class TestLoadMinigraph(object):
             port_config = [{}]
             self.check_port_config(None, config, port_config, "Failed to load port_config.json, Error: Bad format: PORT table not exists")
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_with_port_config_inconsistent_port(self, get_cmd_module, setup_single_broadcom_asic):
         with mock.patch(
             "utilities_common.cli.run_command",
@@ -1565,7 +1567,7 @@ class TestLoadMinigraph(object):
             port_config = [{"PORT": {"Eth1": {"admin_status": "up"}}}]
             self.check_port_config(db, config, port_config, "Failed to load port_config.json, Error: Port Eth1 is not defined in current device")
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_with_port_config(self, get_cmd_module, setup_single_broadcom_asic):
         with mock.patch(
             "utilities_common.cli.run_command",
@@ -1583,7 +1585,7 @@ class TestLoadMinigraph(object):
             port_config = [{"PORT": {"Ethernet0": {"admin_status": "up"}}}]
             self.check_port_config(db, config, port_config, "config interface startup Ethernet0")
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value="dummy_path"))
     def check_port_config(self, db, config, port_config, expected_output):
         def read_json_file_side_effect(filename):
             return port_config
@@ -1598,7 +1600,7 @@ class TestLoadMinigraph(object):
                 assert result.exit_code == 0
                 assert expected_output in result.output
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_with_non_exist_golden_config_path(self, get_cmd_module):
         def is_file_side_effect(filename):
             return True if 'golden_config' in filename else False
@@ -1610,7 +1612,7 @@ class TestLoadMinigraph(object):
             assert result.exit_code != 0
             assert "Cannot find 'non_exist.json'" in result.output
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_with_specified_golden_config_path(self, get_cmd_module):
         def is_file_side_effect(filename):
             return True if 'golden_config' in filename else False
@@ -1624,7 +1626,7 @@ class TestLoadMinigraph(object):
             assert result.exit_code == 0
             assert "config override-config-table golden_config.json" in result.output
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_with_default_golden_config_path(self, get_cmd_module):
         def is_file_side_effect(filename):
             return True if 'golden_config' in filename else False
@@ -1639,8 +1641,8 @@ class TestLoadMinigraph(object):
             assert "config override-config-table /etc/sonic/golden_config_db.json" in result.output
 
     @mock.patch(
-            'sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs',
-            mock.MagicMock(return_value=("dummy_path", None)))
+            'sonic_py_common.device_info.get_path_to_platform_dir',
+            mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_with_invalid_golden_config(self, get_cmd_module):
         def is_file_side_effect(filename):
             return True if 'golden_config' in filename else False
@@ -1655,8 +1657,8 @@ class TestLoadMinigraph(object):
             assert result.exit_code != 0
             assert "Invalid golden config file:" in result.output
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs',
-                mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
+                mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_hard_dependency_check(self, get_cmd_module):
         def is_file_side_effect(filename):
             return True if 'golden_config' in filename else False
@@ -1683,8 +1685,8 @@ class TestLoadMinigraph(object):
             assert result.exit_code != 0
             assert "Authentication with 'tacacs+' is not allowed when passkey not exists." in result.output
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs',
-                mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
+                mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_no_yang_failure(self, get_cmd_module):
         def is_file_side_effect(filename):
             return True if 'golden_config' in filename else False
@@ -1707,7 +1709,7 @@ class TestLoadMinigraph(object):
             assert result.exit_code != 0
             assert "Config tables are missing yang models: dict_keys(['NEW_FEATURE'])" in result.output
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_with_traffic_shift_away(self, get_cmd_module):
         with mock.patch("utilities_common.cli.run_command", mock.MagicMock(side_effect=mock_run_command_side_effect)) as mock_run_command:
             (config, show) = get_cmd_module
@@ -1719,7 +1721,7 @@ class TestLoadMinigraph(object):
             assert result.exit_code == 0
             assert "TSA" in result.output
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_with_traffic_shift_away_with_golden_config(self, get_cmd_module):
         with mock.patch("utilities_common.cli.run_command", mock.MagicMock(side_effect=mock_run_command_side_effect)) as mock_run_command:
             def is_file_side_effect(filename):
@@ -2164,8 +2166,9 @@ class TestConfigQos(object):
         mock_wait_until_clear.assert_called_once()
         assert status is False
 
+    @patch('config.main.clicommon.run_command')
     @patch('config.main._wait_until_clear')
-    def test_qos_reload_not_empty_should_exit(self, mock_wait_until_clear):
+    def test_qos_reload_not_empty_should_exit(self, mock_wait_until_clear, mock_run_command, setup_qos_mock_apis):
         mock_wait_until_clear.return_value = False
         runner = CliRunner()
         output_file = os.path.join(os.sep, "tmp", "qos_config_output.json")
@@ -2177,6 +2180,21 @@ class TestConfigQos(object):
         print(result.output)
         # Expect sys.exit(1) when _wait_until_clear returns False
         assert result.exit_code == 1
+        mock_wait_until_clear.assert_called_once()
+        mock_run_command.assert_called()
+
+    @pytest.mark.parametrize("options", [[], ["--ports", "Ethernet0"]], ids=["all-ports", "selected-port"])
+    def test_qos_reload_without_hwsku_leaves_qos_unchanged(self, options):
+        with mock.patch.object(device_info, "get_localhost_info", return_value=None) as read_metadata, \
+                mock.patch.object(config, "_clear_qos") as clear_qos, \
+                mock.patch.object(config, "ConfigDBConnector") as connect_db:
+            result = CliRunner().invoke(config.config.commands["qos"], ["reload", *options])
+
+        assert result.exit_code == 1
+        assert "Could not read HwSKU from local CONFIG_DB" in result.output
+        read_metadata.assert_called_once_with("hwsku", use_tcp=False)
+        clear_qos.assert_not_called()
+        connect_db.assert_not_called()
 
     def test_qos_reload_single(
             self, get_cmd_module, setup_qos_mock_apis,

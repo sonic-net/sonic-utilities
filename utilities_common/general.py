@@ -4,6 +4,8 @@ import sys
 
 from sonic_py_common import multi_asic
 from swsscommon import swsscommon
+from utilities_common.redis_transport import cli_uses_unix_socket
+
 FEATURE_TABLE = "FEATURE"
 FEATURE_HAS_PER_ASIC_SCOPE = 'has_per_asic_scope'
 FEATURE_HAS_GLOBAL_SCOPE = 'has_global_scope'
@@ -50,9 +52,9 @@ def is_copp_policer_stats_supported(namespace=None):
     the matching STATE_DB. None reads the global / default namespace, which
     is correct for single-ASIC systems and a reasonable proxy in multi-ASIC.
     '''
+    use_socket = cli_uses_unix_socket()
     try:
-        db = swsscommon.SonicV2Connector(namespace=namespace) \
-            if namespace else swsscommon.SonicV2Connector()
+        db = swsscommon.SonicV2Connector(use_unix_socket_path=use_socket, namespace=namespace or "")
         db.connect(db.STATE_DB)
         val = db.get(db.STATE_DB, "SWITCH_CAPABILITY|switch",
                      "COPP_POLICER_STATS_CAPABLE")

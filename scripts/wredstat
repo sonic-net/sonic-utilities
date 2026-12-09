@@ -32,7 +32,6 @@ try:
 except KeyError:
     pass
 
-from swsscommon.swsscommon import SonicV2Connector
 from utilities_common.cli import json_serial, UserCache
 from utilities_common import constants
 import utilities_common.multi_asic as multi_asic_util

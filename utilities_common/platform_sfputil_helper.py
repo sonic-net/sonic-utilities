@@ -1,4 +1,5 @@
 import ast
+import os
 import re
 import sys
 
@@ -272,7 +273,7 @@ def load_platform_sfputil():
     return 0
 
 
-def platform_sfputil_read_porttab_mappings():
+def platform_sfputil_read_porttab_mappings(hwsku=None):
     global platform_porttab_mapping_read
 
     if platform_porttab_mapping_read:
@@ -280,10 +281,13 @@ def platform_sfputil_read_porttab_mappings():
 
     try:
         if multi_asic.is_multi_asic():
-            (platform_path, hwsku_path) = device_info.get_paths_to_platform_and_hwsku_dirs()
+            if hwsku is None:
+                _, hwsku_path = device_info.get_paths_to_platform_and_hwsku_dirs()
+            else:
+                hwsku_path = os.path.join(device_info.get_path_to_platform_dir(), hwsku)
             platform_sfputil.read_all_porttab_mappings(hwsku_path, multi_asic.get_num_asics())
         else:
-            port_config_file_path = device_info.get_path_to_port_config_file()
+            port_config_file_path = device_info.get_path_to_port_config_file(hwsku=hwsku)
             platform_sfputil.read_porttab_mappings(port_config_file_path, 0)
 
         platform_porttab_mapping_read = True

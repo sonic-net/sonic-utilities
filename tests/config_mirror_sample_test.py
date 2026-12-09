@@ -720,6 +720,30 @@ def test_ambiguous_source_namespace_is_rejected(database, monkeypatch):
     assert not database.writes and not other.writes
 
 
+@pytest.mark.parametrize('protected', [False, True])
+def test_export_removal_uses_separate_host_reader_and_writer(monkeypatch, protected):
+    reader = mock.Mock()
+    reader.get_table.return_value = {}
+    writer = mock.Mock()
+    writer.get_entry.return_value = {'type': 'ERSPAN'}
+    connector = mock.Mock(side_effect=[reader, writer])
+    monkeypatch.setattr(config, 'ConfigDBConnector', connector)
+    monkeypatch.setattr(config, 'ValidatedConfigDBConnector', lambda db: db)
+    monkeypatch.setattr(config, 'redis_socket_is_protected', lambda db: protected)
+    monkeypatch.setattr(config, 'log_mirror_session_removed', mock.Mock())
+    monkeypatch.setattr(port_mirror.multi_asic, 'get_all_namespaces', lambda: {'front_ns': []})
+
+    result = invoke(['remove', 'export1'])
+
+    assert result.exit_code == 0, result.output
+    read_call = mock.call(use_unix_socket_path=True) if protected else mock.call()
+    assert connector.call_args_list == [read_call, mock.call(use_unix_socket_path=True, authenticate=True)]
+    reader.connect.assert_called_once_with()
+    reader.set_entry.assert_not_called()
+    writer.connect.assert_called_once_with()
+    writer.set_entry.assert_called_once_with('MIRROR_SESSION', 'export1', None)
+
+
 def test_export_removal_checks_all_namespaces_before_writes(database, monkeypatch):
     other = Database()
     other.tables['PORT_MIRROR_SAMPLE'] = {('Ethernet0', 'rx'): {'mirror_session': 'export1'}}
