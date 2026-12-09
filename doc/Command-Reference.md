@@ -16509,6 +16509,8 @@ If the SONiC system was running for quite some time `show techsupport` will prod
   admin@sonic:~$ show techsupport --since='hour ago' # Will collect syslog and core files for the last one hour
   ```
 
+On a switch host with a BMC, `show techsupport` first collects the dumps that the BMC created on its own, for example after one of its processes crashed. It writes them into `bmc/auto_generated_dumps/` of the archive. In that directory, `entries.json` holds the dump entries that the BMC listed, and `summary.txt` holds the outcome of each entry. This step runs before the BMC debug log dump is requested, because that request makes the BMC rotate its older dumps away. The step can start downloads for 30 seconds and keeps at most 32 MiB of dump files. It is stopped after 45 seconds at the latest, and it never fails the techsupport. `--since` does not filter these dumps. The BMC debug log dump is then requested and collected as before.
+
 ### Debug Dumps
 
 In SONiC, there usually exists a set of tables related/relevant to a particular module. All of these might have to be looked at to confirm whether any configuration update is properly applied and propagated. This utility comes in handy because it prints a unified view of the redis-state for a given module
