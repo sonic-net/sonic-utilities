@@ -211,6 +211,7 @@ class ConfigWrapper:
 
         self.illegal_dataacl_check(old_config, target_config)
         self.illegal_hw_pfcwd_global_check(old_config, target_config)
+        self.illegal_switch_trimming_removal_check(old_config, target_config)
 
         def _invoke_validating_function(cmd, jsonpatch_element):
             # cmd is in the format as <package/module name>.<method name>
@@ -303,6 +304,18 @@ class ConfigWrapper:
         if (mechanism or "").upper() == "HARDWARE":
             raise IllegalPatchOperationError(
                 "PFC_WD|GLOBAL {} is not supported with hardware based PFC watchdog".format(", ".join(changed)))
+
+    def illegal_switch_trimming_removal_check(self, old_config, target_config):
+        '''
+        Block removing SWITCH_TRIMMING, its GLOBAL entry or any of its fields.
+        orchagent does not support the removal and keeps the trimming values on the ASIC.
+        '''
+        old_global = old_config.get("SWITCH_TRIMMING", {}).get("GLOBAL", {})
+        target_global = target_config.get("SWITCH_TRIMMING", {}).get("GLOBAL", {})
+        removed = sorted(set(old_global) - set(target_global))
+        if removed:
+            raise IllegalPatchOperationError(
+                "Removal of SWITCH_TRIMMING|GLOBAL {} is not supported".format(", ".join(removed)))
 
     def validate_lanes(self, config_db):
         if "PORT" not in config_db:

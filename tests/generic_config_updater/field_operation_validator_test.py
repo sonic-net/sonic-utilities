@@ -575,6 +575,51 @@ class TestValidateFieldOperation:
             config_wrapper.validate_field_operation(old_config, target_config)
         read_statedb_entry.assert_not_called()
 
+    @pytest.mark.parametrize("old_config, target_config, removed_fields", [
+        # SWITCH_TRIMMING table removed
+        ({"SWITCH_TRIMMING": {"GLOBAL": {"size": "128", "dscp_value": "48"}}},
+         {},
+         "dscp_value, size"),
+        # GLOBAL entry removed
+        ({"SWITCH_TRIMMING": {"GLOBAL": {"size": "128"}}},
+         {"SWITCH_TRIMMING": {}},
+         "size"),
+        # GLOBAL emptied
+        ({"SWITCH_TRIMMING": {"GLOBAL": {"size": "128"}}},
+         {"SWITCH_TRIMMING": {"GLOBAL": {}}},
+         "size"),
+        # field removed from GLOBAL
+        ({"SWITCH_TRIMMING": {"GLOBAL": {"size": "128", "dscp_value": "48"}}},
+         {"SWITCH_TRIMMING": {"GLOBAL": {"size": "128"}}},
+         "dscp_value"),
+    ])
+    @patch("os.path.exists", mock.Mock(return_value=True))
+    @patch("builtins.open", mock_open(read_data='{"tables": {}}'))
+    def test_validate_field_operation_switch_trimming_removal_refused(self, old_config, target_config,
+                                                                      removed_fields):
+        config_wrapper = gu_common.ConfigWrapper()
+        with pytest.raises(gu_common.IllegalPatchOperationError) as err:
+            config_wrapper.validate_field_operation(old_config, target_config)
+        assert str(err.value) == \
+            "Removal of SWITCH_TRIMMING|GLOBAL {} is not supported".format(removed_fields)
+
+    @pytest.mark.parametrize("old_config, target_config", [
+        # SWITCH_TRIMMING table added
+        ({},
+         {"SWITCH_TRIMMING": {"GLOBAL": {"size": "128"}}}),
+        # field added to GLOBAL
+        ({"SWITCH_TRIMMING": {"GLOBAL": {"size": "128"}}},
+         {"SWITCH_TRIMMING": {"GLOBAL": {"size": "128", "dscp_value": "48"}}}),
+        # field value changed
+        ({"SWITCH_TRIMMING": {"GLOBAL": {"size": "128", "dscp_value": "48"}}},
+         {"SWITCH_TRIMMING": {"GLOBAL": {"size": "256", "dscp_value": "from-tc"}}}),
+    ])
+    @patch("os.path.exists", mock.Mock(return_value=True))
+    @patch("builtins.open", mock_open(read_data='{"tables": {}}'))
+    def test_validate_field_operation_switch_trimming_allowed(self, old_config, target_config):
+        config_wrapper = gu_common.ConfigWrapper()
+        config_wrapper.validate_field_operation(old_config, target_config)
+
     @patch("sonic_py_common.device_info.get_sonic_version_info",
            mock.Mock(return_value={"build_version": "20241211.49"}))
     @patch("generic_config_updater.field_operation_validators.get_asic_name",
