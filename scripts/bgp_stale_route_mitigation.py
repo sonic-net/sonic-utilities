@@ -341,13 +341,31 @@ class Mitigator(object):
         return details
 
     def report_withdrawn(self, key, est_epoch, last_update):
-        # TODO: needs discussion. The peer did not re-advertise this prefix after
-        # it came back, so it was withdrawn while the session was down and the surviving path is
-        # stale. FRR has no command to delete a single path; "clear bgp <peer> soft in" does not
-        # help because SONiC peer groups use soft-reconfiguration inbound and the adj-RIB-in entry
-        # survived the clearing walk too. Clearing the prefix could make the stale path best again,
-        # so for now it is only reported. Options: hard reset of that neighbor (brief outage for its
-        # routes), enhanced route refresh without soft-reconfiguration, bgp restart.
+        # TODO: needs discussion; this scenario is only reported, not mitigated.
+        #
+        # The peer did not re-advertise this prefix after it came back, so it was withdrawn while
+        # the session was down and the path that survived the buggy clearing walk is stale: FRR
+        # never got (and never will get) a withdraw for it.
+        #
+        # After stage 1 the stale path is not selected, because best path selection skips paths
+        # from peers that are not Established. Once the peer is Established again the stale path
+        # (still VALID) is a candidate, but nothing re-runs best path selection for the prefix
+        # yet, so nothing is installed. Any later trigger re-runs it and the stale path becomes
+        # best again, installed via a peer that does not have the prefix and advertised to our
+        # other peers, i.e. a blackhole. Triggers include another peer advertising or withdrawing
+        # the prefix, a next-hop change, or "clear bgp prefix" (which is why this script must not
+        # clear it). Reproduced on a 202511 vlab with the prefix withdrawn while the link was
+        # down:
+        #   - another peer advertises the prefix -> ECMP via both peers, part of the traffic is
+        #     blackholed;
+        #   - that peer withdraws it again -> only the stale path is left, best and installed,
+        #     all traffic is blackholed.
+        #
+        # FRR has no command to delete a single path. "clear bgp <peer> soft in" does not help,
+        # because SONiC peer groups use soft-reconfiguration inbound and the adj-RIB-in entry
+        # survived the clearing walk too. A hard reset of the neighbor removes the path but takes
+        # down all of the neighbor's routes, so it is not done here. Other options to evaluate:
+        # enhanced route refresh (needs soft-reconfiguration inbound removed), bgp restart.
         entry = self.state[key]
         self.attention()
         if self.now - entry.get("last_reported", 0) < WITHDRAWN_REPORT_INTERVAL_SECS:
