@@ -6860,6 +6860,13 @@ def add_interface_ip(ctx, interface_name, ip_addr, gw, secondary):
             ctx.fail(f"Error: {interface_name} does not exist. Vlan must be created before adding an IP address")
             return
 
+    existing_addresses = get_interface_ipaddresses(config_db, interface_name)
+    if ip_address not in existing_addresses:
+        for existing_address in existing_addresses:
+            if ip_address.ip == existing_address.ip:
+                ctx.fail(f"IP address {ip_address.ip} is already configured on {interface_name} "
+                         f"as {existing_address}")
+
     interface_entry = config_db.get_entry(table_name, interface_name)
     if len(interface_entry) == 0:
         if table_name == "VLAN_SUB_INTERFACE":

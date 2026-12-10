@@ -3,6 +3,7 @@ import traceback
 from unittest import mock
 from mock import patch
 
+import pytest
 from click.testing import CliRunner
 from jsonpatch import JsonPatchConflict
 
@@ -237,6 +238,43 @@ class TestConfigIP(object):
                                ["Vlan500", "10.21.20.1/24", "--secondary"], obj=obj)
         assert result.exit_code != 0
         assert ERR_MSG in result.output
+
+    @pytest.mark.parametrize("interface, table, existing, conflicting", [
+        ("Ethernet64", "INTERFACE", "192.0.2.1/24", "192.0.2.1/32"),
+        ("Ethernet0.10", "VLAN_SUB_INTERFACE", "2001:db8::1/64", "2001:0db8:0:0::1/128"),
+    ])
+    def test_add_interface_ip_conflicting_prefix_length(self, interface, table, existing, conflicting):
+        db = Db()
+        runner = CliRunner()
+        obj = {"config_db": db.cfgdb}
+        add = config.config.commands["interface"].commands["ip"].commands["add"]
+
+        result = runner.invoke(add, [interface, existing], obj=obj)
+        assert result.exit_code == 0, result.output
+        before = db.cfgdb.get_table(table)
+        assert (interface, existing) in before
+
+        result = runner.invoke(add, [interface, conflicting], obj=obj)
+        assert result.exit_code == 2
+        assert f"is already configured on {interface} as {existing}" in result.output
+        assert db.cfgdb.get_table(table) == before
+
+    def test_add_interface_ip_allows_duplicate_and_distinct_addresses(self):
+        db = Db()
+        runner = CliRunner()
+        obj = {"config_db": db.cfgdb}
+        add = config.config.commands["interface"].commands["ip"].commands["add"]
+
+        for interface, address in [
+            ("Ethernet64", "192.0.2.1/24"),
+            ("Ethernet64", "192.0.2.1/24"),
+            ("Ethernet64", "192.0.2.2/24"),
+            ("Ethernet64", "192.0.2.3/25"),
+            ("Ethernet68", "192.0.2.1/32"),
+        ]:
+            result = runner.invoke(add, [interface, address], obj=obj)
+            assert result.exit_code == 0, result.output
+            assert (interface, address) in db.cfgdb.get_table("INTERFACE")
 
     def test_add_interface_invalid_ipv4(self):
         db = Db()
