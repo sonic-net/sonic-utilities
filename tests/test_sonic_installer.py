@@ -2,22 +2,43 @@ import os
 import subprocess
 import sys
 import pytest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from sonic_installer.main import (
     sonic_installer,
     SWAP_MEM_SIZE_DEFAULT,
     TOTAL_MEM_THRESHOLD_DEFAULT,
+    update_sonic_environment,
 )
 from click.testing import CliRunner
 from unittest.mock import patch, Mock, call
 import sonic_installer.common as sonic_installer_common
 from sonic_installer import secure_boot_db
+from sonic_installer.exception import SonicRuntimeException
 
 
 def test_run_command():
     with pytest.raises(SystemExit) as e:
         output = sonic_installer_common.run_command([sys.executable, "-c", "import sys; sys.exit(6)"])
     assert e.value.code == 6
+
+
+@patch("sonic_installer.main.run_command_or_raise")
+def test_update_sonic_environment_preserves_mount_failure(run_command, tmp_path):
+    rootfs_path = str(tmp_path / "fs.squashfs")
+    bootloader = Mock()
+    bootloader.get_image_path.return_value = str(tmp_path)
+    bootloader.get_rootfs_path.return_value = nullcontext(rootfs_path)
+    mount_error = SonicRuntimeException("squashfs mount failed")
+    run_command.side_effect = [None, mount_error, SonicRuntimeException("unmount failed")]
+
+    with pytest.raises(SonicRuntimeException) as exc:
+        update_sonic_environment(bootloader, "SONiC-OS-test")
+
+    assert exc.value is mount_error
+    assert run_command.call_args_list == [
+        call(["mkdir", "-p", "/tmp/image-test-fs"]),
+        call(["mount", "-t", "squashfs", rootfs_path, "/tmp/image-test-fs"]),
+    ]
 
 
 @patch("sonic_installer.main.check_image_install_free_disk_space", return_value=True)
