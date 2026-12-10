@@ -8,6 +8,10 @@ import generic_config_updater.gu_common as gu_common
 from unittest.mock import mock_open
 from mock import patch
 
+# the end of a refusal for a timer outside the test hardware ranges below (HW_PFCWD_STATE)
+HW_DETECTION_OUTSIDE = "is outside 100-1500 ms (hardware 1-1500 ms, sonic-pfcwd.yang 100-5000 ms)"
+HW_RESTORATION_OUTSIDE = "is outside 100-1000 ms (hardware 100-1000 ms, sonic-pfcwd.yang 100-60000 ms)"
+
 
 class TestValidateFieldOperation:
 
@@ -553,6 +557,233 @@ class TestValidateFieldOperation:
                    return_value="HARDWARE") as read_statedb_entry:
             config_wrapper.validate_field_operation(old_config, target_config)
         read_statedb_entry.assert_not_called()
+
+    HW_PFCWD_STATE = {"RECOVERY_MECHANISM": "HARDWARE", "DETECTION_TIME_MIN": "1", "DETECTION_TIME_MAX": "1500",
+                      "RESTORATION_TIME_MIN": "100", "RESTORATION_TIME_MAX": "1000"}
+    STATEDB = "generic_config_updater.field_operation_validators.read_statedb_fields"
+    OLD_ROW = {"action": "drop", "detection_time": "200", "restoration_time": "200"}
+
+    @pytest.mark.parametrize("target_row, refused", [
+        ({"detection_time": "2000"}, "Ethernet0 detection_time 2000 ms " + HW_DETECTION_OUTSIDE),
+        ({"detection_time": "1501"}, "Ethernet0 detection_time 1501 ms " + HW_DETECTION_OUTSIDE),
+        ({"restoration_time": "1001"},
+         "Ethernet0 restoration_time 1001 ms " + HW_RESTORATION_OUTSIDE),
+        ({"restoration_time": "99"}, "Ethernet0 restoration_time 99 ms " + HW_RESTORATION_OUTSIDE),
+        ({"detection_time": "2000", "restoration_time": "1500"},
+         "Ethernet0 detection_time 2000 ms " + HW_DETECTION_OUTSIDE + "; "
+         "Ethernet0 restoration_time 1500 ms " + HW_RESTORATION_OUTSIDE),
+        # read as orchagent reads it: a leading 0 is octal, 0x is hex
+        ({"restoration_time": "0120"},
+         "Ethernet0 restoration_time 0120 (80 ms) " + HW_RESTORATION_OUTSIDE),
+        ({"detection_time": "0x7d0"},
+         "Ethernet0 detection_time 0x7d0 (2000 ms) " + HW_DETECTION_OUTSIDE),
+        # a JSON number
+        ({"detection_time": 2000}, "Ethernet0 detection_time 2000 ms " + HW_DETECTION_OUTSIDE),
+        # orchagent cannot read these as numbers and refuses the row
+        ({"detection_time": "abc"}, "Ethernet0 detection_time \"abc\" is not a number orchagent reads"),
+        ({"detection_time": "2000ms"}, "Ethernet0 detection_time \"2000ms\" is not a number orchagent reads"),
+        ({"detection_time": "08000"}, "Ethernet0 detection_time \"08000\" is not a number orchagent reads"),
+        ({"detection_time": "0800"}, "Ethernet0 detection_time \"0800\" is not a number orchagent reads"),
+        ({"restoration_time": "200 "}, "Ethernet0 restoration_time \"200 \" is not a number orchagent reads"),
+    ])
+    @patch("os.path.exists", mock.Mock(return_value=True))
+    @patch("builtins.open", mock_open(read_data='{"tables": {}}'))
+    def test_validate_field_operation_hw_pfcwd_timer_refused(self, target_row, refused):
+        old_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW)}}
+        target_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW, **target_row)}}
+        config_wrapper = gu_common.ConfigWrapper(scope="asic0")
+        with patch(self.STATEDB, return_value=dict(self.HW_PFCWD_STATE)) as read_state:
+            with pytest.raises(gu_common.IllegalPatchOperationError) as err:
+                config_wrapper.validate_field_operation(old_config, target_config)
+        assert str(err.value) == "PFC_WD: {}".format(refused)
+        read_state.assert_called_once_with("asic0", "PFC_WD_STATE_TABLE", "PFC_WD")
+
+    @pytest.mark.parametrize("old_config, target_config, refused", [
+        # a row added by a patch, or by a replace/rollback to a config that has it
+        ({"PFC_WD": {"Ethernet0": {"action": "drop", "detection_time": "200"}}},
+         {"PFC_WD": {"Ethernet0": {"action": "drop", "detection_time": "200"},
+                     "Ethernet8": {"action": "drop", "detection_time": "5000"}}},
+         "Ethernet8 detection_time 5000 ms " + HW_DETECTION_OUTSIDE),
+        # orchagent re-reads the whole row on any change, so a saved bad timer is checked then
+        ({"PFC_WD": {"Ethernet0": {"action": "drop", "detection_time": "2000"}}},
+         {"PFC_WD": {"Ethernet0": {"action": "forward", "detection_time": "2000"}}},
+         "Ethernet0 detection_time 2000 ms " + HW_DETECTION_OUTSIDE),
+        # fixing one timer leaves the other out of range
+        ({"PFC_WD": {"Ethernet0": {"detection_time": "2000", "restoration_time": "1500"}}},
+         {"PFC_WD": {"Ethernet0": {"detection_time": "1000", "restoration_time": "1500"}}},
+         "Ethernet0 restoration_time 1500 ms " + HW_RESTORATION_OUTSIDE),
+    ])
+    @patch("os.path.exists", mock.Mock(return_value=True))
+    @patch("builtins.open", mock_open(read_data='{"tables": {}}'))
+    def test_validate_field_operation_hw_pfcwd_timer_refused_row(self, old_config, target_config, refused):
+        config_wrapper = gu_common.ConfigWrapper()
+        with patch(self.STATEDB, return_value=dict(self.HW_PFCWD_STATE)):
+            with pytest.raises(gu_common.IllegalPatchOperationError) as err:
+                config_wrapper.validate_field_operation(old_config, target_config)
+        assert str(err.value) == "PFC_WD: {}".format(refused)
+
+    @pytest.mark.parametrize("state, target_row", [
+        # inside the range, at each bound
+        (HW_PFCWD_STATE, {"detection_time": "1500", "restoration_time": "1000"}),
+        (HW_PFCWD_STATE, {"detection_time": "100", "restoration_time": "100"}),
+        (HW_PFCWD_STATE, {"detection_time": 1500}),
+        # orchagent reads "02000" as octal 1024, which is in range
+        (HW_PFCWD_STATE, {"detection_time": "02000"}),
+        # software watchdog: orchagent checks its own fixed range
+        (dict(HW_PFCWD_STATE, RECOVERY_MECHANISM="SOFTWARE"), {"detection_time": "2000"}),
+        ({}, {"detection_time": "2000"}),
+        # a range the SAI did not publish (a maximum of 0, or a limit missing) is not checked
+        (dict(HW_PFCWD_STATE, DETECTION_TIME_MAX="0"), {"detection_time": "2000"}),
+        ({k: v for k, v in HW_PFCWD_STATE.items() if k != "RESTORATION_TIME_MIN"}, {"restoration_time": "1500"}),
+        ({"RECOVERY_MECHANISM": "HARDWARE"}, {"detection_time": "2000", "restoration_time": "1500"}),
+    ])
+    @patch("os.path.exists", mock.Mock(return_value=True))
+    @patch("builtins.open", mock_open(read_data='{"tables": {}}'))
+    def test_validate_field_operation_hw_pfcwd_timer_allowed(self, state, target_row):
+        old_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW)}}
+        target_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW, **target_row)}}
+        config_wrapper = gu_common.ConfigWrapper()
+        with patch(self.STATEDB, return_value=dict(state)):
+            config_wrapper.validate_field_operation(old_config, target_config)
+
+    @pytest.mark.parametrize("state, refused", [
+        # orchagent refuses a value it cannot read whatever the SAI publishes
+        ({"RECOVERY_MECHANISM": "HARDWARE"}, True),
+        # the software watchdog is not checked
+        ({"RECOVERY_MECHANISM": "SOFTWARE"}, False),
+    ])
+    @patch("os.path.exists", mock.Mock(return_value=True))
+    @patch("builtins.open", mock_open(read_data='{"tables": {}}'))
+    def test_validate_field_operation_hw_pfcwd_timer_unreadable(self, state, refused):
+        old_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW)}}
+        target_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW, detection_time="0900")}}
+        config_wrapper = gu_common.ConfigWrapper()
+        with patch(self.STATEDB, return_value=dict(state)):
+            if refused:
+                with pytest.raises(gu_common.IllegalPatchOperationError) as err:
+                    config_wrapper.validate_field_operation(old_config, target_config)
+                assert str(err.value) == \
+                    'PFC_WD: Ethernet0 detection_time "0900" is not a number orchagent reads'
+            else:
+                config_wrapper.validate_field_operation(old_config, target_config)
+
+    @pytest.mark.parametrize("value", ["2000", "1500", "0120", "0144", "02000", "0x7d0", "0x5dc", "99"])
+    @patch("os.path.exists", mock.Mock(return_value=True))
+    @patch("builtins.open", mock_open(read_data='{"tables": {}}'))
+    def test_validate_field_operation_hw_pfcwd_timer_agrees_with_boot_fix(self, value):
+        """GCU refuses a timer exactly when the boot-time range fix would rewrite it."""
+        from pfcwd import hw_range
+        old_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW)}}
+        target_row = dict(self.OLD_ROW, detection_time=value)
+        target_config = {"PFC_WD": {"Ethernet0": target_row}}
+        limits = hw_range.parse_hw_recovery_limits(self.HW_PFCWD_STATE)
+        fixed = bool(hw_range.hw_range_updates({"Ethernet0": target_row}, limits))
+        config_wrapper = gu_common.ConfigWrapper()
+        with patch(self.STATEDB, return_value=dict(self.HW_PFCWD_STATE)):
+            if fixed:
+                with pytest.raises(gu_common.IllegalPatchOperationError):
+                    config_wrapper.validate_field_operation(old_config, target_config)
+            else:
+                config_wrapper.validate_field_operation(old_config, target_config)
+
+    @patch("os.path.exists", mock.Mock(return_value=True))
+    @patch("builtins.open", mock_open(read_data='{"tables": {}}'))
+    def test_validate_field_operation_hw_pfcwd_timer_back_in_range(self):
+        old_config = {"PFC_WD": {"Ethernet0": {"action": "drop", "detection_time": "2000"}}}
+        target_config = {"PFC_WD": {"Ethernet0": {"action": "drop", "detection_time": "1000"}}}
+        config_wrapper = gu_common.ConfigWrapper()
+        with patch(self.STATEDB, return_value=dict(self.HW_PFCWD_STATE)):
+            config_wrapper.validate_field_operation(old_config, target_config)
+
+    @patch("os.path.exists", mock.Mock(return_value=True))
+    @patch("builtins.open", mock_open(read_data='{"tables": {}}'))
+    def test_validate_field_operation_hw_pfcwd_timer_statedb_error_aborts(self):
+        old_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW)}}
+        target_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW, detection_time="400")}}
+        config_wrapper = gu_common.ConfigWrapper()
+        with patch(self.STATEDB, side_effect=RuntimeError("STATE_DB unreachable")):
+            with pytest.raises(RuntimeError):
+                config_wrapper.validate_field_operation(old_config, target_config)
+
+    @pytest.mark.parametrize("old_config, target_config", [
+        # a saved row already out of range, left unchanged, does not block another change
+        ({"PFC_WD": {"Ethernet0": {"action": "drop", "detection_time": "2000"}},
+          "PORT": {"Ethernet0": {"mtu": "9100"}}},
+         {"PFC_WD": {"Ethernet0": {"action": "drop", "detection_time": "2000"}},
+          "PORT": {"Ethernet0": {"mtu": "9000"}}}),
+        ({"PFC_WD": {"Ethernet0": {"action": "drop", "detection_time": "2000"},
+                     "Ethernet8": {"action": "drop"}}},
+         {"PFC_WD": {"Ethernet0": {"action": "drop", "detection_time": "2000"},
+                     "Ethernet8": {"action": "forward"}}}),
+        # a timer removed, leaving no timer in the row
+        ({"PFC_WD": {"Ethernet0": {"action": "drop", "restoration_time": "1500"}}},
+         {"PFC_WD": {"Ethernet0": {"action": "drop"}}}),
+        # a whole row removed
+        ({"PFC_WD": {"Ethernet0": {"detection_time": "2000"}, "Ethernet8": {"detection_time": "200"}}},
+         {"PFC_WD": {"Ethernet8": {"detection_time": "200"}}}),
+    ])
+    @patch("os.path.exists", mock.Mock(return_value=True))
+    @patch("builtins.open", mock_open(read_data='{"tables": {}}'))
+    def test_validate_field_operation_hw_pfcwd_timer_untouched(self, old_config, target_config):
+        config_wrapper = gu_common.ConfigWrapper()
+        with patch(self.STATEDB, return_value=dict(self.HW_PFCWD_STATE)) as read_state:
+            config_wrapper.validate_field_operation(old_config, target_config)
+        read_state.assert_not_called()
+
+    @patch("os.path.exists", mock.Mock(return_value=True))
+    @patch("builtins.open", mock_open(read_data='{"tables": {}}'))
+    def test_validate_field_operation_hw_pfcwd_timer_min_zero_checked(self):
+        """A minimum of 0 is a published range: sonic-pfcwd.yang's minimum then applies."""
+        old_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW)}}
+        target_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW, restoration_time="1500")}}
+        config_wrapper = gu_common.ConfigWrapper()
+        with patch(self.STATEDB, return_value=dict(self.HW_PFCWD_STATE, RESTORATION_TIME_MIN="0")):
+            with pytest.raises(gu_common.IllegalPatchOperationError) as err:
+                config_wrapper.validate_field_operation(old_config, target_config)
+        assert str(err.value) == \
+            "PFC_WD: Ethernet0 restoration_time 1500 ms is outside 100-1000 ms (hardware 0-1000 ms, " \
+            "sonic-pfcwd.yang 100-60000 ms)"
+
+    @patch("os.path.exists", mock.Mock(return_value=True))
+    @patch("builtins.open", mock_open(read_data='{"tables": {}}'))
+    def test_validate_field_operation_hw_pfcwd_timer_no_common_value(self):
+        """A hardware range outside sonic-pfcwd.yang's leaves no value to set, and the message says so."""
+        old_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW)}}
+        target_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW, detection_time="80")}}
+        config_wrapper = gu_common.ConfigWrapper()
+        with patch(self.STATEDB, return_value=dict(self.HW_PFCWD_STATE, DETECTION_TIME_MAX="50")):
+            with pytest.raises(gu_common.IllegalPatchOperationError) as err:
+                config_wrapper.validate_field_operation(old_config, target_config)
+        assert str(err.value) == ("PFC_WD: Ethernet0 detection_time 80 ms: no value is in both the hardware "
+                                  "range 1-50 ms and sonic-pfcwd.yang's 100-5000 ms")
+
+    @pytest.mark.parametrize("found, fields, expected", [
+        (True, (("RECOVERY_MECHANISM", "HARDWARE"), ("DETECTION_TIME_MAX", "1500")),
+         {"RECOVERY_MECHANISM": "HARDWARE", "DETECTION_TIME_MAX": "1500"}),
+        (False, (), {}),
+    ])
+    def test_read_statedb_fields(self, found, fields, expected):
+        table = mock.Mock()
+        table.get.return_value = (found, fields)
+        with patch("generic_config_updater.field_operation_validators.swsscommon.DBConnector") as connector, \
+                patch("generic_config_updater.field_operation_validators.swsscommon.Table",
+                      return_value=table) as table_class:
+            assert fov.read_statedb_fields("asic0", "PFC_WD_STATE_TABLE", "PFC_WD") == expected
+        connector.assert_called_once_with("STATE_DB", fov.REDIS_TIMEOUT_MSECS, True, "asic0")
+        table_class.assert_called_once_with(connector.return_value, "PFC_WD_STATE_TABLE")
+        table.get.assert_called_once_with("PFC_WD")
+
+    @patch("os.path.exists", mock.Mock(return_value=True))
+    @patch("builtins.open", mock_open(read_data='{"tables": {}}'))
+    def test_validate_field_operation_hw_pfcwd_timer_no_hw_range_module(self):
+        """A standalone GCU on a host without pfcwd/hw_range.py leaves the check to orchagent."""
+        old_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW)}}
+        target_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW, detection_time="2000")}}
+        config_wrapper = gu_common.ConfigWrapper()
+        with patch.dict("sys.modules", {"pfcwd": None}), \
+                patch(self.STATEDB, return_value=dict(self.HW_PFCWD_STATE)) as read_state:
+            config_wrapper.validate_field_operation(old_config, target_config)
+        read_state.assert_not_called()
 
     @patch("sonic_py_common.device_info.get_sonic_version_info",
            mock.Mock(return_value={"build_version": "20241211.49"}))
