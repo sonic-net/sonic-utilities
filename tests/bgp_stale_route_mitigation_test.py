@@ -39,7 +39,6 @@ class FakeFrr(object):
         self.clear_rc = 0
         self.clear_out = ""
         self.calls = []
-        self.started = "2026-12-10T00:00:00Z"
 
     def establish(self, peer, eor=True, uptime_ms=30000, afi="ipv4"):
         self.peers[afi][peer]["state"] = "Established"
@@ -49,41 +48,38 @@ class FakeFrr(object):
             info["gracefulRestartInfo"]["endOfRibRecv"][mit.AFI_JSON_KEY[afi]] = True
         self.neighbors[peer] = info
 
-    def run_vtysh(self, namespace, cmds):
-        self.calls.append((namespace, list(cmds)))
-        out = []
-        for cmd in cmds:
-            words = cmd.split()
-            if cmd == "show version":
-                return 0, "FRRouting {} (vlab-03).\n".format(self.version)
-            if cmd.startswith("clear "):
-                # Same grammar as FRR 10.4 (bgp_vty.c clear_ip_bgp_prefix / clear_bgp_ipv6_safi_prefix).
-                if not re.match(r"clear bgp (prefix [0-9.]+/\d+|ipv6 unicast prefix [0-9a-f:]+/\d+)$", cmd):
-                    return 1, "% Unknown command: " + cmd
-                return self.clear_rc, self.clear_out
-            afi = words[2]
-            if cmd.endswith("summary json"):
-                out.append({"peers": self.peers[afi]})
-            elif cmd.endswith("routes json"):
-                out.append({"routes": self.neighbor_routes.get(words[5], {})})
-            elif words[3] == "neighbors":
-                out.append({words[4]: self.neighbors.get(words[4], {})})
-            else:
-                out.append(self.prefixes.get(words[4], {}))
-        return 0, "\n".join(json.dumps(o) for o in out)
+    def run_vtysh(self, namespace, cmd):
+        self.calls.append((namespace, cmd))
+        words = cmd.split()
+        if cmd == "show version":
+            return 0, "FRRouting {} (vlab-03).\n".format(self.version)
+        if cmd.startswith("clear "):
+            # Same grammar as FRR 10.4 (bgp_vty.c clear_ip_bgp_prefix / clear_bgp_ipv6_safi_prefix).
+            if not re.match(r"clear bgp (prefix [0-9.]+/\d+|ipv6 unicast prefix [0-9a-f:]+/\d+)$", cmd):
+                return 1, "% Unknown command: " + cmd
+            return self.clear_rc, self.clear_out
+        afi = words[2]
+        if cmd.endswith("summary json"):
+            out = {"peers": self.peers[afi]}
+        elif cmd.endswith("routes json"):
+            out = {"routes": self.neighbor_routes.get(words[5], {})}
+        elif words[3] == "neighbors":
+            out = {words[4]: self.neighbors.get(words[4], {})}
+        else:
+            out = self.prefixes.get(words[4], {})
+        return 0, json.dumps(out)
 
     def clears(self):
-        return [(ns, cmds[0]) for ns, cmds in self.calls if cmds[0].startswith("clear ")]
+        return [(ns, cmd) for ns, cmd in self.calls if cmd.startswith("clear ")]
 
     def shows(self, text):
-        return [c for _, cmds in self.calls for c in cmds if text in c]
+        return [cmd for _, cmd in self.calls if text in cmd]
 
 
 @pytest.fixture
 def frr(tmp_path):
     fake = FakeFrr()
     with mock.patch.object(mit, "run_vtysh", side_effect=fake.run_vtysh), \
-            mock.patch.object(mit, "bgp_container_started", side_effect=lambda ns: fake.started), \
             mock.patch.object(mit, "STATE_FILE", str(tmp_path / "state.json")), \
             mock.patch.object(mit, "LOCK_FILE", str(tmp_path / "lock")), \
             mock.patch.object(mit, "DISABLE_FILE", str(tmp_path / "disable")), \
@@ -186,8 +182,6 @@ def test_stage2_clears_readvertised_prefixes_after_end_of_rib(frr):
     frr.calls = []
     assert mit.run() == mit.RC_OK
     assert frr.clears() == [clear_cmd(P1), clear_cmd(P2), clear_cmd(P3)]
-    # The three prefix lookups are batched into one vtysh call.
-    assert len([c for _, c in frr.calls if "unicast 10.200" in c[0]]) == 1
     assert state() == {}
     frr.calls = []
     assert mit.run() == mit.RC_OK
@@ -216,7 +210,7 @@ def test_stage2_no_end_of_rib_falls_back_after_timeout(frr):
     assert state() == {}
 
 
-def test_stage2_withdrawn_path_is_reported_not_cleared(frr, capsys):
+def test_stage2_withdrawn_path_is_reported_not_cleared(frr):
     frr.neighbor_routes[DOWN] = {P1: [path(DOWN, bestpath=True)]}
     mit.run()
     frr.establish(DOWN)
@@ -227,10 +221,10 @@ def test_stage2_withdrawn_path_is_reported_not_cleared(frr, capsys):
     assert list(state().values())[0]["prefix"] == P1
     errors = [c for c in frr.syslog.call_args_list if c[0][0] == syslog.LOG_ERR]
     assert len(errors) == 1 and errors[0][0][1].endswith("operator action needed")
-    # Still reported via the exit code and stdout (monit alert text), but syslog is rate limited.
+    # Reported again on every run until an operator fixes it.
     assert mit.run() == mit.RC_ATTENTION
-    assert "still awaiting operator action" in capsys.readouterr().out
-    assert len([c for c in frr.syslog.call_args_list if c[0][0] == syslog.LOG_ERR]) == 1
+    assert frr.clears() == []
+    assert len([c for c in frr.syslog.call_args_list if c[0][0] == syslog.LOG_ERR]) == 2
 
 
 def test_stage2_clear_failure_keeps_entry(frr):
@@ -284,15 +278,8 @@ def test_stage2_neighbor_not_established_anymore_waits(frr):
     assert len(state()) == 1
 
 
-def test_entries_dropped_on_bgp_restart_and_unconfigured_peer(frr):
+def test_entries_dropped_for_unconfigured_peer(frr):
     frr.neighbor_routes[DOWN] = {P1: [path(DOWN)]}
-    mit.run()
-    frr.started = "2026-12-10T01:00:00Z"
-    frr.peers["ipv4"][DOWN]["pfxRcd"] = 0
-    mit.run()
-    assert state() == {}
-    frr.started = "2026-12-10T00:00:00Z"
-    frr.peers["ipv4"][DOWN]["pfxRcd"] = 1
     mit.run()
     del frr.peers["ipv4"][DOWN]
     assert mit.run() == mit.RC_OK
@@ -306,13 +293,14 @@ def test_dryrun_does_not_clear_or_save(frr):
     assert not os.path.exists(mit.STATE_FILE)
 
 
-def test_clear_limit_per_run(frr):
-    frr.neighbor_routes[DOWN] = {"10.201.{}.0/24".format(i): [path(DOWN, bestpath=True)] for i in range(5)}
-    with mock.patch.object(mit, "MAX_CLEARS_PER_RUN", 2):
+def test_run_time_budget(frr):
+    frr.neighbor_routes[DOWN] = {P1: [path(DOWN, bestpath=True)]}
+    with mock.patch.object(mit, "RUN_BUDGET_SECS", -1):
         assert mit.run() == mit.RC_OK
-        assert len(frr.clears()) == 2
-        assert mit.run() == mit.RC_OK
-        assert len(frr.clears()) == 4
+    assert frr.clears() == []
+    assert len(state()) == 1
+    assert mit.run() == mit.RC_OK
+    assert frr.clears() == [clear_cmd(P1)]
 
 
 def test_ipv6_multi_asic_commands(frr):
@@ -330,7 +318,7 @@ def test_namespace_failure_is_reported_and_others_continue(frr):
     frr.neighbor_routes[DOWN] = {P1: [path(DOWN)]}
     mit.run()
     frr.establish(DOWN)
-    with mock.patch.object(mit, "parse_json_stream", return_value=[]):
+    with mock.patch.object(mit, "show_json", side_effect=RuntimeError("vtysh failed")):
         assert mit.run() == mit.RC_ATTENTION
     assert len(state()) == 1
 
@@ -364,18 +352,8 @@ def test_guards(frr, tmp_path):
 
 def test_main_parses_arguments(frr):
     with mock.patch.object(mit, "run", return_value=mit.RC_OK) as fake_run:
-        assert mit.main(["--dryrun", "-v"]) == mit.RC_OK
+        assert mit.main(["--dryrun"]) == mit.RC_OK
     fake_run.assert_called_once_with(True)
-    assert mit.verbose
-    mit.verbose = False
-
-
-def test_helpers():
-    assert mit.parse_json_stream('{"a": 1}\n{}\n {"b": [2]}\n') == [{"a": 1}, {}, {"b": [2]}]
-    assert mit.parse_json_stream("") == []
-    assert mit.same_ip("fc00::0042", V6_DOWN)
-    assert mit.same_ip("Ethernet0", "Ethernet0")
-    assert mit.get_peers.__name__ == "get_peers"
 
 
 def test_get_peers_nested_summary():
@@ -398,19 +376,6 @@ def test_show_json_and_run_vtysh():
     with mock.patch.object(mit.subprocess, "run", return_value=proc):
         with pytest.raises(RuntimeError):
             mit.show_json("", "show x json")
-
-
-def test_bgp_container_started():
-    proc = mock.Mock(returncode=0, stdout="2026-12-10T00:00:00Z\n")
-    with mock.patch.object(mit.subprocess, "run", return_value=proc) as fake_run, \
-            mock.patch.object(mit.multi_asic, "get_asic_id_from_name", return_value=2):
-        assert mit.bgp_container_started("asic2") == "2026-12-10T00:00:00Z"
-    assert fake_run.call_args[0][0][-1] == "bgp2"
-    proc.returncode = 1
-    with mock.patch.object(mit.subprocess, "run", return_value=proc):
-        assert mit.bgp_container_started("") == ""
-    with mock.patch.object(mit.subprocess, "run", side_effect=OSError):
-        assert mit.bgp_container_started("") == ""
 
 
 def test_stage1_counter_without_live_paths_records_nothing(frr):

@@ -24,12 +24,12 @@ A path that was not re-advertised was withdrawn by the peer while the session
 was down; it is only reported (see report_withdrawn()).
 
 A state entry is removed only after its second clear succeeded, or when the
-path is gone, the peer is removed or bgp was restarted.
+path is gone or the peer is no longer configured (this also covers a bgp
+restart, which removes the stale paths).
 """
 
 import argparse
 import fcntl
-import ipaddress
 import json
 import os
 import re
@@ -59,111 +59,58 @@ PEER_STATE_NSF_PASSIVE = "NSF passive"
 EOR_FALLBACK_SECS = 600
 # Clock skew allowed between the epochs of two separate show commands.
 LAST_UPDATE_TOLERANCE_SECS = 2
-WITHDRAWN_REPORT_INTERVAL_SECS = 600
-MAX_CLEARS_PER_RUN = 100
+# Stop clearing before monit's 55s program timeout; the rest is done next run.
 RUN_BUDGET_SECS = 40
-LOOKUP_CHUNK_SIZE = 50
 CMD_TIMEOUT_SECS = 30
 
 RC_OK = 0
 RC_ATTENTION = 1
 RC_FATAL = 2
 
-verbose = False
-
 
 def log(level, msg):
-    if level == syslog.LOG_DEBUG and not verbose:
-        return
     syslog.syslog(level, msg)
     print(msg)
 
 
-def asic_id(namespace):
-    if namespace == multi_asic.DEFAULT_NAMESPACE:
-        return None
-    return multi_asic.get_asic_id_from_name(namespace)
-
-
-def run_vtysh(namespace, cmds):
+def run_vtysh(namespace, cmd):
     argv = ["vtysh"]
-    aid = asic_id(namespace)
-    if aid is not None:
-        argv += ["-n", str(aid)]
-    for cmd in cmds:
-        argv += ["-c", cmd]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=CMD_TIMEOUT_SECS)
+    if namespace != multi_asic.DEFAULT_NAMESPACE:
+        argv += ["-n", str(multi_asic.get_asic_id_from_name(namespace))]
+    proc = subprocess.run(argv + ["-c", cmd], capture_output=True, text=True, timeout=CMD_TIMEOUT_SECS)
     return proc.returncode, proc.stdout
 
 
-def bgp_container_started(namespace):
-    aid = asic_id(namespace)
-    name = "bgp" if aid is None else "bgp{}".format(aid)
-    try:
-        proc = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}}", name],
-                              capture_output=True, text=True, timeout=CMD_TIMEOUT_SECS)
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    return proc.stdout.strip() if proc.returncode == 0 else ""
-
-
-def parse_json_stream(text):
-    """Parse the concatenated JSON objects printed by one vtysh call with several -c."""
-    decoder = json.JSONDecoder()
-    objs = []
-    idx = 0
-    while True:
-        while idx < len(text) and text[idx].isspace():
-            idx += 1
-        if idx >= len(text):
-            return objs
-        obj, idx = decoder.raw_decode(text, idx)
-        objs.append(obj)
-
-
 def show_json(namespace, cmd):
-    ret, out = run_vtysh(namespace, [cmd])
+    ret, out = run_vtysh(namespace, cmd)
     if ret != 0:
         raise RuntimeError("'{}' failed with {}".format(cmd, ret))
     return json.loads(out) if out.strip() else {}
 
 
-def same_ip(a, b):
-    try:
-        return ipaddress.ip_address(a) == ipaddress.ip_address(b)
-    except ValueError:
-        return a == b
-
-
 def frr_version(namespace):
-    ret, out = run_vtysh(namespace, ["show version"])
+    ret, out = run_vtysh(namespace, "show version")
     match = re.search(r"FRRouting (\S+)", out) if ret == 0 else None
     return match.group(1) if match else ""
 
 
 def get_peers(namespace, afi):
     summary = show_json(namespace, "show bgp {} unicast summary json".format(afi))
-    peers = summary.get("peers")
-    if peers is None:
-        for value in summary.values():
-            if isinstance(value, dict) and "peers" in value:
-                peers = value["peers"]
-                break
-    return peers or {}
+    return summary.get("peers") or summary.get(AFI_JSON_KEY[afi], {}).get("peers", {})
 
 
 def load_state():
-    if not os.path.exists(STATE_FILE):
-        return {}
     try:
         with open(STATE_FILE) as f:
             state = json.load(f)
-        if not isinstance(state, dict):
-            raise ValueError("not a JSON object")
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError) as e:
         log(syslog.LOG_WARNING, "Ignoring unreadable state file {}: {}".format(STATE_FILE, e))
         return {}
-    required = ("ns", "afi", "peer", "prefix", "bgp_started")
+    if not isinstance(state, dict):
+        return {}
+    required = ("ns", "afi", "peer", "prefix")
     return {k: v for k, v in state.items() if isinstance(v, dict) and all(r in v for r in required)}
 
 
@@ -174,56 +121,36 @@ def save_state(state):
     os.replace(tmp, STATE_FILE)
 
 
-def entry_key(namespace, afi, peer, prefix):
-    return "|".join((namespace, afi, peer, prefix))
-
-
 def is_selected(paths):
     return any(p.get("bestpath") or p.get("multipath") for p in paths)
 
 
 class Mitigator(object):
-    def __init__(self, state, dryrun=False, now=None):
+    def __init__(self, state, dryrun=False):
         self.state = state
         self.dryrun = dryrun
         self.rc = RC_OK
         self.start = time.monotonic()
-        self.now = int(time.time()) if now is None else now
-        self.clears = 0
-        self.cleared = set()
-        self.limit_logged = False
 
     def attention(self):
         self.rc = RC_ATTENTION
 
-    def budget_left(self):
-        if self.clears < MAX_CLEARS_PER_RUN and time.monotonic() - self.start < RUN_BUDGET_SECS:
-            return True
-        if not self.limit_logged:
-            log(syslog.LOG_WARNING, "Clear limit for this run reached, continuing next run")
-            self.limit_logged = True
-        return False
-
     def clear(self, namespace, afi, prefix, reason):
         """Re-run best path selection for prefix; returns True on success."""
-        if (namespace, afi, prefix) in self.cleared:
-            return True
-        if not self.budget_left():
-            return False
         cmd = CLEAR_PREFIX_CMD[afi].format(prefix)
         ns_text = " in namespace {}".format(namespace) if namespace else ""
+        if time.monotonic() - self.start > RUN_BUDGET_SECS:
+            log(syslog.LOG_WARNING, "Run time budget used up, '{}'{} left for the next run".format(cmd, ns_text))
+            return False
         if self.dryrun:
             log(syslog.LOG_NOTICE, "Dry run, would run '{}'{} ({})".format(cmd, ns_text, reason))
-            self.cleared.add((namespace, afi, prefix))
             return True
-        self.clears += 1
-        ret, out = run_vtysh(namespace, [cmd])
+        ret, out = run_vtysh(namespace, cmd)
         if ret != 0 or out.lstrip().startswith("%"):
             log(syslog.LOG_ERR, "'{}'{} failed with {}: {}".format(cmd, ns_text, ret, out.strip()))
             self.attention()
             return False
         log(syslog.LOG_NOTICE, "Ran '{}'{} ({})".format(cmd, ns_text, reason))
-        self.cleared.add((namespace, afi, prefix))
         return True
 
     def drop(self, key, reason):
@@ -233,24 +160,17 @@ class Mitigator(object):
 
     def process(self, namespaces):
         for namespace in namespaces:
-            try:
-                self.process_namespace(namespace)
-            except Exception as e:
-                log(syslog.LOG_ERR, "Namespace '{}' failed: {!r}".format(namespace, e))
-                self.attention()
+            for afi in AFIS:
+                try:
+                    peers = get_peers(namespace, afi)
+                    survivors = self.stage1(namespace, afi, peers)
+                    self.stage2(namespace, afi, peers, survivors)
+                except Exception as e:
+                    log(syslog.LOG_ERR, "Namespace '{}' {} failed: {!r}".format(namespace, afi, e))
+                    self.attention()
         return self.rc
 
-    def process_namespace(self, namespace):
-        started = bgp_container_started(namespace)
-        for key, entry in list(self.state.items()):
-            if entry["ns"] == namespace and entry["bgp_started"] != started:
-                self.drop(key, "bgp was restarted")
-        for afi in AFIS:
-            peers = get_peers(namespace, afi)
-            survivors = self.stage1(namespace, afi, peers, started)
-            self.stage2(namespace, afi, peers, survivors)
-
-    def stage1(self, namespace, afi, peers, started):
+    def stage1(self, namespace, afi, peers):
         """Find and clear paths that survived clearing of a down peer."""
         survivors = {}
         for ip, info in sorted(peers.items()):
@@ -272,10 +192,8 @@ class Mitigator(object):
             log(syslog.LOG_WARNING, "Peer {} is {} but {} {} paths survived clearing ({} selected)".format(
                 ip, state, len(peer_survivors), afi, sum(peer_survivors.values())))
             for prefix, selected in sorted(peer_survivors.items()):
-                key = entry_key(namespace, afi, ip, prefix)
-                if key not in self.state:
-                    self.state[key] = {"ns": namespace, "afi": afi, "peer": ip, "prefix": prefix,
-                                       "bgp_started": started, "first_seen": self.now}
+                key = "|".join((namespace, afi, ip, prefix))
+                self.state.setdefault(key, {"ns": namespace, "afi": afi, "peer": ip, "prefix": prefix})
                 if selected:
                     self.clear(namespace, afi, prefix, "path from down peer {} is selected".format(ip))
         return survivors
@@ -296,9 +214,8 @@ class Mitigator(object):
             if state in STATES_CLEARING or info.get("peerState") == PEER_STATE_NSF_PASSIVE:
                 continue
             if state != STATE_ESTABLISHED:
-                peer_survivors = survivors.get(ip, {})
                 for key in keys:
-                    if self.state[key]["prefix"] not in peer_survivors:
+                    if self.state[key]["prefix"] not in survivors.get(ip, {}):
                         self.drop(key, "path is gone")
                 continue
             self.stage2_established(namespace, afi, ip, keys)
@@ -310,35 +227,21 @@ class Mitigator(object):
             return
         eor = neighbor.get("gracefulRestartInfo", {}).get("endOfRibRecv", {}).get(AFI_JSON_KEY[afi])
         if eor is not True and neighbor.get("bgpTimerUpMsec", 0) < EOR_FALLBACK_SECS * 1000:
-            log(syslog.LOG_DEBUG, "Waiting for End-of-RIB {} from {}".format(afi, ip))
+            log(syslog.LOG_INFO, "Waiting for End-of-RIB {} from {}".format(afi, ip))
             return
-        prefixes = [self.state[key]["prefix"] for key in keys]
-        details = self.lookup_prefixes(namespace, afi, prefixes)
-        for key, detail in zip(keys, details):
-            paths = [p for p in detail.get("paths", [])
-                     if same_ip(p.get("peer", {}).get("peerId", ""), ip)]
+        for key in keys:
+            prefix = self.state[key]["prefix"]
+            detail = show_json(namespace, "show bgp {} unicast {} json".format(afi, prefix))
+            paths = [p for p in detail.get("paths", []) if p.get("peer", {}).get("peerId") == ip]
             if not paths or all(p.get("removed") for p in paths):
                 self.drop(key, "path is gone")
                 continue
             last_update = max(p.get("lastUpdate", {}).get("epoch", 0) for p in paths)
             if last_update >= est_epoch - LAST_UPDATE_TOLERANCE_SECS:
-                if self.clear(namespace, afi, self.state[key]["prefix"],
-                              "re-advertised by {} after it came back".format(ip)):
+                if self.clear(namespace, afi, prefix, "re-advertised by {} after it came back".format(ip)):
                     self.drop(key, "best path recalculated after peer came back")
             else:
                 self.report_withdrawn(key, est_epoch, last_update)
-
-    def lookup_prefixes(self, namespace, afi, prefixes):
-        details = []
-        for i in range(0, len(prefixes), LOOKUP_CHUNK_SIZE):
-            chunk = prefixes[i:i + LOOKUP_CHUNK_SIZE]
-            ret, out = run_vtysh(namespace, ["show bgp {} unicast {} json".format(afi, p) for p in chunk])
-            objs = parse_json_stream(out) if ret == 0 else []
-            if len(objs) != len(chunk):
-                raise RuntimeError("prefix lookup returned {} results for {} prefixes (rc {})".format(
-                    len(objs), len(chunk), ret))
-            details.extend(objs)
-        return details
 
     def report_withdrawn(self, key, est_epoch, last_update):
         # TODO: needs discussion; this scenario is only reported, not mitigated.
@@ -369,12 +272,6 @@ class Mitigator(object):
         # enhanced route refresh (needs soft-reconfiguration inbound removed), bgp restart.
         entry = self.state[key]
         self.attention()
-        if self.now - entry.get("last_reported", 0) < WITHDRAWN_REPORT_INTERVAL_SECS:
-            # Syslog is rate limited; stdout still gives the monit alert a meaningful message.
-            print("Stale {} path {} from peer {} still awaiting operator action".format(
-                entry["afi"], entry["prefix"], entry["peer"]))
-            return
-        entry["last_reported"] = self.now
         log(syslog.LOG_ERR, "Stale {} path {} from peer {}{}: not re-advertised since the session came up "
             "(last update {}, established {}); operator action needed".format(
                 entry["afi"], entry["prefix"], entry["peer"],
@@ -396,9 +293,7 @@ def run(dryrun=False):
             log(syslog.LOG_INFO, "Another instance is running")
             return RC_OK
         namespaces = multi_asic.get_namespace_list()
-        version = frr_version(namespaces[0])
-        if not version.startswith(SUPPORTED_FRR_VERSION_PREFIX):
-            log(syslog.LOG_DEBUG, "Not needed for FRR version '{}'".format(version))
+        if not frr_version(namespaces[0]).startswith(SUPPORTED_FRR_VERSION_PREFIX):
             return RC_OK
         state = load_state()
         rc = Mitigator(state, dryrun).process(namespaces)
@@ -408,13 +303,10 @@ def run(dryrun=False):
 
 
 def main(argv=None):
-    global verbose
     parser = argparse.ArgumentParser(
         description="Detect and mitigate BGP paths that survived clearing of a down peer (FRR 10.4)")
     parser.add_argument("-d", "--dryrun", action="store_true", help="only print the clear commands")
-    parser.add_argument("-v", "--verbose", action="store_true", help="print debug messages")
     args = parser.parse_args(argv)
-    verbose = args.verbose
     syslog.openlog(SYSLOG_IDENTIFIER)
     return run(args.dryrun)
 
