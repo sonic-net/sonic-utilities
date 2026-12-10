@@ -1517,14 +1517,14 @@ class TestShow(object):
         assert result.exit_code == 0
         mock_run_command.assert_called_with(['fibshow', '-6', '-ip', '0.0.0.0'], display_cmd=True)
 
-    @patch('show.main.run_command')
+    @patch('utilities_common.cli.run_command')
     def test_show_lldp_neighbors(self, mock_run_command):
         runner = CliRunner()
         result = runner.invoke(show.cli.commands['lldp'].commands["neighbors"], ['Ethernet0', '--verbose'])
         assert result.exit_code == 0
         mock_run_command.assert_called_with(['sudo', 'lldpshow', '-d', '-p' ,'Ethernet0'], display_cmd=True)
 
-    @patch('show.main.run_command')
+    @patch('utilities_common.cli.run_command')
     def test_show_lldp_table(self, mock_run_command):
         runner = CliRunner()
         result = runner.invoke(show.cli.commands['lldp'].commands["table"], ['--verbose'])
