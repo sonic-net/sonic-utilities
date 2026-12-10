@@ -41,7 +41,8 @@ def deep_update(dst, src):
 
 # Columns of the show tables that hold numbers. The other columns hold names and other text,
 # which tabulate would parse as numbers too: a mirror session named "2e3" would print as "2000".
-NUMERIC_COLUMNS = ("Priority", "GRE", "DSCP", "TTL", "Queue", "CIR", "CBS")
+NUMERIC_COLUMNS = ("Priority", "GRE", "DSCP", "TTL", "Queue", "CIR", "CBS",
+                   "UDP SRC Port", "UDP DST Port", "Sample Rate", "Truncate Size")
 
 
 def text_columns(header, data):

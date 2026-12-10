@@ -112,6 +112,35 @@ Name    Status    DST Port    SRC Port    Direction      Queue  Label    Policer
     assert result.output == expected_output
 
 
+def test_mirror_show_hwsflow_names_and_numbers():
+    # HWSFLOW names print as stored; its ports, sample rate and truncate size are right-aligned like DSCP and TTL
+    aclloader = acl_loader_with_sessions({
+        "2e3": {"type": "HWSFLOW", "src_ip": "10.1.0.32", "dst_ip": "10.0.0.3", "dscp": "8", "ttl": "64",
+                "udp_src_port": "6400", "sample_rate": "1024", "truncate_size": "128"},
+        "1E3": {"type": "HWSFLOW", "src_ip": "10.1.0.32", "dst_ip": "10.0.0.4", "dscp": "16", "ttl": "255",
+                "sample_rate": "65536", "truncate_size": "9216"},
+    })
+    expected_output = """\
+ERSPAN Sessions
+Name    Status    SRC IP    DST IP    GRE    DSCP    TTL    Queue    Monitor Port    SRC Port    Direction    Label    Policer
+------  --------  --------  --------  -----  ------  -----  -------  --------------  ----------  -----------  -------  ---------
+
+SPAN Sessions
+Name    Status    DST Port    SRC Port    Direction    Queue    Label    Policer
+------  --------  ----------  ----------  -----------  -------  -------  ---------
+
+HWSFLOW Sessions
+Name    Status    SRC IP     DST IP      DSCP    TTL    UDP SRC Port    UDP DST Port    Sample Rate    Truncate Size  Monitor Port
+------  --------  ---------  --------  ------  -----  --------------  --------------  -------------  ---------------  --------------
+1E3     active    10.1.0.32  10.0.0.4      16    255            6343            6343          65536             9216
+2e3     active    10.1.0.32  10.0.0.3       8     64            6400            6343           1024              128
+"""
+    result = CliRunner().invoke(acl_loader_show.cli.commands['show'].commands['session'], [],
+                                obj={"acl_loader": aclloader})
+    assert result.exit_code == 0, result.output
+    assert result.output == expected_output
+
+
 @pytest.fixture
 def sampled_show_db(monkeypatch, tmp_path):
     """Use the existing mock Redis connector with a private, empty CONFIG_DB."""
@@ -215,6 +244,47 @@ def test_show_multi_asic_sample_bindings(sampled_show_db, monkeypatch):
                                   ['asic0', 'Ethernet0', 'rx', 'export1', 'up', '1000', 'Disabled'],
                                   ['asic1', 'Ethernet4', 'tx', 'export2', 'down', '2000', '128'],
                               ])
+
+
+@pytest.mark.parametrize('name', NAMES_LIKE_NUMBERS)
+def test_show_sample_binding_session_name_like_number(sampled_show_db, monkeypatch, name):
+    database = sampled_show_db({
+        ('Ethernet0', 'rx'): {'mirror_session': name, 'sample_rate': '1000', 'admin_state': 'up'},
+    })
+    monkeypatch.setattr(port_mirror, 'config_databases', lambda: {'': database})
+    result = CliRunner().invoke(show_cli.cli.commands['mirror_session'], ['sample'])
+    assert result.exit_code == 0, result.output
+    assert_sampled_show_output(result.output,
+                              ['Source Port', 'Direction', 'Mirror Session', 'Admin State',
+                               'Sample Rate', 'Truncate Size'], [
+                                  ['Ethernet0', 'rx', name, 'up', '1000', 'Disabled'],
+                              ])
+
+
+def test_show_sample_bindings_names_and_numbers(sampled_show_db, monkeypatch):
+    # Session names print as stored and left-aligned; Sample Rate and Truncate Size stay right-aligned
+    database = sampled_show_db({
+        ('Ethernet0', 'rx'): {'mirror_session': '2e3', 'sample_rate': '1000',
+                              'truncate_size': '128', 'admin_state': 'up'},
+        ('Ethernet4', 'tx'): {'mirror_session': '1e-3', 'sample_rate': '50000',
+                              'truncate_size': '9216', 'admin_state': 'down'},
+        # An HWSFLOW binding shows the sample rate and truncate size of its session
+        ('Ethernet8', 'rx'): {'mirror_session': '1e10', 'admin_state': 'up'},
+    })
+    database.set_entry('MIRROR_SESSION', '1e10', {'type': 'HWSFLOW', 'src_ip': '10.1.0.32', 'dst_ip': '10.0.0.3',
+                                                  'dscp': '8', 'ttl': '64', 'sample_rate': '1024',
+                                                  'truncate_size': '256'})
+    monkeypatch.setattr(port_mirror, 'config_databases', lambda: {'': database})
+    result = CliRunner().invoke(show_cli.cli.commands['mirror_session'], ['sample'])
+    assert result.exit_code == 0, result.output
+    assert result.output == """\
+Sampled Mirror Bindings
+Source Port    Direction    Mirror Session    Admin State      Sample Rate    Truncate Size
+-------------  -----------  ----------------  -------------  -------------  ---------------
+Ethernet0      rx           2e3               up                      1000              128
+Ethernet4      tx           1e-3              down                   50000             9216
+Ethernet8      rx           1e10              up                      1024              256
+"""
 
 
 def test_show_explicit_session_named_sample(monkeypatch):

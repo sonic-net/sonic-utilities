@@ -2503,8 +2503,12 @@ def mirror_session(session_name, verbose, explicit_session_name):
                    'Sample Rate', 'Truncate Size']
         if len(databases) > 1:
             headers.insert(0, 'Namespace')
+        # Parse only the numeric columns: tabulate would print a session named "2e3" as "2000".
+        # tabulate 0.9.0 counts the columns from the rows, so any index raises IndexError for an empty table.
+        text_columns = [i for i, name in enumerate(headers)
+                        if name not in ('Sample Rate', 'Truncate Size')] if rows else False
         click.echo('Sampled Mirror Bindings')
-        click.echo(tabulate(natsorted(rows), headers=headers))
+        click.echo(tabulate(natsorted(rows), headers=headers, disable_numparse=text_columns))
         return
     cmd = ['acl-loader', 'show', 'session']
 
