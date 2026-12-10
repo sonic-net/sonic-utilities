@@ -115,6 +115,7 @@ setup(
     scripts=[
         'scripts/aclshow',
         'scripts/asic_config_check',
+        'scripts/bgp_stale_route_mitigation.py',
         'scripts/boot_part',
         'scripts/buffershow',
         'scripts/coredump-compress',
