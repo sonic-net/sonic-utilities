@@ -18,25 +18,28 @@ def watchdog():
 
 
 def apply_watchdog_config():
-    clicommon.run_command([WATCHDOG_CONTROL], display_cmd=False)
+    clicommon.run_command([WATCHDOG_CONTROL, "--apply"], display_cmd=False)
 
 
 def update_watchdog_config(db, data):
     previous = db.cfgdb.get_entry(WATCHDOG_TABLE, WATCHDOG_KEY) or {}
     candidate = dict(previous)
     candidate.update(data)
-    if data.get("enabled") != "false":
+    if "enabled" not in data:
+        # Settings are staged only while both the daemon and hardware are
+        # inactive. Saving them must not program or start the watchdog.
         clicommon.run_command(
             [WATCHDOG_CONTROL, "--validate", json.dumps(candidate)], display_cmd=False
         )
+        db.cfgdb.mod_entry(WATCHDOG_TABLE, WATCHDOG_KEY, data)
+        return
     db.cfgdb.mod_entry(WATCHDOG_TABLE, WATCHDOG_KEY, data)
     try:
         apply_watchdog_config()
     except SystemExit:
-        # Restore the previous configuration and make a best effort to restore
-        # its runtime state if hardware programming or service startup failed.
+        # Enable performs its own failed-start cleanup. Restore only the
+        # configuration entry; never try to reconstruct an old runtime.
         db.cfgdb.set_entry(WATCHDOG_TABLE, WATCHDOG_KEY, previous or None)
-        clicommon.run_command([WATCHDOG_CONTROL], display_cmd=False, ignore_error=True)
         raise
 
 
