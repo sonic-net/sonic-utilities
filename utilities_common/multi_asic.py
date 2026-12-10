@@ -44,6 +44,17 @@ class MultiAsic(object):
         self.current_namespace = None
         self.is_multi_asic = multi_asic.is_multi_asic()
         self.db = db
+        self._port_table_cache = {}
+
+    def _get_port_role(self, port_name):
+        # Read the PORT table once per namespace; a per-port lookup opens a new CONFIG_DB connection each time.
+        ns = self.current_namespace
+        if ns not in self._port_table_cache:
+            self._port_table_cache[ns] = multi_asic.get_port_table(ns)
+        port = self._port_table_cache[ns].get(port_name)
+        if port is None:
+            return multi_asic.get_port_role(port_name, ns)
+        return port.get(multi_asic.PORT_ROLE, multi_asic.EXTERNAL_PORT)
 
     def get_display_option(self):
         return self.display_option
@@ -57,7 +68,7 @@ class MultiAsic(object):
         For single asic, this function is not applicable
         '''
         if object_type == constants.PORT_OBJ:
-            return multi_asic.is_port_internal(cli_object, self.current_namespace)
+            return multi_asic.is_role_internal(self._get_port_role(cli_object))
         elif object_type == constants.PORT_CHANNEL_OBJ:
             return multi_asic.is_port_channel_internal(cli_object, self.current_namespace)
         elif object_type == constants.BGP_NEIGH_OBJ:

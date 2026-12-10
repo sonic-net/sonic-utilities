@@ -1591,6 +1591,32 @@ class TestMultiAsicPortStat(object):
         remove_tmp_cnstat_file()
 
 
+class TestMultiAsicPortRoleLookup(object):
+    def test_skip_display_reads_port_table_once_per_namespace(self):
+        from utilities_common import constants
+        from utilities_common import multi_asic as multi_asic_util
+
+        ports = {'Ethernet0': {}, 'Ethernet-BP0': {'role': 'Int'}}
+        with mock.patch.object(multi_asic_util.multi_asic, 'is_multi_asic', return_value=True), \
+                mock.patch.object(multi_asic_util.multi_asic, 'get_port_table', return_value=ports) as get_table, \
+                mock.patch.object(multi_asic_util.multi_asic, 'get_port_role', return_value='Int') as get_role:
+            ma = multi_asic_util.MultiAsic(display_option=constants.DISPLAY_EXTERNAL)
+            ma.current_namespace = 'asic0'
+            for _ in range(3):
+                assert ma.skip_display(constants.PORT_OBJ, 'Ethernet0') is False
+                assert ma.skip_display(constants.PORT_OBJ, 'Ethernet-BP0') is True
+            get_table.assert_called_once_with('asic0')
+            get_role.assert_not_called()
+
+            # A port missing from the table falls back to the per-port lookup.
+            assert ma.skip_display(constants.PORT_OBJ, 'Ethernet-BP4') is True
+            get_role.assert_called_once_with('Ethernet-BP4', 'asic0')
+
+            ma.current_namespace = 'asic1'
+            assert ma.skip_display(constants.PORT_OBJ, 'Ethernet0') is False
+            assert get_table.call_count == 2
+
+
 class TestPortstatNamespaceClear(object):
     @pytest.mark.parametrize('namespace', [None, 'asic0', 'asic1'])
     @pytest.mark.parametrize('existing_cache', [False, True])
