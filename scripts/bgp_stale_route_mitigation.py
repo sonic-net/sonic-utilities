@@ -364,7 +364,8 @@ class Mitigator(object):
         # FRR has no command to delete a single path. "clear bgp <peer> soft in" does not help,
         # because SONiC peer groups use soft-reconfiguration inbound and the adj-RIB-in entry
         # survived the clearing walk too. A hard reset of the neighbor removes the path but takes
-        # down all of the neighbor's routes, so it is not done here. Other options to evaluate:
+        # down all of the neighbor's routes (an outage), so it is not an option in production and
+        # is neither done nor suggested here. Other options to evaluate:
         # enhanced route refresh (needs soft-reconfiguration inbound removed), bgp restart.
         entry = self.state[key]
         self.attention()
@@ -375,10 +376,10 @@ class Mitigator(object):
             return
         entry["last_reported"] = self.now
         log(syslog.LOG_ERR, "Stale {} path {} from peer {}{}: not re-advertised since the session came up "
-            "(last update {}, established {}); operator action needed, e.g. 'clear bgp {}'".format(
+            "(last update {}, established {}); operator action needed".format(
                 entry["afi"], entry["prefix"], entry["peer"],
                 " in namespace {}".format(entry["ns"]) if entry["ns"] else "",
-                last_update, est_epoch, entry["peer"]))
+                last_update, est_epoch))
 
 
 def run(dryrun=False):

@@ -226,7 +226,7 @@ def test_stage2_withdrawn_path_is_reported_not_cleared(frr, capsys):
     assert frr.clears() == []
     assert list(state().values())[0]["prefix"] == P1
     errors = [c for c in frr.syslog.call_args_list if c[0][0] == syslog.LOG_ERR]
-    assert len(errors) == 1 and "operator action needed" in errors[0][0][1]
+    assert len(errors) == 1 and errors[0][0][1].endswith("operator action needed")
     # Still reported via the exit code and stdout (monit alert text), but syslog is rate limited.
     assert mit.run() == mit.RC_ATTENTION
     assert "still awaiting operator action" in capsys.readouterr().out
