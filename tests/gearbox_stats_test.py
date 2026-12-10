@@ -75,7 +75,7 @@ def clear_env(tmp_path, monkeypatch):
 
     instances = []
 
-    def portstat_factory(namespace, display):
+    def portstat_factory(namespace, display, intf_list=None):
         instance = mock.MagicMock()
         selected = [namespace] if namespace is not None else list(databases)
         instance.multi_asic.get_ns_list_based_on_options.return_value = selected

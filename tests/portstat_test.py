@@ -1766,7 +1766,7 @@ class TestPortstatNamespaceClear(object):
             with pytest.raises(SystemExit) as exit_info:
                 portstat_script.main()
         assert exit_info.value.code == 0
-        portstat_cls.assert_called_once_with(namespace, 'all')
+        portstat_cls.assert_called_once_with(namespace, 'all', intf_list=None)
 
         expected = dict(baseline) if namespace is not None and existing_cache else {}
         expected.update(snapshot)
