@@ -3226,8 +3226,8 @@ def mirror_session():
 
 @mirror_session.command('add')
 @click.argument('session_name', metavar='<session_name>', required=True)
-@click.argument('src_ip', metavar='<src_ip>', callback=validate_ipv4_address, required=True)
-@click.argument('dst_ip', metavar='<dst_ip>', callback=validate_ipv4_address, required=True)
+@click.argument('src_ip', metavar='<src_ip>', required=True)
+@click.argument('dst_ip', metavar='<dst_ip>', required=True)
 @click.argument('dscp', metavar='<dscp>', type=DSCP_RANGE, required=True)
 @click.argument('ttl', metavar='<ttl>', type=TTL_RANGE, required=True)
 @click.argument('gre_type', metavar='[gre_type]', callback=validate_gre_type, required=False)
@@ -3250,8 +3250,8 @@ def erspan(ctx):
 
 @erspan.command('add')
 @click.argument('session_name', metavar='<session_name>', required=True)
-@click.argument('src_ip', metavar='<src_ip>', callback=validate_ipv4_address, required=True)
-@click.argument('dst_ip', metavar='<dst_ip>', callback=validate_ipv4_address,required=True)
+@click.argument('src_ip', metavar='<src_ip>', required=True)
+@click.argument('dst_ip', metavar='<dst_ip>', required=True)
 @click.argument('dscp', metavar='<dscp>', type=DSCP_RANGE, required=True)
 @click.argument('ttl', metavar='<ttl>', type=TTL_RANGE, required=True)
 @click.argument('gre_type', metavar='[gre_type]', callback=validate_gre_type, required=False)
@@ -3297,6 +3297,17 @@ def gather_session_info(session_info, policer, queue, src_port, direction,
 def add_erspan(session_name, src_ip, dst_ip, dscp, ttl, gre_type, queue,
                policer, src_port=None, direction=None,
                sample_rate=0, truncate_size=0):
+    ctx = click.get_current_context()
+    try:
+        src_addr = ipaddress.ip_address(src_ip)
+        dst_addr = ipaddress.ip_address(dst_ip)
+    except ValueError as error:
+        ctx.fail(str(error))
+    if src_addr.version != dst_addr.version:
+        ctx.fail("src_ip and dst_ip must have the same IP version.")
+    if '%' in src_ip or '%' in dst_ip:
+        ctx.fail("ERSPAN endpoints must not include a zone identifier.")
+
     session_info = {
             "type" : "ERSPAN",
             "src_ip": src_ip,
@@ -3311,7 +3322,6 @@ def add_erspan(session_name, src_ip, dst_ip, dscp, ttl, gre_type, queue,
     session_info = gather_session_info(session_info, policer, queue, src_port, direction,
                                        sample_rate, truncate_size)
     raw_src_port = session_info.get('src_port')
-    ctx = click.get_current_context()
 
     """
     For multi-npu platforms we need to program all front asic namespaces

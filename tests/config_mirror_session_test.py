@@ -8,8 +8,7 @@ from mock import patch
 from jsonpatch import JsonPatchConflict
 from sonic_py_common import multi_asic
 
-ERR_MSG_IP_FAILURE = "does not appear to be an IPv4 or IPv6 network"
-ERR_MSG_IP_VERSION_FAILURE = "not a valid IPv4 address"
+ERR_MSG_IP_FAILURE = "does not appear to be an IPv4 or IPv6 address"
 ERR_MSG_GRE_TYPE_FAILURE = "not a valid GRE type"
 ERR_MSG_VALUE_FAILURE = "Invalid value for"
 
@@ -29,13 +28,6 @@ def test_mirror_session_add():
             ["test_session", "1.1.1.1", "256.2.2.2", "8", "63", "10", "100"])
     assert result.exit_code != 0
     assert ERR_MSG_IP_FAILURE in result.stdout
-
-    # Verify invalid ip version
-    result = runner.invoke(
-            config.config.commands["mirror_session"].commands["add"],
-            ["test_session", "1::1", "2::2", "8", "63", "10", "100"])
-    assert result.exit_code != 0
-    assert ERR_MSG_IP_VERSION_FAILURE in result.stdout
 
     # Verify invalid dscp
     result = runner.invoke(
@@ -115,13 +107,6 @@ def test_mirror_session_erspan_add():
     assert result.exit_code != 0
     assert ERR_MSG_IP_FAILURE in result.stdout
 
-    # Verify invalid ip version
-    result = runner.invoke(
-            config.config.commands["mirror_session"].commands["erspan"].commands["add"],
-            ["test_session", "1::1", "2::2", "8", "63", "10", "100"])
-    assert result.exit_code != 0
-    assert ERR_MSG_IP_VERSION_FAILURE in result.stdout
-
     # Verify invalid dscp
     result = runner.invoke(
             config.config.commands["mirror_session"].commands["erspan"].commands["add"],
@@ -175,6 +160,37 @@ def test_mirror_session_erspan_add():
                 ["test_session", "100.1.1.1", "2.2.2.2", "8", "63", "0", "0"])
 
         mocked.assert_called_with("test_session", "100.1.1.1", "2.2.2.2", 8, 63, 0, 0, None, None, None, 0, 0)
+
+
+@pytest.mark.parametrize("command", [["erspan", "add"], ["add"]], ids=["erspan", "legacy"])
+def test_erspan_ipv6_endpoints_written(command):
+    src_ip, dst_ip = "2001:db8::1", "2001:db8::2"
+    db = mock.MagicMock()
+    db.get_entry.return_value = {}
+    with mock.patch.object(config, "ValidatedConfigDBConnector", return_value=db):
+        result = CliRunner().invoke(config.mirror_session, [*command, "v6", src_ip, dst_ip, "8", "64", "0x8949"])
+
+    assert result.exit_code == 0, result.output
+    db.set_entry.assert_called_once_with("MIRROR_SESSION", "v6", {
+        "type": "ERSPAN", "src_ip": src_ip, "dst_ip": dst_ip, "dscp": 8, "ttl": 64, "gre_type": 0x8949,
+    })
+
+
+@pytest.mark.parametrize("command", [["erspan", "add"], ["add"]], ids=["erspan", "legacy"])
+@pytest.mark.parametrize("src_ip,dst_ip,error", [
+    ("192.0.2.1", "2001:db8::2", "same IP version"),
+    ("2001:db8::1", "192.0.2.2", "same IP version"),
+    ("2001:db8:::1", "2001:db8::2", ERR_MSG_IP_FAILURE),
+    ("2001:db8::1", "2001:db8::/64", ERR_MSG_IP_FAILURE),
+    ("fe80::1%Ethernet0", "fe80::2", "zone identifier"),
+])
+def test_erspan_invalid_endpoints_do_not_write(command, src_ip, dst_ip, error):
+    with mock.patch.object(config, "ConfigDBConnector") as connector:
+        result = CliRunner().invoke(config.mirror_session, [*command, "v6", src_ip, dst_ip, "8", "64"])
+
+    assert result.exit_code == 2, result.output
+    assert error in result.output
+    connector.assert_not_called()
 
 
 @patch("validated_config_db_connector.device_info.is_yang_config_validation_enabled", mock.Mock(return_value=True))
