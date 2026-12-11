@@ -249,6 +249,9 @@ def _reset_between_files():
     _CppDBConfig.load_sonic_db_config(db_config_path)
     _CppDBConfig.load_sonic_global_db_config(global_db_config_path)
 
+    # Rebuild show commands after restoring the topology and database configuration.
+    importlib.reload(sys.modules['show.main'])
+
     # Clear sonic_platform mocks injected by test files at module import time.
     # With --dist loadfile, xdist workers are reused; mocks from one file
     # (e.g. sfputil_test.py) can pollute subsequent files (e.g. watchdogutil_test.py).
@@ -717,14 +720,11 @@ def mock_restart_dhcp_relay_service():
     print("We are mocking restart dhcp_relay")
     origin_funcs = []
     origin_funcs.append(config.vlan.dhcp_relay_util.restart_dhcp_relay_service)
-    origin_funcs.append(config.vlan.is_dhcp_relay_running)
     config.vlan.dhcp_relay_util.restart_dhcp_relay_service = mock.MagicMock(return_value=0)
-    config.vlan.is_dhcp_relay_running = mock.MagicMock(return_value=True)
 
     yield
 
     config.vlan.dhcp_relay_util.restart_dhcp_relay_service = origin_funcs[0]
-    config.vlan.is_dhcp_relay_running = origin_funcs[1]
 
 
 @pytest.fixture(scope='class')

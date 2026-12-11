@@ -178,6 +178,9 @@
   * [Platform Component Firmware show commands](#platform-component-firmware-show-commands)
   * [Platform Component Firmware config commands](#platform-component-firmware-config-commands)
   * [Platform Component Firmware vendor specific behaviour](#platform-component-firmware-vendor-specific-behaviour)
+* [Platform Security UEFI](#platform-security-uefi)
+  * [UEFI show commands](#uefi-show-commands)
+  * [UEFI config commands](#uefi-config-commands)
 * [Platform Specific Commands](#platform-specific-commands)
   * [Mellanox Platform Specific Commands](#mellanox-platform-specific-commands)
 * [PINS](#pins-show commands)
@@ -300,6 +303,7 @@
 
 | Version | Modification Date | Details |
 | --- | --- | --- |
+| v13 | Nov-12-2026 | Add platform security UEFI show and config commands |
 | v12 | Jul-16-2026 | Add console mirror commands |
 | v11 | May-13-2026 | Add multi-ASIC namespace support for `config vrf` and `sonic-clear flowcnt-trap` |
 | v10 | Mar-07-2026 | Update VxLAN and Vnet command reference for namespace-aware multi-ASIC behavior |
@@ -3288,7 +3292,7 @@ This command starts up a BGP session by the neighbor's IP address, interface nam
 
 **config bgp remove neighbor**
 
-This command is used to remove particular IPv4 or IPv6 BGP neighbor configuration using either the IP address or hostname.
+This command is used to remove particular BGP neighbor configuration using the IP address, interface name (for an unnumbered neighbor), or hostname.
 
 - Usage:
   ```
@@ -3304,6 +3308,9 @@ This command is used to remove particular IPv4 or IPv6 BGP neighbor configuratio
   ```
   ```
   admin@sonic:~$ sudo config bgp remove neighbor SONIC02SPINE
+  ```
+  ```
+  admin@sonic:~$ sudo config bgp remove neighbor Ethernet16
   ```
 
 **config suppress-fib-pending**
@@ -4153,11 +4160,11 @@ This sub-section of commands is used to show the DHCP Relay IP address(es) in a 
 
 **show dhcp_relay ipv4 helper**
 
-This command is used to show ipv4 dhcp_relay helper.
+This command is used to show ipv4 dhcp_relay helper. By default it shows the configuration used by the running DHCPv4 relay; `--relay-type legacy` shows the `VLAN` table and `--relay-type sonic` shows the `DHCPV4_RELAY` table.
 
 - Usage:
   ```
-  show dhcp_relay ipv4 helper
+  show dhcp_relay ipv4 helper [--relay-type legacy|sonic]
   ```
 
 - Example:
@@ -4174,11 +4181,11 @@ This command is used to show ipv4 dhcp_relay helper.
   ```  
 **show dhcp_relay ipv6 destination**
 
-This command is used to show ipv6 dhcp_relay destination.
+This command is used to show ipv6 dhcp_relay destination. By default it shows the `DHCP_RELAY` table used by the DHCPv6 relay; `--relay-type legacy` shows the legacy `VLAN` table field.
 
 - Usage:
   ```
-  show dhcp_relay ipv6 destination
+  show dhcp_relay ipv6 destination [--relay-type legacy|sonic]
   ```
 
 - Example:
@@ -4314,13 +4321,24 @@ This command is used to clear ipv4 dhcp_relay counters.
 
 This sub-section of commands is used to add or remove the DHCP Relay Destination IP address(es) for a VLAN interface.
 
+DHCP relay servers can be configured in two places: the legacy configuration in the `VLAN` table (`dhcp_servers`, `dhcpv6_servers`), and the SONiC relay configuration in the `DHCPV4_RELAY` and `DHCP_RELAY` tables. The DHCPv4 relay that runs is selected by `has_sonic_dhcpv4_relay` in `DEVICE_METADATA`; the DHCPv6 relay always uses `DHCP_RELAY`. By default the commands below change the configuration used by the running relay. `--relay-type legacy` or `--relay-type sonic` selects the configuration explicitly, for example to remove legacy servers left behind after enabling the SONiC DHCPv4 relay. A change to the configuration that the running relay does not use is saved without restarting the DHCP relay service, and the command says that it has no effect.
+
+Adding legacy servers requires an IP address of the same family on the VLAN, and adding SONiC relay servers requires the VLAN. Parameters of the SONiC DHCPv4 relay, such as `--source-interface` or `--server-vrf`, cannot be used for the legacy configuration, that is with `--relay-type legacy`, or by default while the legacy DHCPv4 relay runs. IPv4 relay configuration cannot be changed while the `dhcp_server` feature is enabled.
+
+- Example (remove legacy DHCPv4 servers while the SONiC DHCPv4 relay runs):
+  ```
+  admin@sonic:~$ sudo config vlan dhcp_relay del 1000 192.0.0.1 --relay-type legacy
+  Removed DHCP relay destination addresses ('192.0.0.1',) from Vlan1000
+  Legacy DHCPv4 Relay feature is not enabled, config is updated but has no effect until it is enabled
+  ```
+
 **config vlan dhcp_relay add**
 
 This command is used to add a DHCP Relay Destination IP address or multiple IP addresses to a VLAN.  Note that more than one DHCP Relay Destination IP address can be added on a VLAN interface.
 
 - Usage:
   ```
-  config vlan dhcp_relay add <vlan_id> <dhcp_relay_destination_ips>
+  config vlan dhcp_relay add <vlan_id> <dhcp_relay_destination_ips> [--relay-type legacy|sonic]
   ```
 
 - Example:
@@ -4341,7 +4359,7 @@ This command is used to delete a configured DHCP Relay Destination IP address or
 
 - Usage:
   ```
-  config vlan dhcp_relay del <vlan-id> <dhcp_relay_destination_ips>
+  config vlan dhcp_relay del <vlan-id> <dhcp_relay_destination_ips> [--relay-type legacy|sonic]
   ```
 
 - Example:
@@ -4356,13 +4374,13 @@ This command is used to delete a configured DHCP Relay Destination IP address or
   Restarting DHCP relay service...
   ```
 
-**config dhcp_relay ipv4 helper add/del**
+**config dhcp_relay ipv4 helper add/update/del**
 
-This command is used to add or delete IPv4 DHCP Relay helper addresses to a VLAN. Note that more than one DHCP Relay helper addresses can be operated on a VLAN interface.
+This command is used to add or delete IPv4 DHCP Relay helper addresses to a VLAN. Note that more than one DHCP Relay helper addresses can be operated on a VLAN interface. `update` adds servers to a VLAN that already has DHCPv4 relay configuration; for the SONiC DHCPv4 relay it can also change its parameters, such as `--source-interface`.
 
 - Usage:
   ```
-  config dhcp_relay ipv4 helper (add | del) <vlan_id> <dhcp_helper_ips>
+  config dhcp_relay ipv4 helper (add | update | del) <vlan_id> <dhcp_helper_ips> [--relay-type legacy|sonic]
   ```
 
 - Example:
@@ -4396,7 +4414,7 @@ This command is used to add or del IPv6 DHCP Relay destination addresses to a VL
 
 - Usage:
   ```
-  config dhcp_relay ipv6 destination (add | del) <vlan_id> <dhcp_destination_ips>
+  config dhcp_relay ipv6 destination (add | del) <vlan_id> <dhcp_destination_ips> [--relay-type legacy|sonic]
   ```
 
 - Example:
@@ -6048,7 +6066,7 @@ This command displays information about the gearbox phy interface lanes, speeds 
 
 - Usage:
   ```
-  show gearbox interfaces status
+  show gearbox [-n <namespace>] interfaces status
   ```
 
 - Example:
@@ -6069,7 +6087,7 @@ This command displays basic information about the gearbox phys configured on the
 
 - Usage:
   ```
-  show gearbox phys status
+  show gearbox [-n <namespace>] phys status
   ```
 
 - Example:
@@ -6086,9 +6104,16 @@ This command displays basic information about the gearbox phys configured on the
 
 This command displays FEC statistics for gearbox interfaces from the GB_COUNTERS_DB. Statistics are shown separately for each port's system side and line side. An optional port name argument filters output to a single port.
 
+`sonic-clear counters` saves a baseline for both sides of each gearbox port.
+`FEC_CORR`, `FEC_UNCORR`, and `FEC_SYMBOL_ERR` show counts since the same user's
+last clear. `FEC_MAX_T` is derived from histogram bins that counted codewords
+since that clear, when histogram data is available. `FEC_PRE_BER_MAX` restarts
+from the next polling interval; the current `FEC_PRE_BER` and `FEC_POST_BER`
+rates are unaffected.
+
 - Usage:
   ```
-  show gearbox interfaces fec-stats [<port_name>]
+  show gearbox [-n <namespace>] interfaces fec-stats [<port_name>]
   ```
 
 - Example (all ports):
@@ -6121,9 +6146,12 @@ This command displays FEC statistics for gearbox interfaces from the GB_COUNTERS
 
 This command displays the FEC codeword error histogram for gearbox interfaces. Histogram bins (BIN0–BIN15) count codewords with a given number of symbol errors. An optional port name argument filters output to a single port.
 
+The histogram shows codewords since the same user's last `sonic-clear counters`.
+Before a baseline is saved, it displays the cumulative counters.
+
 - Usage:
   ```
-  show gearbox interfaces fec-histogram [<port_name>]
+  show gearbox [-n <namespace>] interfaces fec-histogram [<port_name>]
   ```
 
 - Example (single port):
@@ -6917,6 +6945,26 @@ The "detailed" subcommand is used to display more detailed interface counters. A
   ```
   admin@sonic:~$ sonic-clear counters
   ```
+
+  On multi-ASIC platforms, this clears interface counters, FEC histogram
+  baselines, and FEC_PRE_BER_MAX on all ASICs, including internal ports.
+  Use `-n` or `--namespace` to clear only one ASIC:
+
+  ```
+  admin@sonic:~$ sonic-clear counters --namespace asic0
+  ```
+
+  A namespace-specific clear preserves the counter baselines and FEC_PRE_BER_MAX
+  for other ASICs. The displayed last cached time records the most
+  recent clear operation in the shared cache.
+
+  This also saves separate system-side and line-side gearbox FEC baselines for
+  `show gearbox ... interfaces fec-stats` and `fec-histogram`, and resets
+  `FEC_PRE_BER_MAX` in GB_COUNTERS_DB for the selected ASICs. Cumulative hardware
+  and Redis counters continue counting. Display baselines are per user; the
+  running maximum reset affects all users. Gearbox baselines use the latest
+  published counters, so errors not yet published at clear time can appear
+  after the next polling update.
 
 - NOTE: Layer 3 interface counters can be cleared by the user with the following command:
 
@@ -7777,6 +7825,8 @@ VLAN interface names take the form of `vlan<vlan_id>`. E.g., VLAN 100 will be na
   ```
   admin@sonic:~$ sudo config interface vlan100 ip remove 10.11.12.13/24
   ```
+
+A VLAN cannot be left without an IPv4 address while it has legacy DHCPv4 servers (`VLAN` `dhcp_servers`), or without an IPv6 address while it has legacy DHCPv6 servers (`VLAN` `dhcpv6_servers`). Remove them first with `config vlan dhcp_relay del <vlan_id> <servers> --relay-type legacy`. The same check applies to `config interface vrf bind/unbind`, `config vrf del` and `config vnet del`, which remove all IP addresses of the affected VLANs. Servers in `DHCPV4_RELAY` and `DHCP_RELAY` do not block the removal. Removing the last IP address of a loopback interface that is not bound to a VRF also deletes the loopback interface, so it fails while a `DHCPV4_RELAY` entry uses it as `source_interface`.
 
 **config interface pfc priority <interface_name> <priority> (on | off)**
 
@@ -9536,6 +9586,8 @@ This sub-section explains how to create and delete loopback interfaces.
 This command is used to add or delete loopback interfaces.
 It is recommended to use loopback names in the format "Loopbackxxx", where "xxx" is number of 1 to 3 digits. Ex: "Loopback11".
 
+A loopback interface cannot be deleted while a `DHCPV4_RELAY` entry uses it as `source_interface`; the error names the command to run first. The same applies to the commands that delete it as a side effect: removing its last IP address while it is not bound to a VRF, `config interface vrf unbind`, and `config vrf del` or `config vnet del` for the VRF or VNET it is bound to.
+
 - Usage:
   ```
   config loopback (add | del) <loopback_name>
@@ -9607,6 +9659,8 @@ Note: vrf-name should always start with keyword "Vrf"
 **config vrf del <vrf-name>**
 
 This command deletes vrf with name vrf-name.
+
+A VRF cannot be deleted while a `DHCPV4_RELAY` entry uses it as `server_vrf`, or uses a loopback interface bound to it as `source_interface`. Deleting a VRF also removes the IP addresses of the VLANs bound to it, so it fails while such a VLAN has legacy DHCP servers (see `config interface ip remove`). The error names the command to run first.
 
 - Usage:
   ```
@@ -10313,6 +10367,7 @@ This command is used to add or remove mirroring sessions. Mirror session is iden
 This command supports configuring both SPAN/ERSPAN sessions.
 In SPAN user can configure mirroring of list of source ports/LAG to destination port in ingress/egress/both directions.
 In ERSPAN user can configure mirroring of list of source ports/LAG to a destination IP.
+The ERSPAN tunnel endpoints must be two IPv4 addresses or two IPv6 addresses. Specify host addresses without a prefix length or zone identifier.
 Both SPAN/ERSPAN support ACL based mirroring and can be used in ACL configurations.
 
 While adding a new ERSPAN session, users need to configure the following fields that are used while forwarding the mirrored packets.
@@ -10366,6 +10421,11 @@ These settings are stored in `PORT_MIRROR_SAMPLE`, separately from the ERSPAN ex
   root@T1-2:~#
   ```
 
+  Example with IPv6 tunnel endpoints:
+  ```
+  config mirror_session erspan add mrr_v6 2001:db8::1 2001:db8::2 8 64 0x8949
+  ```
+
 While adding a new SPAN session, users need to configure the following fields that are used while forwarding the mirrored packets.
 1) destination port,
 2) optional - List of source ports- List of source ports which can have both Ethernet and LAG ports.
@@ -10389,6 +10449,47 @@ While adding a new SPAN session, users need to configure the following fields th
   root@T1-2:~#
   ```
 
+**config mirror_session hwsflow**
+
+The ASIC builds and sends the sFlow datagrams of an HWSFLOW session. The session sets
+the collector, the sample rate and the truncate size. Bind source ports with
+`config mirror_session sample add`.
+
+- Usage:
+  ```
+  config mirror_session hwsflow add <session_name> <src_ip> <dst_ip> <dscp> <ttl> --sample_rate <N> [--truncate_size <bytes>] [--udp_src_port <port>] [--udp_dst_port <port>]
+  ```
+
+1) source IP address. It is also the agent address in the sFlow datagram.
+2) destination IP address of the collector.
+3) DSCP value of the datagrams.
+4) TTL value of the datagrams.
+5) Sample rate - Required. All bindings of the session sample one in every N packets. Valid range: 2..4294967295.
+6) optional - Truncate size in bytes. Valid range: 64..9216. Default: 128.
+7) optional - UDP source port of the datagrams. Default: 6343.
+8) optional - UDP destination port of the datagrams. Default: 6343.
+
+- Example:
+  ```
+  config mirror_session hwsflow add hws0 10.1.0.32 10.0.0.3 8 64 --sample_rate 1024 --truncate_size 128
+  config mirror_session sample add hws0 Ethernet0,PortChannel1001 rx
+  ```
+
+- An HWSFLOW session is not supported as an ACL mirror action.
+- HWSFLOW bindings and `SFLOW|global` cannot be configured together.
+- Where the ASIC samples at the PortChannel, bind the PortChannel and not its member ports.
+- To change the sample rate or the truncate size, remove the bindings and the session,
+  then add them again.
+
+`show mirror_session` lists HWSFLOW sessions in their own table when at least one exists:
+
+```text
+HWSFLOW Sessions
+Name    Status    SRC IP     DST IP      DSCP    TTL    UDP SRC Port    UDP DST Port    Sample Rate  Truncate Size    Monitor Port
+------  --------  ---------  --------  ------  -----  --------------  --------------  -------------  ---------------  --------------
+hws0    active    10.1.0.32  10.0.0.3       8     64            6343            6343           1024  128              Ethernet8
+```
+
 **config mirror_session sample**
 
 Create a destination-only ERSPAN export (no source port), then bind a front-panel
@@ -10404,24 +10505,26 @@ show mirror_session sample
 config mirror_session sample remove export1 Ethernet0 both
 ```
 
-While adding sampled ERSPAN bindings, users need to configure the following fields:
+While adding sampled bindings, users need to configure the following fields:
 
-1) Session name - An existing ERSPAN export session without source port configuration.
+1) Session name - An existing ERSPAN/HWSFLOW export session without source port configuration.
 2) Source port list - One or more front-panel Ethernet ports or PortChannels, separated by commas.
 3) Direction - Mirror session direction for the specified source ports. (Supported rx/tx/both)
-4) Sample rate - Required sampling rate shared by the specified sources. Valid range: 2..4294967295.
+4) Sample rate - Sampling rate shared by the specified sources. Valid range: 2..4294967295. Required for an ERSPAN session.
 5) optional - Truncate size in bytes. Valid range: 64..9216. When omitted, no truncation is requested.
 6) optional - Disabled. Create bindings with admin_state down instead of the CLI default up.
 
 - Usage:
   ```
-  config mirror_session sample add <session_name> <source-port-list> <direction> --sample_rate <N> [--truncate_size <bytes>] [--disabled]
+  config mirror_session sample add <session_name> <source-port-list> <direction> [--sample_rate <N>] [--truncate_size <bytes>] [--disabled]
   config mirror_session sample remove <session_name> <source-port-list> <direction>
   config mirror_session sample enable <session_name> <source-port-list> <direction>
   config mirror_session sample disable <session_name> <source-port-list> <direction>
   ```
 
-- `--sample_rate` is required, in range 2..4294967295. Zero and one are invalid.
+- `--sample_rate` is required for an ERSPAN session, in range 2..4294967295. Zero and one are invalid.
+- A binding on an HWSFLOW session takes neither `--sample_rate` nor `--truncate_size`.
+  `show mirror_session sample` reports the rate and the truncate size of its session.
 - All sources in `<source-port-list>` (for example, `Ethernet0,Ethernet4`) receive the same policy.
   Each source/direction is stored as a separate entry; a list is never stored in a key.
   Empty list elements, duplicate sources after alias resolution, and overlapping
@@ -10441,7 +10544,7 @@ While adding sampled ERSPAN bindings, users need to configure the following fiel
 - `both` creates separate `rx` and `tx` entries. Both are checked before writes;
   duplicate keys and overlapping PortChannel/member ownership are rejected.
 - PortChannels are stored as logical bindings, not expanded into member entries.
-- A binding must reference an existing ERSPAN session without a `src_port` field.
+- A binding must reference an existing ERSPAN or HWSFLOW session without a `src_port` field.
 - Removal checks references before deleting. `both` removes whichever matching
   directional entries exist, but rejects any mismatched reference without deletion.
   Every requested source must have at least one matching entry in the selected
@@ -10487,7 +10590,7 @@ While adding sampled ERSPAN bindings, users need to configure the following fiel
 `show mirror_session sample` reports configuration, one row per source/direction:
 
 ```text
-Sampled ERSPAN Bindings
+Sampled Mirror Bindings
 Source Port      Direction    Mirror Session    Admin State      Sample Rate  Truncate Size
 ---------------  -----------  ----------------  -------------  -------------  ---------------
 Ethernet0        rx           export1           up                      5000  128
@@ -11013,27 +11116,6 @@ This command displays a list of NTP peers known to the server as well as a summa
 
 This sub-section of commands is used to add or remove the configured NTP servers.
 
-These commands update CONFIG_DB. With the default validation mode and an active
-`hostcfgd` daemon after warm/fast boot finalization, `hostcfgd` applies the changes
-and restarts chrony asynchronously. If `hostcfgd` is inactive, such as before its
-delayed startup, or warm/fast boot is still in progress, the CLI restarts chrony
-synchronously and prints `Restarting chrony service...`. A failure to read the
-boot state produces a warning and uses the same synchronous fallback.
-
-`hostcfgd` can be active before it subscribes to configuration changes. The boot
-state check covers its wait for warm/fast boot, but is not an atomic subscription
-readiness check. If that wait times out before boot finalization, overlapping
-CLI and `hostcfgd` restarts remain possible until the boot flag clears.
-
-When YANG validation is enabled (`yang_config_validation=enable` in
-`DEVICE_METADATA|localhost`), GCU's `ntp_validator` restarts chrony synchronously;
-these commands do not add another direct restart. Overlapping GCU and `hostcfgd`
-restarts in that mode are not prevented by this change.
-
-Command completion does not confirm time synchronization; use `show ntp` to
-check synchronization. The examples below use the default validation mode with
-an active `hostcfgd` after boot finalization.
-
 **config ntp add**
 
 This command is used to add a NTP server IP address to the NTP server list.  Note that more that one NTP server IP address can be added in the device.
@@ -11077,6 +11159,8 @@ This section explains the orchagent runtime introspection commands.
 **show orchagent tasks**
 
 This command displays the per-Executor execution-time statistics that orchagent maintains internally. Each row corresponds to one orchagent task (an `Orch` subclass or named periodic). Rows are sorted by total run time descending; ties break by task name.
+
+Ordinary users can run this command without changing its syntax or output.
 
 Columns:
 
@@ -11237,7 +11321,7 @@ Default values are the following:
    - restoration time - 200ms
    - polling interval - 200ms
    - action - 'drop'
-   - pfc stat history - disable
+   - pfc stat history - disable (a port that already has a setting keeps it)
 
 Additionally if the number of ports the watchdog is enabled on exceeds 32, all times will be multiplied by roughly <num_ports\>/32. Only ports that PFC watchdog is actually configured on are counted, i.e. ports that have `pfc_enable` set in `PORT_QOS_MAP`; ports that are skipped because PFC is not enabled on them do not affect these times.
 
@@ -11559,6 +11643,124 @@ Note: the update will have the same effect if any of CPLD1/CPLD2/CPLD3/CPLD4 wil
 Go Back To [Beginning of the document](#) or [Beginning of this section](#platform-component-firmware)
 
 
+## Platform Security UEFI
+
+UEFI Secure Boot key management for PK, KEK, db, and dbx. Design: [SONiC HLD PR 1451](https://github.com/sonic-net/SONiC/pull/1451).
+
+The CLI is apply-only. AUTH2 and ESL files are built on the owner host (`openssl`, `cert-to-efi-sig-list`, `sign-efi-sig-list`). The switch never takes a private key and does not retry a firmware reject. Default backend is efitools (`efi-readvar` / `efi-updatevar`) plus efivarfs. A platform package may replace that backend.
+
+There is no `secureboot enable` / `disable`. Enforcement follows ownership claim and unclaim.
+
+### UEFI show commands
+
+**show platform security uefi status**
+
+Show `SetupMode` and `SecureBoot`.
+
+- Usage:
+  ```
+  show platform security uefi status
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ show platform security uefi status
+  SetupMode: 0 (User Mode)
+  SecureBoot: 1 (enforcing)
+  ```
+
+**show platform security uefi variables**
+
+Show PK, KEK, db, and/or dbx via `efi-readvar`. A named variable uses `efi-readvar -v`.
+
+- Usage:
+  ```
+  show platform security uefi variables [all|pk|kek|db|dbx]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ show platform security uefi variables pk
+  Variable PK, length 1234
+  PK: list 0, type X509
+  ```
+
+**show platform security uefi inspect**
+
+Dump AUTH2/ESL layout (EFI_TIME, PKCS#7, certificates or hashes). Does not apply the file. Empty ESL is the unclaim payload.
+
+- Usage:
+  ```
+  show platform security uefi inspect <file.auth|file.esl>
+  ```
+
+**show platform security uefi compare**
+
+Compare the current store to an AUTH2/ESL file. Does not apply the file.
+
+- Usage:
+  ```
+  show platform security uefi compare [pk|kek|db|dbx] <file.auth|file.esl>
+  ```
+
+**show platform security uefi health**
+
+Certificate hygiene warnings (Setup Mode leftover keys, expiry, db/dbx overlap). Firmware may still trust expired certificates.
+
+- Usage:
+  ```
+  show platform security uefi health
+  ```
+
+### UEFI config commands
+
+Writes need `sudo` / config privilege. `-y` skips the confirm prompt.
+
+**config platform security uefi enroll**
+
+Setup Mode enrollment. `kek` / `db` / `dbx` take an unsigned ESL (`efi-updatevar -e`). `pk` takes a self-signed AUTH2 (`efi-updatevar -f`) and is the ownership claim.
+
+- Usage:
+  ```
+  sudo config platform security uefi enroll [-y] [pk|kek|db|dbx] <file.esl|file.auth>
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config platform security uefi enroll -y kek KEK.esl
+  admin@sonic:~$ sudo config platform security uefi enroll -y pk PK.auth
+  ```
+
+**config platform security uefi append**
+
+User Mode AUTH2 append (`efi-updatevar -a`). The AUTH2 must be built with `sign-efi-sig-list -a`. Revoke is `append dbx`.
+
+- Usage:
+  ```
+  sudo config platform security uefi append [-y] [pk|kek|db|dbx] <file.auth>
+  ```
+
+**config platform security uefi update**
+
+User Mode AUTH2 replace (`efi-updatevar -f`). Certificates omitted from the ESL are removed. `update pk` with a new certificate stays in User Mode.
+
+- Usage:
+  ```
+  sudo config platform security uefi update [-y] [pk|kek|db|dbx] <file.auth>
+  ```
+
+**config platform security uefi unclaim**
+
+Empty-PK AUTH2; returns to Setup Mode. This is not `update pk` with a new certificate.
+
+- Usage:
+  ```
+  sudo config platform security uefi unclaim [-y] PK.empty.auth
+  ```
+
+Go Back To [Beginning of the document](#) or [Beginning of this section](#platform-security-uefi)
+
+
 ## Platform Specific Commands
 
 ### Mellanox Platform Specific Commands
@@ -11617,7 +11819,7 @@ Command takes two optional arguements given below.
 2) fallback - true/false. LACP fallback feature can be enabled / disabled.  When it is set to true, only one member port will be selected as active per portchannel during fallback mode. Refer https://github.com/sonic-net/SONiC/blob/master/doc/lag/LACP%20Fallback%20Feature%20for%20SONiC_v0.5.md for more details about fallback feature.
 3) fast-rate - true/false, default is false (slow). Option specifying the rate in which we'll ask our link partner to transmit LACPDU packets in 802.3ad mode. slow - request partner to transmit LACPDUs every 30 seconds, fast - request partner to transmit LACPDUs every 1 second. In slow mode 60-90 seconds needed to detect linkdown, in fast mode only 2-3 seconds.
 
-A port channel can be deleted only if it does not have any members or the members are already deleted. When a user tries to delete a port channel and the port channel still has one or more members that exist, the deletion of port channel is blocked.
+A port channel can be deleted only if it does not have any members or the members are already deleted. When a user tries to delete a port channel and the port channel still has one or more members that exist, the deletion of port channel is blocked. A port channel also cannot be deleted while a `DHCPV4_RELAY` entry uses it as `source_interface`; the error names the command to run first.
 
 - Usage:
   ```
@@ -14193,8 +14395,6 @@ Note that more that one syslog server can be added in the device.
 - Example:
   ```
   admin@sonic:~$ sudo config syslog add 2.2.2.2 --source 1.1.1.1 --port 514 --vrf default
-  Running command: systemctl reset-failed rsyslog-config
-  Running command: systemctl restart rsyslog-config
   ```
 
 **config syslog del**
@@ -14212,8 +14412,6 @@ This command is used to delete the configured syslog server.
 - Example:
   ```
   admin@sonic:~$ sudo config syslog del 2.2.2.2
-  Running command: systemctl reset-failed rsyslog-config
-  Running command: systemctl restart rsyslog-config
   ```
 
 **config syslog rate-limit-host**
@@ -14824,6 +15022,8 @@ This command is used to add or delete the vlan.
   admin@sonic:~$ sudo config vlan add 100
   ```
 
+A VLAN cannot be deleted while it has IP addresses, members or VXLAN mappings, while it has DHCP relay configuration in the `DHCPV4_RELAY` or `DHCP_RELAY` table, or while a `DHCPV4_RELAY` entry uses it as `source_interface`. Remove those first; the DHCP relay errors name the command to run, except for a `DHCP_RELAY` entry that has no servers. Legacy DHCP servers in the `VLAN` entry are deleted with the VLAN. The `--no_restart_dhcp_relay` option no longer has any effect: `config vlan del` used to delete the VLAN's `DHCP_RELAY` entry and restart the DHCP relay service, and now refuses instead, the same as for `DHCPV4_RELAY`.
+
 
 **config vlan add/del -m**
 This command is used to add or delete multiple vlans via single command.
@@ -15424,6 +15624,8 @@ Optional Parameters: peer_list, guid, scope, advertised_prefix, overlay_dmac, sr
 **config vnet del**
 
 This command deletes vnet with vnet-name and its associated binded interfaces and routes.
+
+A VNET cannot be deleted while a `DHCPV4_RELAY` entry uses a loopback interface bound to it as `source_interface`. Deleting a VNET also removes the IP addresses of the VLANs bound to it, so it fails while such a VLAN has legacy DHCP servers (see `config interface ip remove`). The error names the command to run first.
 
 - Usage:
   ```
