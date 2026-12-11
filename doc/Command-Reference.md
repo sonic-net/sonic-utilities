@@ -43,6 +43,7 @@
 * [BGP](#bgp)
   * [BGP show commands](#bgp-show-commands)
   * [BGP config commands](#bgp-config-commands)
+* [Chassis system LAG consistency](#chassis-system-lag-consistency)
 * [Console](#console)
   * [Console show commands](#console-show-commands)
   * [Console config commands](#console-config-commands)
@@ -303,6 +304,7 @@
 
 | Version | Modification Date | Details |
 | --- | --- | --- |
+| v14 | Dec-11-2026 | Add Chassis System Lag consistency check commands |
 | v13 | Nov-12-2026 | Add platform security UEFI show and config commands |
 | v12 | Jul-16-2026 | Add console mirror commands |
 | v11 | May-13-2026 | Add multi-ASIC namespace support for `config vrf` and `sonic-clear flowcnt-trap` |
@@ -18348,4 +18350,23 @@ CIR......................... 200
 Yellow Action............... forward
 Green Action................ forward
 Red Action.................. drop
+```
+
+## Chassis system LAG consistency
+
+VOQ chassis linecards only. Compares chassis_db system LAG tables with `ASIC_DB`
+on each ASIC namespace.
+
+**show chassis system-lag-consistency**
+
+- Default: check `SYSTEM_LAG_ID_TABLE` consistency only.
+- `--check-lag-members`: also check `SYSTEM_LAG_MEMBER_TABLE` consistency.
+- `-j` / `--json`: JSON output.
+- Exit 0 for `ok` (consistent) and `not_applicable` (device not using chassis_db);
+  exit 1 for `inconsistent` and `error` (consistency could not be determined).
+
+```
+show chassis system-lag-consistency
+show chassis system-lag-consistency --check-lag-members
+show chassis system-lag-consistency -j
 ```
