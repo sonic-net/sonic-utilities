@@ -56,7 +56,7 @@ def copy_database(source, target):
             break
 
 
-def centralize_to_target_db(target_dbname, namespace):
+def centralize_to_target_db(target_dbname, namespace, check=False):
     if multi_asic.is_multi_asic():
         SonicDBConfig.initializeGlobalConfig()
     key = SonicDBKey(namespace)
@@ -77,11 +77,18 @@ def centralize_to_target_db(target_dbname, namespace):
 
         source = redis.Redis(connection_pool=connection_pool(unix_socket_path=dbsocket, db=dbid))
         target = redis.Redis(connection_pool=connection_pool(unix_socket_path=target_dbsocket, db=dbid, authenticate=True))
-        copy_database(source, target)
+        if check:
+            source.ping()
+            target.ping()
+        else:
+            copy_database(source, target)
 
     #SAVE rdb file
     target = redis.Redis(connection_pool=connection_pool(unix_socket_path=target_dbsocket, authenticate=True))
-    target.save()
+    if check:
+        target.ping()
+    else:
+        target.save()
 
 def main():
     parser = argparse.ArgumentParser(description='centralize all db data into one db instances',
@@ -92,12 +99,14 @@ Example : centralize_database APPL_DB
 """)
     parser.add_argument('target_db', type=str, help='move all db data into the instance where target db locates')
     parser.add_argument('-n', '--namespace', default=multi_asic.DEFAULT_NAMESPACE, type=str, help='namespace to use')
+    parser.add_argument('--check', action='store_true', help='verify Redis connections without copying or saving')
     args = parser.parse_args()
 
     if args.target_db:
         try:
-            centralize_to_target_db(args.target_db, args.namespace)
-            print(SonicDBConfig.getDbInst(args.target_db, SonicDBKey(args.namespace)))
+            centralize_to_target_db(args.target_db, args.namespace, check=args.check)
+            if not args.check:
+                print(SonicDBConfig.getDbInst(args.target_db, SonicDBKey(args.namespace)))
         except Exception as ex:
             template = "An exception of type {0} occurred. Arguments:\n{1!r}"
             message = template.format(type(ex).__name__, ex.args)

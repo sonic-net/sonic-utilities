@@ -111,7 +111,8 @@ function debug()
 # Exports the NETNS and DEV environment variables to the command.
 #
 # Arguments:
-#   $1  scope: Set to "all" to run both once globally and per ASIC; otherwise, runs only per ASIC.
+#   $1  scope: "all" and "all-status" run globally and per ASIC; otherwise, runs only per ASIC.
+#              "all-status" waits for all commands and reports failures without changing ASIC_LIST.
 #   $@  cmd:  The command (with arguments) to execute.
 #
 # Behavior:
@@ -127,6 +128,7 @@ function execute_in_namespaces()
     local -r cmd="$@"
     if [[ $NUM_ASIC -gt 1 ]]; then
         local -A pid_map
+        local result=0
 
         # Spawn a background process for each ASIC
         for dev in ${ASIC_LIST[@]}; do
@@ -135,14 +137,16 @@ function execute_in_namespaces()
             pid_map[$pid]=$dev
         done
 
-        # If scope is "all" spawn a background process for the global namespace as well
-        if [[ $scope == "all" ]]; then
+        # Run the command in the global namespace if requested.
+        if [[ $scope == "all" || $scope == "all-status" ]]; then
             ( $cmd ) &
             pid=$!
             wait "$pid" && rc=0 || rc=$?
             if [[ $rc -ne 0 ]]; then
                 error "Command $cmd failed returned $rc in global namespace"
-                if [[ $FORCE == "no" ]]; then
+                if [[ $scope == "all-status" ]]; then
+                    result=$rc
+                elif [[ $FORCE == "no" ]]; then
                     exit $rc
                 fi
             fi
@@ -153,10 +157,11 @@ function execute_in_namespaces()
         for pid in $pid_list; do
             dev=${pid_map[$pid]}
             wait "$pid" && rc=0 || rc=$?
-            # If the command failed, remove the ASIC from the list
             if [[ $rc -ne 0 ]]; then
                 error "Command $cmd failed for asic$dev returned $rc"
-                if [[ $FORCE == "no" ]]; then
+                if [[ $scope == "all-status" ]]; then
+                    result=$rc
+                elif [[ $FORCE == "no" ]]; then
                     exit $rc
                 else
                     debug "Force disabling fast/warm-reboot for asic$dev"
@@ -168,6 +173,7 @@ function execute_in_namespaces()
                 fi
             fi
         done
+        return "$result"
     else
         ( $cmd )
     fi
@@ -478,9 +484,26 @@ function wait_for_pre_shutdown_complete_or_fail()
     fi
 }
 
+function remove_database_backup()
+{
+    rm -f -- "$WARM_DIR$DEV/$REDIS_FILE" || {
+        error "Could not remove Redis dump from $WARM_DIR$DEV"
+        return 1
+    }
+}
+
+function check_database_backup()
+{
+    timeout 30s centralize_database APPL_DB --namespace "$NETNS" --check || {
+        error "Redis backup connection check failed (exit $?)"
+        return 1
+    }
+}
+
 function backup_database()
 {
     debug "Backing up database ..."
+    remove_database_backup || return 1
 
     if [[ "$REBOOT_TYPE" = "fastfast-reboot" || "$REBOOT_TYPE" = "express-reboot" || "$REBOOT_TYPE" = "fast-reboot" ]]; then
         # Advanced reboot: dump state to host disk
@@ -496,7 +519,10 @@ function backup_database()
 
     # Dump redis content to a file 'dump.rdb' in warmboot directory
     local -r warm_dir="$WARM_DIR$DEV"
-    mkdir -p $warm_dir
+    mkdir -p -- "$warm_dir" || {
+        error "Could not create Redis dump directory $warm_dir"
+        return 1
+    }
     # Delete keys in stateDB except FDB_TABLE|*, MIRROR_SESSION_TABLE|*, WARM_RESTART_ENABLE_TABLE|*, FG_ROUTE_TABLE|*
     sonic-db-cli -n "$NETNS" STATE_DB eval "
         for _, k in ipairs(redis.call('keys', '*')) do
@@ -524,14 +550,35 @@ function backup_database()
         end
     " 0 > /dev/null
 
-    target_db_inst=`centralize_database APPL_DB --namespace "$NETNS"`
-
-    # Dump redis content to a file 'dump.rdb' in warmboot directory
-    docker cp database$DEV:/var/lib/$target_db_inst/$REDIS_FILE $warm_dir
-    STATE=$(timeout 5s docker exec database$DEV rm /var/lib/$target_db_inst/$REDIS_FILE; if [[ $? == 124 ]]; then echo "timed out"; fi)
-    if [[ x"${STATE}" == x"timed out" ]]; then
-        error "Timed out during attempting to remove Redis dump file from database container"
+    local target_db_inst
+    target_db_inst=$(centralize_database APPL_DB --namespace "$NETNS") || {
+        error "Could not centralize Redis databases (exit $?)"
+        return 1
+    }
+    if [[ ! $target_db_inst =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]]; then
+        error "Centralize database did not return a valid Redis instance name"
+        return 1
     fi
+
+    local -r container_dump="/var/lib/$target_db_inst/$REDIS_FILE"
+    local staging_dir
+    staging_dir=$(mktemp -d -- "$warm_dir/.redis-backup.XXXXXX") || {
+        error "Could not stage the Redis dump in $warm_dir"
+        return 1
+    }
+    if ! docker cp "database$DEV:$container_dump" "$staging_dir/$REDIS_FILE" ||
+       [[ ! -f "$staging_dir/$REDIS_FILE" || ! -s "$staging_dir/$REDIS_FILE" ]] ||
+       ! mv -fT -- "$staging_dir/$REDIS_FILE" "$warm_dir/$REDIS_FILE"; then
+        error "Could not install the Redis dump in $warm_dir"
+        rm -f -- "$staging_dir/$REDIS_FILE"
+        rmdir -- "$staging_dir"
+        return 1
+    fi
+    rmdir -- "$staging_dir"
+
+    timeout 5s docker exec "database$DEV" rm -- "$container_dump" ||
+        error "Could not remove the Redis dump from the database container (exit $?)"
+    return 0
 }
 
 function check_mirror_session_acls()
@@ -993,6 +1040,12 @@ fi
 
 check_conflict_boot_in_fw_update
 
+# Verify the writer connection before changing the fast/warm reboot flags.
+if ! execute_in_namespaces all-status check_database_backup; then
+    error "Redis database backup precheck failed. Aborting ${REBOOT_TYPE} before shutdown."
+    exit "$EXIT_DB_INTEGRITY_FAILURE"
+fi
+
 function enable_fast_boot()
 {
     sonic-db-cli -n "$NETNS" STATE_DB HSET "FAST_RESTART_ENABLE_TABLE|system" "enable" "true" &>/dev/null || /bin/true
@@ -1292,7 +1345,12 @@ for service in ${SERVICES_TO_STOP}; do
     fi
 done
 
-execute_in_namespaces all backup_database
+if ! execute_in_namespaces all-status backup_database; then
+    # Services have already stopped. Continue reboot and discard the incomplete set of dumps.
+    error "Redis database backup failed after shutdown. Proceeding with ${REBOOT_TYPE} without a complete database backup."
+    execute_in_namespaces all-status remove_database_backup ||
+        error "Could not remove all Redis dumps from the failed backup"
+fi
 
 # Stop the docker container engine. Otherwise we will have a broken docker storage
 systemctl stop docker.service || debug "Ignore stopping docker service error $?"

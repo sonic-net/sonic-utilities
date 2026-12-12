@@ -9,6 +9,88 @@ from pathlib import Path
 FAST_REBOOT = Path(__file__).parents[1] / "scripts" / "fast-reboot"
 
 
+@pytest.mark.parametrize("failure, message", [
+    ("", ""),
+    ("centralize", "Could not centralize Redis databases"),
+    ("instance", "did not return a valid Redis instance name"),
+    ("copy", "Could not install the Redis dump"),
+    ("empty", "Could not install the Redis dump"),
+    ("cleanup", "Could not remove the Redis dump from the database container"),
+])
+def test_backup_database_publishes_only_a_complete_dump(tmp_path, failure, message):
+    warm_dir = tmp_path / "warmboot1"
+    warm_dir.mkdir()
+    dump = warm_dir / "dump.rdb"
+    dump.write_text("old snapshot")
+    script = '''
+set +e
+source <(sed -n '/^function remove_database_backup()/,/^}/p; /^function backup_database()/,/^}/p' "$1")
+debug() { :; }
+error() { printf '%s\\n' "$*" >&2; }
+sonic-db-cli() { :; }
+centralize_database() {
+    case "$FAILURE" in
+        centralize) return 1 ;;
+        instance) printf '../invalid\\n' ;;
+        *) printf 'redis\\n' ;;
+    esac
+}
+docker() {
+    [[ "$1" == cp && "$2" == database1:/var/lib/redis/dump.rdb ]] || return 2
+    if [[ "$FAILURE" == empty ]]; then
+        : > "$3"
+    else
+        printf 'new snapshot' > "$3"
+    fi
+    [[ "$FAILURE" != copy ]]
+}
+timeout() { [[ "$FAILURE" != cleanup ]]; }
+backup_database
+'''
+    env = dict(os.environ, FAILURE=failure, REBOOT_TYPE="fast-reboot", DEV="1",
+               NETNS="asic1", WARM_DIR=str(tmp_path / "warmboot"), REDIS_FILE="dump.rdb")
+    result = subprocess.run(["bash", "-c", script, "bash", str(FAST_REBOOT)],
+                            env=env, capture_output=True, text=True)
+
+    if failure in ("", "cleanup"):
+        assert result.returncode == 0
+        assert dump.read_text() == "new snapshot"
+    else:
+        assert result.returncode == 1
+        assert not dump.exists()
+    assert message in result.stderr
+    assert not list(warm_dir.glob(".redis-backup.*"))
+
+
+@pytest.mark.parametrize("failing_namespace", ["global", "asic1"])
+def test_execute_in_namespaces_collects_backup_failures(tmp_path, failing_namespace):
+    command_log = tmp_path / "namespaces"
+    script = '''
+set +e
+source <(sed -n '/^function execute_in_namespaces()/,/^}/p' "$1")
+NUM_ASIC=2
+ASIC_LIST=(0 1)
+FORCE=yes
+error() { printf '%s\\n' "$*" >&2; }
+backup() {
+    printf '%s\\n' "${NETNS:-global}" >> "$COMMAND_LOG"
+    [[ "${NETNS:-global}" != "$FAILING_NAMESPACE" ]]
+}
+execute_in_namespaces all-status backup
+status=$?
+printf '%s\\n' "${ASIC_LIST[*]}"
+exit "$status"
+'''
+    env = dict(os.environ, COMMAND_LOG=str(command_log), FAILING_NAMESPACE=failing_namespace)
+    result = subprocess.run(["bash", "-c", script, "bash", str(FAST_REBOOT)],
+                            env=env, capture_output=True, text=True)
+
+    assert result.returncode == 1
+    assert result.stdout.strip() == "0 1"
+    assert failing_namespace in result.stderr
+    assert sorted(command_log.read_text().splitlines()) == ["asic0", "asic1", "global"]
+
+
 def run_cpa_tunnel_check(tmp_path, tunnel_type="", tunnel_term_type=""):
     command_log = tmp_path / "commands.log"
     script = f'''

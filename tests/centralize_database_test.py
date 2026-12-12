@@ -64,7 +64,8 @@ def test_copy_database_scans_until_cursor_is_zero():
     target.pipeline.assert_not_called()
 
 
-def test_centralize_to_target_db_copies_remote_socket_and_saves():
+@pytest.mark.parametrize('check', [False, True], ids=['copy-and-save', 'check-connections'])
+def test_centralize_to_target_db_uses_configured_sockets(check):
     key = mock.sentinel.key
     source = mock.Mock()
     copy_target = mock.Mock()
@@ -99,7 +100,7 @@ def test_centralize_to_target_db_copies_remote_socket_and_saves():
         centralize_database, 'connection_pool',
         side_effect=[mock.sentinel.source_pool, mock.sentinel.target_pool, mock.sentinel.save_pool]
     ) as pools:
-        centralize_database.centralize_to_target_db('APPL_DB', 'asic0')
+        centralize_database.centralize_to_target_db('APPL_DB', 'asic0', check=check)
 
     initialize_global.assert_called_once_with()
     assert pools.call_args_list == [
@@ -112,8 +113,15 @@ def test_centralize_to_target_db_copies_remote_socket_and_saves():
         mock.call(connection_pool=mock.sentinel.target_pool),
         mock.call(connection_pool=mock.sentinel.save_pool),
     ]
-    copy_database.assert_called_once_with(source, copy_target)
-    save_target.save.assert_called_once_with()
+    if check:
+        source.ping.assert_called_once_with()
+        copy_target.ping.assert_called_once_with()
+        save_target.ping.assert_called_once_with()
+        copy_database.assert_not_called()
+        save_target.save.assert_not_called()
+    else:
+        copy_database.assert_called_once_with(source, copy_target)
+        save_target.save.assert_called_once_with()
 
 
 def test_centralize_to_target_db_rejects_missing_target_socket():
