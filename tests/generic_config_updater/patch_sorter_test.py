@@ -3817,12 +3817,17 @@ class TestPatchSorter(unittest.TestCase):
         #         "desc":"<brief explanation of the test case>",
         #         "current_config":<the running config to be modified>,
         #         "patch":<the JsonPatch to apply>,
-        #         "expected_changes":[<list of expected changes after sorting>]
+        #         "expected_changes":[<list of expected changes after sorting>],
+        #         "expected_changes_alternatives":[<optional: other lists the sorter may return>]
         #     },
         #     .
         #     .
         #     .
         # }
+        #
+        # The sorter's order among independent tables follows the YANG models' backlink and
+        # `must` counts, so a model change can reorder such steps without either order being
+        # wrong. A case records each order it accepts.
         data = Files.PATCH_SORTER_TEST_SUCCESS
         for test_case_name in data:
             with self.subTest(name=test_case_name):
@@ -3834,6 +3839,9 @@ class TestPatchSorter(unittest.TestCase):
         expected_changes = []
         for item in data["expected_changes"]:
             expected_changes.append(JsonChange(jsonpatch.JsonPatch(item)))
+        alternatives = []
+        for changes in data.get("expected_changes_alternatives", []):
+            alternatives.append([JsonChange(jsonpatch.JsonPatch(item)) for item in changes])
 
         sorter = self.create_patch_sorter(current_config)
 
@@ -3841,6 +3849,9 @@ class TestPatchSorter(unittest.TestCase):
         actual_changes = sorter.sort(patch, trace_io=trace_io)
         trace = trace_io.getvalue()
         trace_io.close()
+
+        if actual_changes in alternatives:
+            return
 
         if expected_changes != actual_changes:
             print(f"{test_case_name} failed, trace: \n{trace}", file=sys.stderr)
