@@ -11,6 +11,7 @@ import jsonpatch
 import sys
 import unittest
 import ipaddress
+import types
 
 from datetime import timezone
 from unittest import mock
@@ -434,6 +435,44 @@ class TestHelper(object):
 class TestConfig(object):
     def setup_method(self):
         print("SETUP")
+
+    def test_config_registers_cisco_platform_plugin(self):
+        @click.command()
+        def cisco_test_noop():
+            pass
+
+        cisco_command = click.Command("cisco")
+        sonic_platform_module = types.ModuleType("sonic_platform")
+        sonic_platform_cli_module = types.ModuleType("sonic_platform.cli")
+        sonic_platform_cisco_module = types.ModuleType("sonic_platform.cli.cisco")
+        sonic_platform_cisco_module.cisco = cisco_command
+        original_platform_commands = config.platform.commands.copy()
+
+        try:
+            config.config.add_command(cisco_test_noop, "cisco-test-noop")
+            with mock.patch.dict(sys.modules, {
+                    "sonic_platform": sonic_platform_module,
+                    "sonic_platform.cli": sonic_platform_cli_module,
+                    "sonic_platform.cli.cisco": sonic_platform_cisco_module
+                    }), \
+                    mock.patch(
+                        'sonic_py_common.device_info.get_sonic_version_info',
+                        return_value={'asic_type': 'cisco'}
+                    ), \
+                    mock.patch('config.main.load_db_config') as mock_load_db_config, \
+                    mock.patch('config.main.os.geteuid', return_value=0), \
+                    mock.patch('config.main.Db') as mock_db:
+                runner = CliRunner()
+                result = runner.invoke(config.config, ["cisco-test-noop"])
+
+            assert result.exit_code == 0
+            assert config.platform.commands["cisco"] is cisco_command
+            mock_load_db_config.assert_called_once()
+            mock_db.assert_called_once()
+        finally:
+            config.config.commands.pop("cisco-test-noop", None)
+            config.platform.commands.clear()
+            config.platform.commands.update(original_platform_commands)
 
     @patch('config.main.subprocess.check_call')
     def test_platform_fw_install(self, mock_check_call):
@@ -3753,7 +3792,8 @@ class TestConfigLoopback(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code != 0
-        assert "Error: Interface 'Loopback1' is in use by Vlan100" in result.output
+        assert "Error: Interface 'Loopback1' is in use by Vlan100, remove it first: " \
+               "config dhcpv4_relay del Vlan100 --source-interface" in result.output
 
         db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan200", None)
 
@@ -3793,21 +3833,20 @@ class TestConfigNtp(object):
         import config.main
         importlib.reload(config.main)
 
-    @patch('utilities_common.cli.run_command')
-    def test_add_ntp_server(self, mock_run_command):
+    @pytest.mark.parametrize("address", ["10.10.10.4", "2001:db8::4"])
+    def test_add_ntp_server(self, address):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
         obj = {'db': db.cfgdb}
 
-        result = runner.invoke(config.config.commands["ntp"], ["add", "10.10.10.4"], obj=obj)
+        result = runner.invoke(config.config.commands["ntp"], ["add", address], obj=obj)
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
-        mock_run_command.assert_called_once_with(['systemctl', 'restart', 'chrony'], display_cmd=False)
+        assert db.cfgdb.get_table("NTP_SERVER")[address] == {}
 
-    @patch('utilities_common.cli.run_command')
-    def test_add_ntp_server_version_3(self, mock_run_command):
+    def test_add_ntp_server_version_3(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3817,10 +3856,9 @@ class TestConfigNtp(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
-        mock_run_command.assert_called_once_with(['systemctl', 'restart', 'chrony'], display_cmd=False)
+        assert db.cfgdb.get_entry("NTP_SERVER", "10.10.10.4") == {"version": "3"}
 
-    @patch('utilities_common.cli.run_command')
-    def test_add_ntp_server_with_iburst(self, mock_run_command):
+    def test_add_ntp_server_with_iburst(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3830,10 +3868,9 @@ class TestConfigNtp(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
-        mock_run_command.assert_called_once_with(['systemctl', 'restart', 'chrony'], display_cmd=False)
+        assert db.cfgdb.get_entry("NTP_SERVER", "10.10.10.4") == {"iburst": "on"}
 
-    @patch('utilities_common.cli.run_command')
-    def test_add_ntp_server_with_server_association(self, mock_run_command):
+    def test_add_ntp_server_with_server_association(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3844,10 +3881,9 @@ class TestConfigNtp(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
-        mock_run_command.assert_called_once_with(['systemctl', 'restart', 'chrony'], display_cmd=False)
+        assert db.cfgdb.get_table("NTP_SERVER")["10.10.10.4"] == {}
 
-    @patch('utilities_common.cli.run_command')
-    def test_add_ntp_server_with_pool_association(self, mock_run_command):
+    def test_add_ntp_server_with_pool_association(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3858,7 +3894,7 @@ class TestConfigNtp(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
-        mock_run_command.assert_called_once_with(['systemctl', 'restart', 'chrony'], display_cmd=False)
+        assert db.cfgdb.get_table("NTP_SERVER")["pool.ntp.org"] == {"association_type": "pool"}
 
     @patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry",
            mock.Mock(side_effect=ValueError))
@@ -3885,8 +3921,7 @@ class TestConfigNtp(object):
         print(result.output)
         assert "Invalid IP address" in result.output
 
-    @patch('utilities_common.cli.run_command')
-    def test_add_ntp_server_twice(self, mock_run_command):
+    def test_add_ntp_server_twice(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3899,10 +3934,8 @@ class TestConfigNtp(object):
         print(result.output)
         assert result.exit_code == 0
         assert "is already configured" in result.output
-        mock_run_command.assert_not_called()
 
-    @patch('utilities_common.cli.run_command')
-    def test_del_ntp_server(self, mock_run_command):
+    def test_del_ntp_server(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3914,10 +3947,9 @@ class TestConfigNtp(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
-        mock_run_command.assert_called_once_with(['systemctl', 'restart', 'chrony'], display_cmd=False)
+        assert "10.10.10.4" not in db.cfgdb.get_table("NTP_SERVER")
 
-    @patch('utilities_common.cli.run_command')
-    def test_del_pool_ntp_server(self, mock_run_command):
+    def test_del_pool_ntp_server(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3929,10 +3961,9 @@ class TestConfigNtp(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
-        mock_run_command.assert_called_once_with(['systemctl', 'restart', 'chrony'], display_cmd=False)
+        assert "pool.ntp.org" not in db.cfgdb.get_table("NTP_SERVER")
 
-    @patch('utilities_common.cli.run_command')
-    def test_del_ntp_server_not_configured(self, mock_run_command):
+    def test_del_ntp_server_not_configured(self):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
         db = Db()
@@ -3943,7 +3974,6 @@ class TestConfigNtp(object):
         print(result.output)
         assert result.exit_code != 0
         assert "not configured" in result.output
-        mock_run_command.assert_not_called()
 
     @patch("config.main.ConfigDBConnector.get_table", mock.Mock(return_value="10.10.10.10"))
     @patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry", mock.Mock(side_effect=JsonPatchConflict))
@@ -3958,6 +3988,21 @@ class TestConfigNtp(object):
         print(result.exit_code)
         print(result.output)
         assert "Invalid ConfigDB. Error" in result.output
+
+    @pytest.mark.parametrize("operation", ["add", "del"])
+    @patch("validated_config_db_connector.device_info.is_yang_config_validation_enabled", mock.Mock(return_value=True))
+    @patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry")
+    def test_ntp_server_yang_validation(self, mock_set_entry, operation):
+        config.ADHOC_VALIDATION = False
+        runner = CliRunner()
+        db = Db()
+        if operation == "del":
+            db.cfgdb.set_entry("NTP_SERVER", "10.10.10.4", {})
+
+        result = runner.invoke(config.config.commands["ntp"], [operation, "10.10.10.4"], obj={'db': db.cfgdb})
+
+        assert result.exit_code == 0
+        mock_set_entry.assert_called_once_with("NTP_SERVER", "10.10.10.4", {} if operation == "add" else None)
 
     @classmethod
     def teardown_class(cls):

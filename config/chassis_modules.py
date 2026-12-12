@@ -11,6 +11,7 @@ from datetime import timedelta
 
 TIMEOUT_SECS = 10
 TRANSITION_TIMEOUT = timedelta(seconds=240)  # 4 minutes
+SERVICE_STOP_TIMEOUT_SECS = 60
 
 
 class StateDBHelper:
@@ -34,6 +35,7 @@ class StateDBHelper:
         client = self.db.get_redis_client("STATE_DB")
         return client.hdel(redis_key, field)
 
+
 #
 # 'chassis_modules' group ('config chassis_modules ...')
 #
@@ -41,6 +43,7 @@ class StateDBHelper:
 def chassis():
     """Configure chassis commands group"""
     pass
+
 
 @chassis.group()
 def modules():
@@ -54,6 +57,7 @@ def ensure_statedb_connected(db):
         chassisdb.connect("STATE_DB")
         db.statedb = StateDBHelper(chassisdb)
 
+
 def get_config_module_state(db, chassis_module_name):
     config_db = db.cfgdb
     fvs = config_db.get_entry('CHASSIS_MODULE', chassis_module_name)
@@ -66,6 +70,7 @@ def get_config_module_state(db, chassis_module_name):
         # On BMC, SWITCH-HOST default is 'down' to keep it powered off on boot
         return 'down'
     return 'up'
+
 
 #
 # Name: check_config_module_state_with_timeout
@@ -84,13 +89,83 @@ def check_config_module_state_with_timeout(ctx, db, chassis_module_name, state):
 
 def get_asic_list_from_db(chassisdb, chassis_module_name):
     asic_list = []
-    asics_keys_list = chassisdb.keys("CHASSIS_STATE_DB", "CHASSIS_FABRIC_ASIC_TABLE*")
+    asics_keys_list = chassisdb.keys("CHASSIS_STATE_DB", "CHASSIS_FABRIC_ASIC_TABLE*") or []
     for asic_key in asics_keys_list:
         name = chassisdb.get("CHASSIS_STATE_DB", asic_key, "name")
         if name == chassis_module_name:
             asic_id = int(re.search(r"(\d+)$", asic_key).group())
             asic_list.append(asic_id)
     return asic_list
+
+
+# chassisd ModuleUpdater._get_module_info publishes this field name.
+CHASSIS_MODULE_SHUTDOWN_ALLOWED_FIELD = 'shutdown_allowed'
+
+
+def get_shutdown_allowed_from_db(db, chassis_module_name):
+    """Read shutdown_allowed before shutdown starts.
+
+    module_db_update stores _get_module_info in STATE_DB CHASSIS_MODULE_TABLE.
+    This check runs before fabric_module_set_admin_status, so it opens that
+    database itself.
+    """
+    statedb = db.db
+    statedb.connect("STATE_DB")
+    key = "CHASSIS_MODULE_TABLE|" + chassis_module_name
+    return statedb.get("STATE_DB", key, CHASSIS_MODULE_SHUTDOWN_ALLOWED_FIELD)
+
+
+def wait_for_service_inactive(service, timeout_secs=SERVICE_STOP_TIMEOUT_SECS):
+    """Poll systemd until <service> is no longer active. Returns False on timeout."""
+    deadline = time.time() + timeout_secs
+    while True:
+        if subprocess.call(["systemctl", "is-active", "--quiet", service]) != 0:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(1)
+
+
+def wait_for_container_stopped(container, timeout_secs=SERVICE_STOP_TIMEOUT_SECS):
+    """Poll docker until <container> is no longer running. Returns False on timeout."""
+    deadline = time.time() + timeout_secs
+    while True:
+        try:
+            result = subprocess.run(
+                ["docker", "inspect", "-f", "{{.State.Running}}", container],
+                capture_output=True, text=True, check=False)
+        except OSError:
+            return True
+        if result.returncode != 0 or result.stdout.strip() != "true":
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(1)
+
+
+def fabric_module_stop_asics(db, chassis_module_name):
+    """Stop swss/syncd for the card's ASICs. Returns False if any is still running."""
+    chassisdb = db.db
+    chassisdb.connect("CHASSIS_STATE_DB")
+    asic_list = get_asic_list_from_db(chassisdb, chassis_module_name)
+
+    for asic in asic_list:
+        click.echo("Stop swss@{} and peer services".format(asic))
+        clicommon.run_command(['sudo', 'systemctl', 'stop', 'swss@{}.service'.format(asic)])
+        # swss.sh does not stop syncd on warm/fast boot
+        clicommon.run_command(['sudo', 'systemctl', 'stop', 'syncd@{}.service'.format(asic)])
+
+    for asic in asic_list:
+        for service in ('swss@{}.service'.format(asic), 'syncd@{}.service'.format(asic)):
+            if not wait_for_service_inactive(service):
+                click.echo("Stop {} failed".format(service))
+                return False
+        for container in ('swss{}'.format(asic), 'syncd{}'.format(asic)):
+            if not wait_for_container_stopped(container):
+                click.echo("Container {} is still running".format(container))
+                return False
+
+    return True
 
 
 #
@@ -105,17 +180,7 @@ def fabric_module_set_admin_status(db, chassis_module_name, state):
         return
 
     if state == "down":
-        for asic in asic_list:
-            click.echo("Stop swss@{} and peer services".format(asic))
-            clicommon.run_command(['sudo', 'systemctl', 'stop', 'swss@{}.service'.format(asic)])
-
-        is_active = subprocess.call(["systemctl", "is-active", "--quiet", "swss@{}.service".format(asic)])
-
-        if is_active == 0:  # zero active,  non-zero, inactive
-            click.echo("Stop swss@{} and peer services failed".format(asic))
-            return
-
-        click.echo("Delete related CAHSSIS_FABRIC_ASIC_TABLE entries")
+        click.echo("Delete related CHASSIS_FABRIC_ASIC_TABLE entries")
 
         for asic in asic_list:
             chassisdb.delete("CHASSIS_STATE_DB", "CHASSIS_FABRIC_ASIC_TABLE|asic" + str(asic))
@@ -131,6 +196,7 @@ def fabric_module_set_admin_status(db, chassis_module_name, state):
         for asic in asic_list:
             click.echo("Start swss@{} and peer services".format(asic))
             clicommon.run_command(['sudo', 'systemctl', 'start', 'swss@{}.service'.format(asic)])
+
 
 #
 # 'shutdown' subcommand ('config chassis_modules shutdown ...')
@@ -154,9 +220,21 @@ def shutdown_chassis_module(db, chassis_module_name):
         allowed_prefixes_str = "', '".join(allowed_prefixes)
         ctx.fail(f"'module_name' has to begin with '{allowed_prefixes_str}'")
 
+    shutdown_allowed = get_shutdown_allowed_from_db(db, chassis_module_name)
+    if shutdown_allowed is None or str(shutdown_allowed).lower() != 'true':
+        click.echo(f"Shutdown is not allowed for module {chassis_module_name}")
+        return
+
     if get_config_module_state(db, chassis_module_name) == 'down':
         click.echo(f"Module {chassis_module_name} is already in down state")
         return
+
+    # chassisd powers the card off when admin_status 'down' is written, and
+    # re-adds the ASIC table entries until then. So stop the ASIC services
+    # before the write and restart them only after it.
+    if chassis_module_name.startswith("FABRIC-CARD"):
+        if not fabric_module_stop_asics(db, chassis_module_name):
+            ctx.fail(f"Failed to stop ASIC services for {chassis_module_name}; module left up")
 
     if is_smartswitch():
         module_helper = ModuleHelper()
@@ -181,6 +259,7 @@ def shutdown_chassis_module(db, chassis_module_name):
         if not check_config_module_state_with_timeout(ctx, db, chassis_module_name, 'down'):
             fabric_module_set_admin_status(db, chassis_module_name, 'down')
 
+
 #
 # 'startup' subcommand ('config chassis_modules startup ...')
 #
@@ -202,6 +281,11 @@ def startup_chassis_module(db, chassis_module_name):
     if not chassis_module_name.startswith(allowed_prefixes):
         allowed_prefixes_str = "', '".join(allowed_prefixes)
         ctx.fail(f"'module_name' has to begin with '{allowed_prefixes_str}'")
+        return
+
+    shutdown_allowed = get_shutdown_allowed_from_db(db, chassis_module_name)
+    if shutdown_allowed is None or str(shutdown_allowed).lower() != 'true':
+        click.echo(f"Startup is not allowed for module {chassis_module_name}")
         return
 
     if get_config_module_state(db, chassis_module_name) == 'up':

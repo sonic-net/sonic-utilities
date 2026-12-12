@@ -39,6 +39,22 @@ def deep_update(dst, src):
     return dst
 
 
+# Columns of the show tables that hold numbers. The other columns hold names and other text,
+# which tabulate would parse as numbers too: a mirror session named "2e3" would print as "2000".
+NUMERIC_COLUMNS = ("Priority", "GRE", "DSCP", "TTL", "Queue", "CIR", "CBS")
+
+
+def text_columns(header, data):
+    """
+    Return the tabulate disable_numparse argument for a show table:
+    the indexes of the columns that are not in NUMERIC_COLUMNS.
+    """
+    # tabulate 0.9.0 counts the columns from the rows, so any index raises IndexError for an empty table
+    if not data:
+        return False
+    return [i for i, name in enumerate(header) if name not in NUMERIC_COLUMNS]
+
+
 class AclAction:
     """ namespace for ACL action keys """
 
@@ -368,8 +384,8 @@ class AclLoader(object):
         if self.requested_session:
             return self.requested_session
 
-        for key in self.get_sessions_db_info():
-            if key.startswith(self.SESSION_PREFIX):
+        for key, session in self.get_sessions_db_info().items():
+            if key.startswith(self.SESSION_PREFIX) and session.get("type") != "HWSFLOW":
                 return key
 
         return None
@@ -393,6 +409,9 @@ class AclLoader(object):
         """
         if session_name not in self.get_sessions_db_info():
             raise AclLoaderException("Session %s does not exist" % session_name)
+        if self.get_sessions_db_info()[session_name].get("type") == "HWSFLOW":
+            raise AclLoaderException("Session %s is an HWSFLOW session; "
+                                     "it is not supported as an ACL mirror action" % session_name)
 
         self.requested_session = session_name
 
@@ -1032,7 +1051,8 @@ class AclLoader(object):
                         for port in ports[1:]:
                             data.append(["", "", port, "", "", ""])
 
-        print(tabulate.tabulate(data, headers=header, tablefmt="simple", missingval=""))
+        print(tabulate.tabulate(data, headers=header, tablefmt="simple", missingval="",
+                                disable_numparse=text_columns(header, data)))
 
     def show_session(self, session_name):
         """
@@ -1041,34 +1061,55 @@ class AclLoader(object):
         :return:
         """
         erspan_header = ("Name", "Status", "SRC IP", "DST IP", "GRE", "DSCP",
-                         "TTL", "Queue", "Policer", "Monitor Port",
+                         "TTL", "Queue", "Monitor Port",
                          "SRC Port", "Direction",
-                         "Sample Rate", "Truncate Size")
-        span_header = ("Name", "Status", "DST Port", "SRC Port", "Direction", "Queue", "Policer")
+                         "Label", "Policer")
+        span_header = ("Name", "Status", "DST Port", "SRC Port", "Direction",
+                       "Queue", "Label", "Policer")
+        hwsflow_header = ("Name", "Status", "SRC IP", "DST IP", "DSCP", "TTL", "UDP SRC Port",
+                          "UDP DST Port", "Sample Rate", "Truncate Size", "Monitor Port")
 
         erspan_data = []
         span_data = []
+        hwsflow_data = []
+        hwsflow_truncate = "Disabled" if self.statedb.get(self.statedb.STATE_DB,
+                                                          "{}|switch".format(self.SWITCH_CAPABILITY_TABLE),
+                                                          "MIRROR_SESSION_TRUNCATION_CAPABLE") == "false" else "128"
         for key, val in self.get_sessions_db_info().items():
             if session_name and key != session_name:
                 continue
 
             if val.get("type") == "SPAN":
                 span_data.append([key, val.get("status", ""), val.get("dst_port", ""),
-                                       val.get("src_port", ""), val.get("direction", "").lower(),
-                                       val.get("queue", ""), val.get("policer", "")])
+                                  val.get("src_port", ""), val.get("direction", "").lower(),
+                                  val.get("queue", ""), val.get("label", ""),
+                                  val.get("policer", "")])
+            elif val.get("type") == "HWSFLOW":
+                hwsflow_data.append([key, val.get("status", ""), val.get("src_ip", ""),
+                                     val.get("dst_ip", ""), val.get("dscp", ""), val.get("ttl", ""),
+                                     val.get("udp_src_port", "6343"), val.get("udp_dst_port", "6343"),
+                                     val.get("sample_rate", ""), val.get("truncate_size", hwsflow_truncate),
+                                     val.get("monitor_port", "")])
             else:
                 erspan_data.append([key, val.get("status", ""), val.get("src_ip", ""),
-                                         val.get("dst_ip", ""), val.get("gre_type", ""), val.get("dscp", ""),
-                                         val.get("ttl", ""), val.get("queue", ""), val.get("policer", ""),
-                                         val.get("monitor_port", ""), val.get("src_port", ""), val.get("direction", "").lower(),  # noqa: E127, E501
-                                         val.get("sample_rate", ""), val.get("truncate_size", "")])  # noqa: E127
+                                    val.get("dst_ip", ""), val.get("gre_type", ""), val.get("dscp", ""),
+                                    val.get("ttl", ""), val.get("queue", ""), val.get("monitor_port", ""),
+                                    val.get("src_port", ""), val.get("direction", "").lower(),
+                                    val.get("label", ""), val.get("policer", "")])
 
         print("ERSPAN Sessions")
         erspan_data = natsorted(erspan_data)
-        print(tabulate.tabulate(erspan_data, headers=erspan_header, tablefmt="simple", missingval=""))
+        print(tabulate.tabulate(erspan_data, headers=erspan_header, tablefmt="simple", missingval="",
+                                disable_numparse=text_columns(erspan_header, erspan_data)))
         print("\nSPAN Sessions")
         span_data = natsorted(span_data)
-        print(tabulate.tabulate(span_data, headers=span_header, tablefmt="simple", missingval=""))
+        print(tabulate.tabulate(span_data, headers=span_header, tablefmt="simple", missingval="",
+                                disable_numparse=text_columns(span_header, span_data)))
+        if hwsflow_data:
+            print("\nHWSFLOW Sessions")
+            hwsflow_data = natsorted(hwsflow_data)
+            print(tabulate.tabulate(hwsflow_data, headers=hwsflow_header, tablefmt="simple", missingval="",
+                                    disable_numparse=text_columns(hwsflow_header, hwsflow_data)))
 
     def show_policer(self, policer_name):
         """
@@ -1085,7 +1126,8 @@ class AclLoader(object):
 
             data.append([key, val["meter_type"], val["mode"], val.get("cir", ""), val.get("cbs", "")])
 
-        print(tabulate.tabulate(data, headers=header, tablefmt="simple", missingval=""))
+        print(tabulate.tabulate(data, headers=header, tablefmt="simple", missingval="",
+                                disable_numparse=text_columns(header, data)))
 
 
     def show_rule(self, table_name, rule_id):
@@ -1160,7 +1202,8 @@ class AclLoader(object):
         for _, d in raw_data:
             data += d
 
-        print(tabulate.tabulate(data, headers=header, tablefmt="simple", missingval=""))
+        print(tabulate.tabulate(data, headers=header, tablefmt="simple", missingval="",
+                                disable_numparse=text_columns(header, data)))
 
 
 @click.group()
