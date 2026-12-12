@@ -275,6 +275,8 @@ def breakout_warnUser_extraTables(cm, final_delPorts, confirm=True):
             click.secho("Below Config can not be verified, It may cause harm "\
                 "to the system\n {}".format(json.dumps(tables, indent=2)))
             click.confirm('Do you wish to Continue?', abort=True)
+    except click.Abort:
+        raise
     except Exception as e:
         raise Exception("Failed in breakout_warnUser_extraTables. Error: {}".format(str(e)))
     return
@@ -293,8 +295,7 @@ def breakout_Ports(cm, delPorts=list(), portJson=dict(), force=False, \
                 click.echo(dep)
             sys.exit(1)
         else:
-            click.echo("[ERROR] Port breakout Failed!!! Opting Out")
-            raise click.Abort()
+            raise RuntimeError("Port breakout failed")
         return
 
 #
@@ -6387,15 +6388,25 @@ def breakout(ctx, interface_name, mode, verbose, force_remove_dependencies, load
         try:
             config_db.set_entry("BREAKOUT_CFG", interface_name, {'brkout_mode': target_brkout_mode})
         except ValueError as e:
-            ctx.fail("Invalid ConfigDB. Error: {}".format(e))
+            reason = str(e).strip() or type(e).__name__
+            raise click.ClickException(
+                "Breakout {} to {} failed: Failed to update BREAKOUT_CFG: {}".format(
+                    interface_name, target_brkout_mode, reason
+                )
+            ) from e
         click.secho("Breakout process got successfully completed."
                     .format(interface_name), fg="cyan", underline=True)
         click.echo("Please note loaded setting will be lost after system reboot. To preserve setting, run `config save`.")
 
+    except (click.Abort, click.ClickException):
+        raise
     except Exception as e:
-        click.secho("Failed to break out Port. Error: {}".format(str(e)), fg='magenta')
-
-        sys.exit(1)
+        reason = str(e).strip() or type(e).__name__
+        raise click.ClickException(
+            "Breakout {} to {} failed: {}".format(
+                interface_name, target_brkout_mode, reason
+            )
+        ) from e
 
 def _get_all_mgmtinterface_keys():
     """Returns list of strings containing mgmt interface keys
