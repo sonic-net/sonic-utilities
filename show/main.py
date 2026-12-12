@@ -2668,12 +2668,12 @@ def sag(db):
     enabled_vlans = [key for key, value in intf_dict.items()
                      if value.get('static_anycast_gateway') == 'true']
 
-    if sag_mac:
-        for vlan_name in enabled_vlans:
-            if not body:
-                body.append([sag_mac, vlan_name])
-            else:
-                body.append(['', vlan_name])
+    if sag_mac and enabled_vlans:
+        body.append([sag_mac, enabled_vlans[0]])
+        for vlan_name in enabled_vlans[1:]:
+            body.append(['', vlan_name])
+    elif sag_mac:
+        body.append([sag_mac, 'N/A'])
 
     click.echo("Static Anycast Gateway Information")
     if enabled_vlans and not sag_mac:
