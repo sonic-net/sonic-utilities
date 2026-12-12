@@ -471,6 +471,35 @@ class TestConfigDPB(object):
 
         return
 
+    @pytest.mark.parametrize('port_config_file', ['port_config.ini', None])
+    def test_config_breakout_no_platform_json(self, sonic_db, tmp_path, port_config_file):
+        '''
+        Breakout on a platform without platform.json. device_info returns port_config.ini, or
+        None when it finds no port config file (on the host of a multi-ASIC platform).
+        '''
+        if port_config_file:
+            port_config_file = str(tmp_path / port_config_file)
+            Path(port_config_file).write_text("# name lanes alias index\nEthernet0 65,66,67,68 etp1 1\n")
+
+        runner = CliRunner()
+        obj = {'config_db': sonic_db.cfgdb}
+        with mock.patch.object(config.device_info, 'get_path_to_port_config_file',
+                               return_value=port_config_file):
+            result = runner.invoke(config.config.commands["interface"].commands["breakout"],
+                                   ['Ethernet0', '2x50G', '-y'], obj=obj)
+
+        print(result.exit_code, result.output)
+        assert result.exit_code == 1
+        assert "Breakout feature is not available without platform.json file" in result.output
+        brk_cfg_table = sonic_db.cfgdb.get_table('BREAKOUT_CFG')
+        assert brk_cfg_table["Ethernet0"]["brkout_mode"] == '4x25G[10G]'
+
+        # TAB completion of the mode offers nothing
+        ctx = mock.Mock(params={"interface_name": "Ethernet0"})
+        with mock.patch.object(config.device_info, 'get_path_to_port_config_file',
+                               return_value=port_config_file):
+            assert config._get_breakout_options(ctx, None, "2x") == []
+
     @pytest.mark.usefixtures('mock_func')
     @pytest.mark.skip(reason="not stable")
     def test_config_breakout_various_modes(self, sonic_db):

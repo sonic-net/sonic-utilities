@@ -369,6 +369,12 @@ def breakout(ctx):
         # Get port capability from platform and hwsku related files
         hwsku_path = device_info.get_path_to_hwsku_dir()
         platform_file = device_info.get_path_to_port_config_file()
+        # device_info returns platform.json only when the platform has both platform.json and
+        # hwsku.json; otherwise it returns port_config.ini, or None if it finds no port config file
+        if not platform_file or not platform_file.endswith('.json'):
+            click.echo("Breakout mode information is not available without platform.json and hwsku.json files",
+                       err=True)
+            raise click.Abort()
         platform_dict = readJsonFile(platform_file)['interfaces']
         hwsku_file = os.path.join(hwsku_path, HWSKU_JSON)
         hwsku_dict = readJsonFile(hwsku_file)['interfaces']

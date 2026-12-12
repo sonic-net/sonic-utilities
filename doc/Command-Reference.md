@@ -6718,6 +6718,8 @@ This show command displays the port auto negotiation status for all interfaces i
 
 This show command displays the port capability for all interfaces i.e. index, lanes, default_brkout_mode, breakout_modes(i.e. available breakout modes) and brkout_mode (i.e. current breakout mode). To display current breakout mode, "current-mode" subcommand can be used.For a single interface, provide the interface name with the sub-command.
 
+The port capability is read from the platform.json and hwsku.json files. On a platform that does not have both files, "show interfaces breakout" reports that the information is not available and exits with an error.
+
 - Usage:
   ```
   show interfaces breakout
