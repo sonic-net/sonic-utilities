@@ -1,4 +1,3 @@
-import copy
 import json
 import jsonpatch
 import os
@@ -101,7 +100,6 @@ class TestPatchApplier(unittest.TestCase):
             {"op": "remove", "path": "/VLAN/Vlan10"},
             {"op": "remove", "path": "/VLAN/Vlan20"},
         ]
-        emptying_patch = jsonpatch.JsonPatch(emptying_ops)
         rewritten_ops = [{"op": "remove", "path": "/VLAN"}]
         target_with_empty_vlan = {
             "VLAN": {},
@@ -110,140 +108,24 @@ class TestPatchApplier(unittest.TestCase):
         target_without_vlan = {
             "PORT": {"Ethernet0": {"speed": "100000"}},
         }
+        patch_applier, changes = self.__create_emptying_patch_applier(
+            old_config, emptying_ops, target_with_empty_vlan, target_without_vlan)
 
-        config_wrapper = Mock()
-        config_wrapper.get_config_db_as_json.side_effect = [
-            old_config, old_config, target_without_vlan]
-        config_wrapper.get_empty_tables.side_effect = lambda cfg: (
-            ["VLAN"] if cfg.get("VLAN") == {} else []
-        )
+        patch_applier.apply(jsonpatch.JsonPatch(emptying_ops), rewrite_emptying_tables=True)
 
-        patch_wrapper = Mock()
-
-        def simulate(p, cfg):
-            ops = [dict(op) for op in p]
-            if ops == emptying_ops:
-                return target_with_empty_vlan
-            return target_without_vlan
-
-        patch_wrapper.simulate_config_db_patch.side_effect = simulate
-        patch_wrapper.verify_same_json.return_value = True
-
-        # sort() can split remove /VLAN into a key remove plus a later table
-        # remove. The key remove stays in sorter order, and the table remove is
-        # guarded by the keys still present at that point.
-        split_changes = [
-            JsonChange(jsonpatch.JsonPatch(
-                [{"op": "remove", "path": "/VLAN/Vlan10"}])),
-            JsonChange(jsonpatch.JsonPatch(
-                [{"op": "remove", "path": "/VLAN"}])),
-        ]
-        patchsorter = Mock()
-        patchsorter.sort.return_value = split_changes
-        changeapplier = Mock()
-        changeapplier.apply.return_value = target_without_vlan
-
-        patch_applier = gu.PatchApplier(patchsorter, changeapplier, config_wrapper, patch_wrapper)
-        patch_applier.apply(emptying_patch, rewrite_emptying_tables=True)
-
-        apply_calls = patch_applier.changeapplier.apply.call_args_list
-        self.assertEqual(2, len(apply_calls))
-        self.assertIs(split_changes[0], apply_calls[0][0][1])
-        self.assertIsNone(apply_calls[0].kwargs.get("table_key_snapshot"))
-        self.assertEqual(rewritten_ops, [dict(op) for op in apply_calls[1][0][1].patch])
-        self.assertEqual(
-            {"VLAN": ["Vlan20"]},
-            apply_calls[1].kwargs.get("table_key_snapshot"))
         sorted_patch = patch_applier.patchsorter.sort.call_args[0][0]
         self.assertEqual(rewritten_ops, [dict(op) for op in sorted_patch])
-        config_wrapper.validate_field_operation.assert_called_once_with(
+        patch_applier.config_wrapper.validate_field_operation.assert_called_once_with(
             old_config, target_with_empty_vlan)
-
-    def test_apply__emptying_rewrite_sequential__keeps_sorted_other_ops(self):
-        old_config = {
-            "VLAN": {
-                "Vlan10": {"vlanid": "10"},
-                "Vlan20": {"vlanid": "20"},
-            },
-            "PORT": {"Ethernet0": {"admin_status": "up"}},
-        }
-        emptying_ops = [
-            {"op": "remove", "path": "/VLAN/Vlan10"},
-            {"op": "remove", "path": "/VLAN/Vlan20"},
-            {"op": "replace", "path": "/PORT/Ethernet0/admin_status", "value": "down"},
-        ]
-        emptying_patch = jsonpatch.JsonPatch(emptying_ops)
-        rewritten_ops = [
-            {"op": "remove", "path": "/VLAN"},
-            {"op": "replace", "path": "/PORT/Ethernet0/admin_status", "value": "down"},
-        ]
-        target_with_empty_vlan = {
-            "VLAN": {},
-            "PORT": {"Ethernet0": {"admin_status": "down"}},
-        }
-        target_without_vlan = {
-            "PORT": {"Ethernet0": {"admin_status": "down"}},
-        }
-
-        config_wrapper = Mock()
-        config_wrapper.get_config_db_as_json.side_effect = [
-            old_config, old_config, target_without_vlan]
-        config_wrapper.get_empty_tables.side_effect = lambda cfg: (
-            ["VLAN"] if cfg.get("VLAN") == {} else []
-        )
-
-        patch_wrapper = Mock()
-
-        def simulate(p, cfg):
-            ops = [dict(op) for op in p]
-            if ops == emptying_ops:
-                return target_with_empty_vlan
-            return target_without_vlan
-
-        patch_wrapper.simulate_config_db_patch.side_effect = simulate
-        patch_wrapper.verify_same_json.return_value = True
-
-        port_down = JsonChange(jsonpatch.JsonPatch([
-            {"op": "replace", "path": "/PORT/Ethernet0/admin_status", "value": "down"},
-        ]))
-        vlan_key = JsonChange(jsonpatch.JsonPatch([
-            {"op": "remove", "path": "/VLAN/Vlan10"},
-        ]))
-        vlan_table = JsonChange(jsonpatch.JsonPatch([
-            {"op": "remove", "path": "/VLAN"},
-        ]))
-        port_create = JsonChange(jsonpatch.JsonPatch([
-            {"op": "replace", "path": "/PORT/Ethernet0/mtu", "value": "9100"},
-        ]))
-        patchsorter = Mock()
-        patchsorter.sort.return_value = [port_down, vlan_key, vlan_table, port_create]
-        changeapplier = Mock()
-        changeapplier.apply.return_value = target_without_vlan
-
-        patch_applier = gu.PatchApplier(patchsorter, changeapplier, config_wrapper, patch_wrapper)
-        patch_applier.apply(emptying_patch, rewrite_emptying_tables=True)
-
-        apply_calls = patch_applier.changeapplier.apply.call_args_list
-        self.assertEqual(4, len(apply_calls))
-        self.assertIs(port_down, apply_calls[0][0][1])
-        self.assertIsNone(apply_calls[0].kwargs.get("table_key_snapshot"))
-        self.assertIs(vlan_key, apply_calls[1][0][1])
-        self.assertIsNone(apply_calls[1].kwargs.get("table_key_snapshot"))
         self.assertEqual(
-            [{"op": "remove", "path": "/VLAN"}],
-            [dict(op) for op in apply_calls[2][0][1].patch])
-        self.assertEqual(
-            {"VLAN": ["Vlan20"]},
-            apply_calls[2].kwargs.get("table_key_snapshot"))
-        self.assertIs(port_create, apply_calls[3][0][1])
-        self.assertIsNone(apply_calls[3].kwargs.get("table_key_snapshot"))
-        sorted_patch = patch_applier.patchsorter.sort.call_args[0][0]
-        self.assertEqual(rewritten_ops, [dict(op) for op in sorted_patch])
+            [call(old_config, changes[0]), call(changes[0].config, changes[1])],
+            patch_applier.changeapplier.apply.call_args_list)
+        patch_applier.patch_wrapper.verify_same_json.assert_called_once_with(
+            target_without_vlan, target_without_vlan)
 
-    def test_apply__emptying_rewrite_keeps_sorter_prerequisites_before_table_remove(self):
+    def test_apply__emptying_rewrite__keeps_sorter_prerequisites_in_order(self):
         # Emptying PORT and BUFFER_PG: the sorter sets admin-down, removes the
-        # BUFFER_PG leafrefs, then removes PORT. remove /PORT must not move ahead
-        # of those steps, and the admin-down step must not be dropped.
+        # BUFFER_PG leafrefs, then removes PORT. Every sorted change is applied as is.
         old_config = {
             "PORT": {"Ethernet0": {"admin_status": "up"}},
             "BUFFER_PG": {"Ethernet0|3-4": {"profile": "pg_lossless"}},
@@ -252,60 +134,36 @@ class TestPatchApplier(unittest.TestCase):
             {"op": "remove", "path": "/PORT/Ethernet0"},
             {"op": "remove", "path": "/BUFFER_PG/Ethernet0|3-4"},
         ]
-        emptying_patch = jsonpatch.JsonPatch(emptying_ops)
-        target_with_empty_tables = {"PORT": {}, "BUFFER_PG": {}}
-        target_without_tables = {}
+        patch_applier, changes = self.__create_emptying_patch_applier(
+            old_config, emptying_ops, {"PORT": {}, "BUFFER_PG": {}}, {}, sorted_ops=[
+                [{"op": "replace", "path": "/PORT/Ethernet0/admin_status", "value": "down"}],
+                [{"op": "remove", "path": "/BUFFER_PG"}],
+                [{"op": "remove", "path": "/PORT"}],
+            ])
 
-        config_wrapper = Mock()
-        config_wrapper.get_config_db_as_json.side_effect = [
-            old_config, old_config, target_without_tables]
-        config_wrapper.get_empty_tables.side_effect = lambda cfg: [
-            table for table, value in cfg.items() if value == {}]
+        patch_applier.apply(jsonpatch.JsonPatch(emptying_ops), rewrite_emptying_tables=True)
 
-        patch_wrapper = Mock()
-
-        def simulate(p, cfg):
-            ops = [dict(op) for op in p]
-            if ops == emptying_ops:
-                return target_with_empty_tables
-            return target_without_tables
-
-        patch_wrapper.simulate_config_db_patch.side_effect = simulate
-        patch_wrapper.verify_same_json.return_value = True
-
-        port_down = JsonChange(jsonpatch.JsonPatch([
-            {"op": "replace", "path": "/PORT/Ethernet0/admin_status", "value": "down"},
-        ]))
-        buffer_pg_table = JsonChange(jsonpatch.JsonPatch([
-            {"op": "remove", "path": "/BUFFER_PG"},
-        ]))
-        port_table = JsonChange(jsonpatch.JsonPatch([
-            {"op": "remove", "path": "/PORT"},
-        ]))
-        patchsorter = Mock()
-        patchsorter.sort.return_value = [port_down, buffer_pg_table, port_table]
-        changeapplier = Mock()
-        changeapplier.apply.return_value = target_without_tables
-
-        patch_applier = gu.PatchApplier(patchsorter, changeapplier, config_wrapper, patch_wrapper)
-        patch_applier.apply(emptying_patch, rewrite_emptying_tables=True)
-
-        apply_calls = patch_applier.changeapplier.apply.call_args_list
-        self.assertEqual(3, len(apply_calls))
-        self.assertIs(port_down, apply_calls[0][0][1])
-        self.assertIsNone(apply_calls[0].kwargs.get("table_key_snapshot"))
+        sorted_patch = patch_applier.patchsorter.sort.call_args[0][0]
         self.assertEqual(
-            [{"op": "remove", "path": "/BUFFER_PG"}],
-            [dict(op) for op in apply_calls[1][0][1].patch])
-        self.assertEqual(
-            {"BUFFER_PG": ["Ethernet0|3-4"]},
-            apply_calls[1].kwargs.get("table_key_snapshot"))
-        self.assertEqual(
-            [{"op": "remove", "path": "/PORT"}],
-            [dict(op) for op in apply_calls[2][0][1].patch])
-        self.assertEqual(
-            {"PORT": ["Ethernet0"]},
-            apply_calls[2].kwargs.get("table_key_snapshot"))
+            [{"op": "remove", "path": "/PORT"}, {"op": "remove", "path": "/BUFFER_PG"}],
+            [dict(op) for op in sorted_patch])
+        applied = [c[0][1] for c in patch_applier.changeapplier.apply.call_args_list]
+        self.assertEqual(changes, applied)
+
+    def test_apply__emptying_rewrite_without_sort__applies_table_remove(self):
+        # ValidatedConfigDBConnector calls apply-patch with sort=False.
+        old_config = {"VLAN": {"Vlan10": {"vlanid": "10"}}}
+        emptying_ops = [{"op": "remove", "path": "/VLAN/Vlan10"}]
+        patch_applier, _ = self.__create_emptying_patch_applier(
+            old_config, emptying_ops, {"VLAN": {}}, {})
+
+        patch_applier.apply(jsonpatch.JsonPatch(emptying_ops), sort=False,
+                            rewrite_emptying_tables=True)
+
+        patch_applier.patchsorter.sort.assert_not_called()
+        applied = [c[0][1] for c in patch_applier.changeapplier.apply.call_args_list]
+        self.assertEqual(1, len(applied))
+        self.assertEqual([{"op": "remove", "path": "/VLAN"}], [dict(op) for op in applied[0].patch])
 
     def test_apply__emptying_rewrite_sort_rejects_invalid_target__fails_before_write(self):
         old_config = {
@@ -320,98 +178,21 @@ class TestPatchApplier(unittest.TestCase):
             {"op": "remove", "path": "/VLAN/Vlan20"},
             {"op": "replace", "path": "/PORT/Ethernet0/speed", "value": "bad"},
         ]
-        emptying_patch = jsonpatch.JsonPatch(emptying_ops)
-        target_with_empty_vlan = {
-            "VLAN": {},
-            "PORT": {"Ethernet0": {"speed": "bad"}},
-        }
-
-        config_wrapper = Mock()
-        config_wrapper.get_config_db_as_json.side_effect = [old_config, old_config]
-        config_wrapper.get_empty_tables.side_effect = lambda cfg: (
-            ["VLAN"] if cfg.get("VLAN") == {} else []
-        )
-
-        patch_wrapper = Mock()
-
-        def simulate(p, cfg):
-            ops = [dict(op) for op in p]
-            if ops == emptying_ops:
-                return target_with_empty_vlan
-            return {"PORT": {"Ethernet0": {"speed": "bad"}}}
-
-        patch_wrapper.simulate_config_db_patch.side_effect = simulate
-
-        patchsorter = Mock()
-        patchsorter.sort.side_effect = ValueError(
+        patch_applier, _ = self.__create_emptying_patch_applier(
+            old_config, emptying_ops,
+            {"VLAN": {}, "PORT": {"Ethernet0": {"speed": "bad"}}},
+            {"PORT": {"Ethernet0": {"speed": "bad"}}})
+        patch_applier.patchsorter.sort.side_effect = ValueError(
             "Given patch will produce invalid config. Error: invalid speed")
-        changeapplier = Mock()
-
-        patch_applier = gu.PatchApplier(patchsorter, changeapplier, config_wrapper, patch_wrapper)
 
         self.assertRaises(
             ValueError,
             patch_applier.apply,
-            emptying_patch,
+            jsonpatch.JsonPatch(emptying_ops),
             rewrite_emptying_tables=True,
         )
         patch_applier.patchsorter.sort.assert_called_once()
         patch_applier.changeapplier.apply.assert_not_called()
-
-    def test_apply__emptying_rewrite_skips_if_live_table_gained_key(self):
-        # Table-level remove would delete a key added after the first snapshot.
-        # Re-read ConfigDB and keep key-level removes if the table no longer empties.
-        old_config = {
-            "VLAN": {
-                "Vlan10": {"vlanid": "10"},
-                "Vlan20": {"vlanid": "20"},
-            },
-            "PORT": {"Ethernet0": {"speed": "100000"}},
-        }
-        live_config = {
-            "VLAN": {
-                "Vlan10": {"vlanid": "10"},
-                "Vlan20": {"vlanid": "20"},
-                "Vlan30": {"vlanid": "30"},
-            },
-            "PORT": {"Ethernet0": {"speed": "100000"}},
-        }
-        emptying_ops = [
-            {"op": "remove", "path": "/VLAN/Vlan10"},
-            {"op": "remove", "path": "/VLAN/Vlan20"},
-        ]
-        emptying_patch = jsonpatch.JsonPatch(emptying_ops)
-        live_target = {
-            "VLAN": {"Vlan30": {"vlanid": "30"}},
-            "PORT": {"Ethernet0": {"speed": "100000"}},
-        }
-
-        config_wrapper = Mock()
-        config_wrapper.get_config_db_as_json.side_effect = [
-            old_config, live_config, live_target]
-        config_wrapper.get_empty_tables.side_effect = lambda cfg: (
-            ["VLAN"] if cfg.get("VLAN") == {} else []
-        )
-
-        patch_wrapper = Mock()
-        patch_wrapper.simulate_config_db_patch.side_effect = (
-            lambda p, cfg: jsonpatch.JsonPatch([dict(op) for op in p]).apply(
-                copy.deepcopy(cfg)))
-        patch_wrapper.verify_same_json.return_value = True
-
-        changes = [Mock()]
-        patchsorter = Mock()
-        patchsorter.sort.return_value = changes
-        changeapplier = Mock()
-        changeapplier.apply.return_value = live_target
-
-        patch_applier = gu.PatchApplier(patchsorter, changeapplier, config_wrapper, patch_wrapper)
-        patch_applier.apply(emptying_patch, rewrite_emptying_tables=True)
-
-        sorted_patch = patch_applier.patchsorter.sort.call_args[0][0]
-        self.assertEqual(emptying_ops, [dict(op) for op in sorted_patch])
-        self.assertIsNone(
-            patch_applier.changeapplier.apply.call_args.kwargs.get("table_key_snapshot"))
 
     def test_apply__emptying_protected_loopback0__validates_original_transition(self):
         # Field-operation checks must run on the original simulated target.
@@ -486,6 +267,30 @@ class TestPatchApplier(unittest.TestCase):
         self.assertRaises(EmptyTableError, patch_applier.apply, emptying_patch)
         patch_applier.changeapplier.apply.assert_not_called()
         patch_applier.patchsorter.sort.assert_not_called()
+
+    def __create_emptying_patch_applier(self, old_config, emptying_ops, target_with_empty,
+                                        target_after_rewrite, sorted_ops=None):
+        config_wrapper = Mock()
+        config_wrapper.get_config_db_as_json.side_effect = [old_config, target_after_rewrite]
+        config_wrapper.get_empty_tables.side_effect = lambda cfg: [
+            table for table, value in cfg.items() if value == {}]
+
+        patch_wrapper = Mock()
+        patch_wrapper.simulate_config_db_patch.side_effect = lambda p, cfg: (
+            target_with_empty if [dict(op) for op in p] == emptying_ops else target_after_rewrite)
+        patch_wrapper.verify_same_json.return_value = True
+
+        if sorted_ops is None:
+            sorted_ops = [[{"op": "remove", "path": "/VLAN/Vlan10"}], [{"op": "remove", "path": "/VLAN"}]]
+        changes = [JsonChange(jsonpatch.JsonPatch(ops)) for ops in sorted_ops]
+        for change in changes:
+            change.config = Mock()
+        patchsorter = Mock()
+        patchsorter.sort.return_value = changes
+        changeapplier = Mock()
+        changeapplier.apply.side_effect = lambda current, change: getattr(change, "config", current)
+
+        return gu.PatchApplier(patchsorter, changeapplier, config_wrapper, patch_wrapper), changes
 
     def __create_patch_applier(self,
                                changes=None,

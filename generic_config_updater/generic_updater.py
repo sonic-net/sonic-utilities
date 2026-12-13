@@ -9,8 +9,7 @@ from enum import Enum
 from typing import IO, Optional
 from .gu_common import HOST_NAMESPACE, GenericConfigUpdaterError, EmptyTableError, ConfigWrapper, \
                     DryRunConfigWrapper, JsonChange, PatchWrapper, genericUpdaterLogging, \
-                    PathAddressing, rewrite_patch_emptying_tables, replace_rewritten_table_changes, \
-                    snapshot_table_keys, table_level_remove_tables
+                    PathAddressing, rewrite_patch_emptying_tables
 from .patch_sorter import StrictPatchSorter, NonStrictPatchSorter, ConfigSplitter, \
                         TablesWithoutYangConfigSplitter, IgnorePathsFromYangConfigSplitter
 from .change_applier import ChangeApplier, DryRunChangeApplier
@@ -128,45 +127,23 @@ class PatchApplier:
         self.logger.log_notice(f"{scope}: validating all JsonPatch operations are permitted on the specified fields")
         self.config_wrapper.validate_field_operation(old_config, target_config)
 
-        # ConfigDB cannot store empty tables. apply-patch may emit per-key
-        # removes (for example /VLAN/Vlan10) without knowing they delete the last
-        # remaining entries. Rewrite is off by default so config replace /
-        # rollback keep EmptyTableError before any write. apply-patch opts in
-        # with rewrite_emptying_tables=True.
-        table_key_snapshot = None
+        # ConfigDB cannot store empty tables, so key-level removes that empty a
+        # table (for example /VLAN/Vlan10) are rewritten to remove /TABLE. Every
+        # GenericUpdater.apply_patch caller opts in: config apply-patch, the
+        # YANG-validated config commands (ValidatedConfigDBConnector) and the
+        # sampling path in config/main.py. config replace and rollback keep the
+        # default and still fail with EmptyTableError before any write.
         empty_tables = self.config_wrapper.get_empty_tables(target_config)
         if empty_tables and rewrite_emptying_tables:
             rewritten_patch = rewrite_patch_emptying_tables(
                 patch, old_config, empty_tables, PathAddressing())
             if [dict(op) for op in rewritten_patch] != [dict(op) for op in patch]:
-                # remove /TABLE deletes every live key. ConfigLock is a no-op, so
-                # re-read ConfigDB and only rewrite tables that still empty.
-                # Capture those keys and re-check them in ChangeApplier against
-                # the same ConfigDB read used for the write.
-                live_config = self.config_wrapper.get_config_db_as_json()
-                live_target = self.patch_wrapper.simulate_config_db_patch(patch, live_config)
-                live_empty = set(self.config_wrapper.get_empty_tables(live_target))
-                still_empty = [table for table in empty_tables if table in live_empty]
-                if still_empty:
-                    rewritten_patch = rewrite_patch_emptying_tables(
-                        patch, live_config, still_empty, PathAddressing())
-                    if [dict(op) for op in rewritten_patch] != [dict(op) for op in patch]:
-                        empty_tables_txt = ", ".join(still_empty)
-                        self.logger.log_notice(
-                            f"{scope}: key-level removes would empty table"
-                            f"{'s' if len(still_empty) != 1 else ''} {empty_tables_txt}; "
-                            f"rewriting to table-level remove. Rewritten patch: {rewritten_patch}")
-                        patch = rewritten_patch
-                        target_config = self.patch_wrapper.simulate_config_db_patch(
-                            patch, live_config)
-                        rewritten_tables = table_level_remove_tables(
-                            rewritten_patch, still_empty)
-                        table_key_snapshot = snapshot_table_keys(
-                            live_config, rewritten_tables)
-                    else:
-                        target_config = live_target
-                else:
-                    target_config = live_target
+                self.logger.log_notice(
+                    f"{scope}: key-level removes would empty table"
+                    f"{'s' if len(empty_tables) != 1 else ''} {', '.join(empty_tables)}; "
+                    f"rewriting to table-level remove. Rewritten patch: {rewritten_patch}")
+                patch = rewritten_patch
+                target_config = self.patch_wrapper.simulate_config_db_patch(patch, old_config)
 
         # Validate target config does not have empty tables since they do not show up in ConfigDb
         self.logger.log_notice(f"""{scope}: validating target config does not have empty tables,
@@ -189,29 +166,13 @@ class PatchApplier:
         self.logger.log_notice(f"The {scope} patch was converted into {changes_len} " \
                           f"change{'s' if changes_len != 1 else ''}{':' if changes_len > 0 else '.'}")
 
-        # Apply changes in sorter order. A rewritten table is one remove /TABLE
-        # at the last sorter step that removes it or its keys, so prerequisites
-        # such as admin-down and leafref removal run first. That remove is
-        # checked against the same ConfigDB read used for the write.
+        # Apply changes in order
+        self.logger.log_notice(f"{scope}: applying {changes_len} change{'s' if changes_len != 1 else ''} " \
+                               f"in order{':' if changes_len > 0 else '.'}")
         current_config = old_config
-        if table_key_snapshot:
-            self.logger.log_notice(
-                f"{scope}: applying rewritten table-level remove atomically "
-                f"in the sorted sequence.")
-            steps = replace_rewritten_table_changes(
-                changes, table_key_snapshot, PathAddressing())
-        else:
-            self.logger.log_notice(
-                f"{scope}: applying {changes_len} change{'s' if changes_len != 1 else ''} "
-                f"in order{':' if changes_len > 0 else '.'}")
-            steps = [(change, None) for change in changes]
-        for change, snapshot in steps:
+        for change in changes:
             self.logger.log_notice(f"  * {change}")
-            if snapshot:
-                current_config = self.changeapplier.apply(
-                    current_config, change, table_key_snapshot=snapshot)
-            else:
-                current_config = self.changeapplier.apply(current_config, change)
+            current_config = self.changeapplier.apply(current_config, change)
 
         # Validate config updated successfully
         self.logger.log_notice(f"{scope}: verifying patch updates are reflected on ConfigDB.")
