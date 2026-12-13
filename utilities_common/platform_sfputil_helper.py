@@ -287,6 +287,10 @@ def platform_sfputil_read_porttab_mappings(hwsku=None):
                 hwsku_path = os.path.join(device_info.get_path_to_platform_dir(), hwsku)
             platform_sfputil.read_all_porttab_mappings(hwsku_path, multi_asic.get_num_asics())
         else:
+            if hwsku is None:
+                hwsku = device_info.get_localhost_info('hwsku', use_tcp=False)
+                if not hwsku:
+                    raise ValueError("Could not read HwSKU from local CONFIG_DB")
             port_config_file_path = device_info.get_path_to_port_config_file(hwsku=hwsku)
             platform_sfputil.read_porttab_mappings(port_config_file_path, 0)
 
