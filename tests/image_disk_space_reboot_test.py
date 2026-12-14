@@ -292,9 +292,10 @@ def test_smartswitch_reboot_preflight_and_dhcp(
         expected_events = expected_events[:expected_events.index("disable")] + ["disable", "enable"]
     scripts = Path(__file__).resolve().parents[1] / "scripts"
     reboot_script = (scripts / "reboot").read_text()
-    reboot_flow = reboot_script.split("# SmartSwitch NPU only:", 1)[1].split(
-        "# On a smartswitch, complete the DPU reboot and exit", 1
-    )[0]
+    # Include the entire switch-host pre-shutdown guard around handle_smart_switch.
+    start = reboot_script.index("smartswitch=$(is_smartswitch)")
+    end = reboot_script.index("\ncheck_conflict_boot_in_fw_update\n", start)
+    reboot_flow = reboot_script[start:end]
     events = tmp_path / "events"
     shell = r'''
 source "$1/reboot_smartswitch_helper"
