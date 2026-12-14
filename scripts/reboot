@@ -4,6 +4,7 @@ declare -r EXIT_SUCCESS=0
 declare -r EXIT_ERROR=1
 declare -r EXIT_TIMEOUT=2
 declare -r WATCHDOG_UTIL="/usr/local/bin/watchdogutil"
+declare -r SET_EPOCH_SCRIPT="/usr/local/sbin/set-epoch.sh"
 declare -r PRE_REBOOT_HOOK="pre_reboot_hook"
 declare -r PRE_SHUTDOWN_WATCHDOG_SECS=180
 
@@ -442,6 +443,12 @@ if [[ x"$ASAN" == x"yes" ]]; then
 fi
 
 clear_warm_boot
+
+# Persist clock epoch before sync/platform_reboot/pre-shutdown exit so
+# paths bypassing systemd shutdown.target still advance /host/clock-epoch.
+if [[ -x "${SET_EPOCH_SCRIPT}" ]]; then
+    "${SET_EPOCH_SCRIPT}" || debug "WARNING: Failed to persist clock epoch: rc=$?"
+fi
 
 # Update the reboot cause file to reflect that user issued 'reboot' command
 # Upon next boot, the contents of this file will be used to determine the

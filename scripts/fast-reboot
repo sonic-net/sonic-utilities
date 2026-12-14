@@ -4,6 +4,7 @@
 REBOOT_USER="$(logname 2> /dev/null || whoami)"
 REBOOT_TIME=$(date)
 REBOOT_CAUSE_FILE="/host/reboot-cause/reboot-cause.txt"
+SET_EPOCH_SCRIPT="/usr/local/sbin/set-epoch.sh"
 WARM_DIR=/host/warmboot
 REDIS_FILE=dump.rdb
 CONFIG_DB_FILE=/etc/sonic/config_db.json
@@ -1344,6 +1345,12 @@ fi
 if [[ "$sonic_asic_type" = 'clounix' ]];
 then
   systemctl stop clx-modules.service || debug "Ignore stopping clounix service error $?"
+fi
+
+# Persist clock epoch before sync/kexec so kexec paths that bypass systemd
+# shutdown.target still advance /host/clock-epoch.
+if [[ -x "${SET_EPOCH_SCRIPT}" ]]; then
+    "${SET_EPOCH_SCRIPT}" || debug "WARNING: Failed to persist clock epoch: rc=$?"
 fi
 
 # Update the reboot cause file to reflect that user issued this script
