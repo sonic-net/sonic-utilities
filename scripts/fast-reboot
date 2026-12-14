@@ -1348,8 +1348,10 @@ then
 fi
 
 # Persist clock epoch before sync/kexec so kexec paths that bypass systemd
-# shutdown.target still advance /host/clock-epoch.
-if [[ -x "${SET_EPOCH_SCRIPT}" ]]; then
+# shutdown.target still advance /host/clock-epoch. Require the hardened helper
+# capability marker so older images with the legacy helper cannot move
+# /host/clock-epoch backward.
+if [[ -x "${SET_EPOCH_SCRIPT}" ]] && grep -q '^# sonic-set-epoch-capabilities:.*monotonic-flush' "${SET_EPOCH_SCRIPT}" 2>/dev/null; then
     "${SET_EPOCH_SCRIPT}" || debug "WARNING: Failed to persist clock epoch: rc=$?"
 fi
 

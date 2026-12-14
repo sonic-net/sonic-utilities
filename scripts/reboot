@@ -446,7 +446,9 @@ clear_warm_boot
 
 # Persist clock epoch before sync/platform_reboot/pre-shutdown exit so
 # paths bypassing systemd shutdown.target still advance /host/clock-epoch.
-if [[ -x "${SET_EPOCH_SCRIPT}" ]]; then
+# Require the hardened helper capability marker so older images with the
+# legacy helper cannot move /host/clock-epoch backward.
+if [[ -x "${SET_EPOCH_SCRIPT}" ]] && grep -q '^# sonic-set-epoch-capabilities:.*monotonic-flush' "${SET_EPOCH_SCRIPT}" 2>/dev/null; then
     "${SET_EPOCH_SCRIPT}" || debug "WARNING: Failed to persist clock epoch: rc=$?"
 fi
 
