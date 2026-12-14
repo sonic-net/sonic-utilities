@@ -39,6 +39,8 @@ def _build_reboot_sandbox(tmp_path, *, set_epoch_mode="ok", use_platform_reboot=
         _write_exe(set_epoch_path, f'{cap_header}echo "set-epoch.sh" >> "{call_log}"\nexit 0')
     elif set_epoch_mode == "fail":
         _write_exe(set_epoch_path, f'{cap_header}echo "set-epoch.sh" >> "{call_log}"\necho "epoch err" >&2\nexit 1')
+    elif set_epoch_mode == "stall":
+        _write_exe(set_epoch_path, f'{cap_header}echo "set-epoch.sh" >> "{call_log}"\n/bin/sleep 30\nexit 0')
     elif set_epoch_mode == "legacy":
         _write_exe(set_epoch_path, f'echo "legacy-set-epoch.sh" >> "{call_log}"\nexit 0')
     elif set_epoch_mode == "absent":
@@ -106,6 +108,39 @@ def _build_reboot_sandbox(tmp_path, *, set_epoch_mode="ok", use_platform_reboot=
     _write_exe(bin_dir / "sync", f'echo "sync $*" >> "{call_log}"')
     _write_exe(bin_dir / "fstrim", f'echo "fstrim $*" >> "{call_log}"')
     _write_exe(bin_dir / "kexec", f'echo "kexec $*" >> "{call_log}"\nexit 0')
+    _write_exe(
+        bin_dir / "timeout",
+        f"""
+echo "timeout $*" >> "{call_log}"
+exec "{shutil.which("python3")}" -c '
+import os, signal, subprocess, sys
+args = sys.argv[1:]
+sig = signal.SIGTERM
+i = 0
+while i < len(args) and args[i].startswith("-"):
+    if args[i] in ("-s", "--signal"):
+        sig_name = args[i + 1].upper()
+        if not sig_name.startswith("SIG"):
+            sig_name = "SIG" + sig_name
+        sig = getattr(signal, sig_name)
+        i += 2
+    else:
+        i += 1
+secs = min(float(args[i]), 1.0) if os.environ.get("REBOOT_TEST_SHORT_TIMEOUT") else float(args[i])
+cmd = args[i + 1:]
+p = subprocess.Popen(cmd, start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, sig)
+    except ProcessLookupError:
+        pass
+    p.wait()
+    sys.exit(124)
+' "$@"
+""",
+    )
     _write_exe(bin_dir / "sbin_reboot", f'echo "sbin_reboot $*" >> "{call_log}"\nexit 0')
     _write_exe(bin_dir / "sonic-installer", "echo 'Current: SONiC-OS-test'\necho 'Next: SONiC-OS-test'")
     _write_exe(bin_dir / "sonic-db-cli", "exit 0")
@@ -181,6 +216,19 @@ def test_reboot_gracefully_skips_absent_set_epoch(tmp_path):
     assert "sbin_reboot " in lines
 
 
+def test_reboot_continues_when_set_epoch_stalls(tmp_path):
+    script, env, call_log = _build_reboot_sandbox(tmp_path, set_epoch_mode="stall", use_platform_reboot=False)
+    env["REBOOT_TEST_SHORT_TIMEOUT"] = "1"
+    res = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=15)
+
+    assert res.returncode == 0
+    lines = call_log.read_text().splitlines()
+    assert any(line.startswith("timeout -s KILL 15 ") for line in lines)
+    assert "set-epoch.sh" in lines
+    assert any("Failed to persist clock epoch: rc=124" in line for line in lines)
+    assert "sbin_reboot " in lines
+
+
 def test_reboot_skips_legacy_unhardened_set_epoch(tmp_path):
     script, env, call_log = _build_reboot_sandbox(tmp_path, set_epoch_mode="legacy", use_platform_reboot=False)
     res = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=15)
@@ -200,5 +248,8 @@ def test_kexec_reboot_scripts_wire_best_effort_set_epoch_before_sync(script_path
         "grep -q '^# sonic-set-epoch-capabilities:.*monotonic-flush' "
         '"${SET_EPOCH_SCRIPT}" 2>/dev/null; then'
     ) in text
-    assert '"${SET_EPOCH_SCRIPT}" || debug "WARNING: Failed to persist clock epoch: rc=$?"' in text
+    assert (
+        'timeout -s KILL 15 "${SET_EPOCH_SCRIPT}" || '
+        '{ debug "WARNING: Failed to persist clock epoch: rc=$?" || true; }'
+    ) in text
     assert text.index("${SET_EPOCH_SCRIPT}") < text.index("echo \"User issued '${REBOOT_SCRIPT_NAME}' command")

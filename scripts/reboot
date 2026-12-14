@@ -447,9 +447,14 @@ clear_warm_boot
 # Persist clock epoch before sync/platform_reboot/pre-shutdown exit so
 # paths bypassing systemd shutdown.target still advance /host/clock-epoch.
 # Require the hardened helper capability marker so older images with the
-# legacy helper cannot move /host/clock-epoch backward.
+# legacy helper cannot move /host/clock-epoch backward. Bound execution with
+# SIGKILL so a stalled helper cannot hang reboot even if SIGTERM is ignored.
 if [[ -x "${SET_EPOCH_SCRIPT}" ]] && grep -q '^# sonic-set-epoch-capabilities:.*monotonic-flush' "${SET_EPOCH_SCRIPT}" 2>/dev/null; then
-    "${SET_EPOCH_SCRIPT}" || debug "WARNING: Failed to persist clock epoch: rc=$?"
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -s KILL 15 "${SET_EPOCH_SCRIPT}" || { debug "WARNING: Failed to persist clock epoch: rc=$?" || true; }
+    else
+        "${SET_EPOCH_SCRIPT}" || { debug "WARNING: Failed to persist clock epoch: rc=$?" || true; }
+    fi
 fi
 
 # Update the reboot cause file to reflect that user issued 'reboot' command
