@@ -104,6 +104,7 @@
 * [Interfaces](#interfaces)
   * [Interface Show Commands](#interface-show-commands)
   * [Interface Config Commands](#interface-config-commands)
+    * [IPv6 ND config commands](#ipv6-nd-config-commands)
 * [Interface Naming Mode](#interface-naming-mode)
   * [Interface naming mode show commands](#interface-naming-mode-show-commands)
   * [Interface naming mode config commands](#interface-naming-mode-config-commands)
@@ -113,6 +114,7 @@
 * [IP / IPv6](#ip--ipv6)
   * [IP show commands](#ip-show-commands)
   * [IPv6 show commands](#ipv6-show-commands)
+    * [IPv6 ND show commands](#ipv6-nd-show-commands)
 * [IPv6 Link Local](#ipv6-link-local)
   * [IPv6 Link Local config commands](#ipv6-link-local-config-commands)
   * [IPv6 Link Local show commands](#ipv6-link-local-show-commands)
@@ -7728,6 +7730,7 @@ This sub-section explains the following list of configuration on the interfaces.
 11) mpls - To add or remove MPLS operation for the interface
 12) loopback-action - to set action for packet that ingress and gets routed on the same IP interface
 13) link-training - to set interface link-training mode
+14) ipv6 nd - to configure IPv6 Neighbor Discovery / Router Advertisement options on routed Ethernet, PortChannel, and VLAN interfaces
 
 From 201904 release onwards, the “config interface” command syntax is changed and the format is as follows:
 
@@ -8339,6 +8342,242 @@ This command is used for setting link-training mode of a interface.
   admin@sonic:~$ sudo config interface link-training Ethernet0 off
   ```
 
+#### IPv6 ND config commands
+
+These commands configure IPv6 Neighbor Discovery Router Advertisement (RA) options on a routed L3 interface (Ethernet, PortChannel, VLAN, or VLAN subinterface). ND is not allowed on VLAN members, PortChannel members, or ports/portchannels in access or trunk mode. These restrictions apply to the parent port or PortChannel only; a VLAN subinterface (for example `Ethernet0.10` or `Po0001.10`) is already an L3 interface and can be configured as long as it exists in `VLAN_SUB_INTERFACE`.
+
+Scalar options are stored on the parent `INTERFACE`, `PORTCHANNEL_INTERFACE`, `VLAN_INTERFACE`, or `VLAN_SUB_INTERFACE` row. Advertised prefixes are stored in `INTERFACE_ND_PREFIX`, `PORTCHANNEL_INTERFACE_ND_PREFIX`, `VLAN_INTERFACE_ND_PREFIX`, or `VLAN_SUB_INTERFACE_ND_PREFIX` and do not require the prefix to be an assigned interface address.
+
+For optional numeric, preference, and boolean arguments, omit the value to clear the setting and restore the default. Boolean flag commands take `enable` or `disable`.
+
+`config vlan del` and `config portchannel del` remove any IPv6 ND prefixes and scalar ND RA settings on that VLAN or PortChannel, even if the delete then fails for another reason (members, IP addresses, or other L3 fields). `config subinterface del` also removes ND prefixes and scalar ND RA settings on that VLAN subinterface. VRF bind, unbind, and VRF/VNET delete also clear ND on the affected interface, including VLAN subinterfaces. Removing the last IP address fails if ND prefixes are still configured; clear those prefixes first (`config interface ipv6 nd prefix del`). Removing the last IP keeps the L3 parent row when scalar ND RA fields remain. Disabling `use-link-local-only` leaves ND prefixes and scalar ND RA settings in place. Clearing ND on a VLAN subinterface does not delete the subinterface row.
+
+**config interface ipv6 nd reachable-time <interface_name> [<reachable_time>]**
+
+Configure the IPv6 ND reachable time advertised in RAs, in milliseconds (1-3600000). Omit `<reachable_time>` to clear.
+
+- Usage:
+  ```
+  config interface ipv6 nd reachable-time <interface_name> [<reachable_time>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config interface ipv6 nd reachable-time Ethernet0 5000
+  admin@sonic:~$ sudo config interface ipv6 nd reachable-time Ethernet0
+  ```
+
+**config interface ipv6 nd managed-config-flag <interface_name> [<enable|disable>]**
+
+Set the RA managed address configuration (M) flag. Omit `<enable|disable>` to clear.
+
+- Usage:
+  ```
+  config interface ipv6 nd managed-config-flag <interface_name> [<enable|disable>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config interface ipv6 nd managed-config-flag Ethernet0 enable
+  admin@sonic:~$ sudo config interface ipv6 nd managed-config-flag Ethernet0
+  ```
+
+**config interface ipv6 nd other-config-flag <interface_name> [<enable|disable>]**
+
+Set the RA other configuration (O) flag. Omit `<enable|disable>` to clear.
+
+- Usage:
+  ```
+  config interface ipv6 nd other-config-flag <interface_name> [<enable|disable>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config interface ipv6 nd other-config-flag Vlan1000 enable
+  admin@sonic:~$ sudo config interface ipv6 nd other-config-flag Vlan1000
+  ```
+
+**config interface ipv6 nd ra-interval <interface_name> [<interval>]**
+
+Configure the RA interval in seconds (1-1800). This is mutually exclusive with `ra-interval-msec`; configuring one form clears the other. RFC 4861 requires RA lifetime to be 0 or at least this interval. Omit `<interval>` to clear.
+
+- Usage:
+  ```
+  config interface ipv6 nd ra-interval <interface_name> [<interval>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config interface ipv6 nd ra-interval Ethernet0 600
+  ```
+
+**config interface ipv6 nd ra-interval-msec <interface_name> [<interval_msec>]**
+
+Configure the RA interval in milliseconds (70-1800000). Mutually exclusive with `ra-interval`. Omit `<interval_msec>` to clear.
+
+- Usage:
+  ```
+  config interface ipv6 nd ra-interval-msec <interface_name> [<interval_msec>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config interface ipv6 nd ra-interval-msec Ethernet0 1500
+  ```
+
+**config interface ipv6 nd ra-lifetime <interface_name> [<lifetime>]**
+
+Configure the RA router lifetime in seconds (0-9000). `0` means the router is not a default gateway. The value must be 0 or greater than or equal to the configured RA interval. Omit `<lifetime>` to clear.
+
+- Usage:
+  ```
+  config interface ipv6 nd ra-lifetime <interface_name> [<lifetime>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config interface ipv6 nd ra-lifetime Ethernet0 1800
+  ```
+
+**config interface ipv6 nd ra-hop-limit <interface_name> [<hop_limit>]**
+
+Configure the RA current hop limit (0-255). Omit `<hop_limit>` to clear.
+
+- Usage:
+  ```
+  config interface ipv6 nd ra-hop-limit <interface_name> [<hop_limit>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config interface ipv6 nd ra-hop-limit Ethernet0 64
+  ```
+
+**config interface ipv6 nd ra-retrans-interval <interface_name> [<retrans_interval>]**
+
+Configure the Neighbor Solicitation retransmit interval advertised in RAs, in milliseconds (0-4294967295). Omit `<retrans_interval>` to clear.
+
+- Usage:
+  ```
+  config interface ipv6 nd ra-retrans-interval <interface_name> [<retrans_interval>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config interface ipv6 nd ra-retrans-interval Ethernet0 1000
+  ```
+
+**config interface ipv6 nd ra-router-preference <interface_name> [<high|medium|low>]**
+
+Configure the RA default router preference. Omit the preference to clear.
+
+- Usage:
+  ```
+  config interface ipv6 nd ra-router-preference <interface_name> [<high|medium|low>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config interface ipv6 nd ra-router-preference Ethernet0 high
+  admin@sonic:~$ sudo config interface ipv6 nd ra-router-preference Ethernet0
+  ```
+
+**config interface ipv6 nd ra-mtu <interface_name> [<mtu>]**
+
+Configure the RA MTU option (1-65535). Omit `<mtu>` to clear.
+
+- Usage:
+  ```
+  config interface ipv6 nd ra-mtu <interface_name> [<mtu>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config interface ipv6 nd ra-mtu Ethernet0 9100
+  ```
+
+**config interface ipv6 nd ra-adv-interval-option <interface_name> [<enable|disable>]**
+
+Include the Advertisement Interval option in Router Advertisements. Omit `<enable|disable>` to clear.
+
+- Usage:
+  ```
+  config interface ipv6 nd ra-adv-interval-option <interface_name> [<enable|disable>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config interface ipv6 nd ra-adv-interval-option Ethernet0 enable
+  admin@sonic:~$ sudo config interface ipv6 nd ra-adv-interval-option Ethernet0
+  ```
+
+**config interface ipv6 nd ra-fast-retrans <interface_name> [<enable|disable>]**
+
+Enable or disable fast retransmit of Router Advertisements. Omit `<enable|disable>` to clear.
+
+- Usage:
+  ```
+  config interface ipv6 nd ra-fast-retrans <interface_name> [<enable|disable>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config interface ipv6 nd ra-fast-retrans Ethernet0 disable
+  admin@sonic:~$ sudo config interface ipv6 nd ra-fast-retrans Ethernet0
+  ```
+
+**config interface ipv6 nd suppress-ra <interface_name> [<enable|disable>]**
+
+Enable or disable suppression of IPv6 Router Advertisements. Omit `<enable|disable>` to clear.
+
+- Usage:
+  ```
+  config interface ipv6 nd suppress-ra <interface_name> [<enable|disable>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config interface ipv6 nd suppress-ra Ethernet0 enable
+  admin@sonic:~$ sudo config interface ipv6 nd suppress-ra Ethernet0 disable
+  admin@sonic:~$ sudo config interface ipv6 nd suppress-ra Ethernet0
+  ```
+
+**config interface ipv6 nd prefix add <interface_name> <ipv6_prefix> [options]**
+
+Add or modify an IPv6 prefix advertised in Router Advertisements. A prefix-only add (no options) is valid and advertises with FRR defaults. Valid and preferred lifetimes must be configured together (on this command or already present on the prefix), and preferred lifetime cannot exceed valid lifetime. `--no-advertise` cannot be combined with the other prefix options.
+
+- Usage:
+  ```
+  config interface ipv6 nd prefix add <interface_name> <ipv6_prefix>
+      [--no-advertise]
+      [--valid-lifetime <seconds>]
+      [--preferred-lifetime <seconds>]
+      [--router-address | --no-router-address]
+      [--off-link | --on-link]
+      [--no-autoconfig | --autoconfig]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config interface ipv6 nd prefix add Ethernet0 2001:db8::/64
+  admin@sonic:~$ sudo config interface ipv6 nd prefix add Ethernet0 2001:db8::/64 --valid-lifetime 3600 --preferred-lifetime 1800 --off-link --no-autoconfig
+  admin@sonic:~$ sudo config interface ipv6 nd prefix add Vlan1000 2001:db8:1::/64 --no-advertise
+  ```
+
+**config interface ipv6 nd prefix del <interface_name> <ipv6_prefix>**
+
+Remove an IPv6 prefix from Router Advertisements. Fails if the prefix is not configured on the interface.
+
+- Usage:
+  ```
+  config interface ipv6 nd prefix del <interface_name> <ipv6_prefix>
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config interface ipv6 nd prefix del Ethernet0 2001:db8::/64
+  ```
+
 Go Back To [Beginning of the document](#) or [Beginning of this section](#interfaces)
 
 ## Interface Naming Mode
@@ -8594,6 +8833,7 @@ This sub-section explains the various IPv6 protocol specific show commands that 
 2) IPv6 bgp details - Explained in the [bgp section](#bgp)
 3) IP interfaces
 4) protocol
+5) IPv6 ND / Router Advertisement configuration
 
 **show ipv6 route**
 
@@ -8695,6 +8935,50 @@ The type of interfaces include the following.
   lo                          fc00:1::32/128                             up/up         N/A             N/A
   ```
 
+#### IPv6 ND show commands
+
+**show ipv6 nd interfaces [<interface_name>]**
+
+This command displays IPv6 Neighbor Discovery / Router Advertisement scalar configuration per routed interface (Ethernet, PortChannel, VLAN, or VLAN subinterface). If `<interface_name>` is omitted, all interfaces with ND RA fields configured are shown. Prefix rows are not included; use `show ipv6 nd prefix` for those.
+
+- Usage:
+  ```
+  show ipv6 nd interfaces [<interface_name>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ show ipv6 nd interfaces
+  Interface    Reachable Time (ms)    RA Interval (s)    RA Interval (ms)    RA Lifetime (s)    RA Hop Limit    Retrans Interval (ms)    Router Preference    MTU    Managed Flag    Other Flag    Adv Interval Option    Fast Retrans    Suppress RA
+  -----------  ---------------------  -----------------  ------------------  -----------------  --------------  -----------------------  -------------------  -----  --------------  ------------  ---------------------  --------------  -----------
+  Ethernet0    5000                   600                                    1800               64                                                               true            false         true                   false           false
+  ```
+
+  ```
+  admin@sonic:~$ show ipv6 nd interfaces Ethernet0
+  Interface    Reachable Time (ms)    RA Interval (s)    RA Interval (ms)    RA Lifetime (s)    RA Hop Limit    Retrans Interval (ms)    Router Preference    MTU    Managed Flag    Other Flag    Adv Interval Option    Fast Retrans    Suppress RA
+  -----------  ---------------------  -----------------  ------------------  -----------------  --------------  -----------------------  -------------------  -----  --------------  ------------  ---------------------  --------------  -----------
+  Ethernet0    5000                   600                                    1800               64                                                               true            false         true                   false           false
+  ```
+
+**show ipv6 nd prefix [<interface_name>]**
+
+This command displays IPv6 prefixes configured for Router Advertisements, including keys-only prefixes that advertise with FRR defaults. If `<interface_name>` is omitted, prefixes on all interfaces are shown.
+
+- Usage:
+  ```
+  show ipv6 nd prefix [<interface_name>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ show ipv6 nd prefix
+  Interface    Prefix           No Advertise    Valid Lifetime (s)    Preferred Lifetime (s)    Router Address    Off-Link    No Autoconfig
+  -----------  ---------------  --------------  --------------------  ------------------------  ----------------  ----------  --------------
+  Ethernet0    2001:db8::/64                    3600                  1800                                        true        true
+  Vlan1000     2001:db8:1::/64  true
+  ```
+
 **show ipv6 protocol**
 
 This command displays the route-map that is configured for the IPv6 routing protocol.
@@ -8754,7 +9038,7 @@ This command enables user to enable an interface to forward L3 traffic with out 
 
 **config interface ipv6 disable use-link-local-only <interface_name>**
 
-This command enables user to disable use-link-local-only configuration on an interface.
+This command enables user to disable use-link-local-only configuration on an interface. IPv6 ND prefixes and scalar ND RA settings on the interface are left in place.
 
 - Usage:
   ```

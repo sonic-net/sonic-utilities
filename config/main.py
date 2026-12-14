@@ -68,6 +68,7 @@ from . import kube
 from . import muxcable
 from . import nat
 from . import sed
+from . import ipv6_nd
 from . import vlan
 from . import vxlan
 from . import plugins
@@ -702,6 +703,7 @@ def del_interface_bind_to_vrf(config_db, vrf_name):
                     interface_ipaddresses = get_interface_ipaddresses(config_db, interface_name)
                     for ipaddress in interface_ipaddresses:
                         remove_router_interface_ip_address(config_db, interface_name, ipaddress)
+                    ipv6_nd.clear_interface_nd_config(config_db, interface_name)
                     config_db.set_entry(table_name, interface_name, None)
 
 
@@ -718,6 +720,7 @@ def del_interface_bind_to_vnet(config_db, vnet_name):
                     interface_ipaddresses = get_interface_ipaddresses(config_db, interface_name)
                     for ip in interface_ipaddresses:
                         remove_router_interface_ip_address(config_db, interface_name, ip)
+                    ipv6_nd.clear_interface_nd_config(config_db, interface_name)
                     config_db.set_entry(table_name, interface_name, None)
 
 
@@ -1715,6 +1718,7 @@ def update_sonic_environment():
             [SONIC_CFGGEN_PATH, '-d', '-y', SONIC_VERSION_YML_FILE, '-t', '{},{}'.format(SONIC_ENV_TEMPLATE_FILE, SONIC_ENV_FILE)],
         display_cmd=True
         )
+
 
 def remove_router_interface_ip_address(config_db, interface_name, ipaddress_to_remove):
     table_name = get_interface_table_name(interface_name)
@@ -3177,6 +3181,8 @@ def remove_portchannel(ctx, portchannel_name):
         # Don't proceed if the port channel does not exist
         if is_portchannel_present_in_db(db, portchannel_name) is False:
             ctx.fail("{} is not present.".format(portchannel_name))
+
+        ipv6_nd.clear_interface_nd_config(db, portchannel_name)
 
         # Dont let to remove port channel if vlan membership exists
         for k,v in db.get_table('VLAN_MEMBER'): # TODO: MISSING CONSTRAINT IN YANG MODEL
@@ -6920,6 +6926,9 @@ def remove(ctx, interface_name, ip_addr):
     # If we deleting the last IP entry of the interface, check whether a static route present for the RIF
     # before deleting the entry and also the RIF.
     if interface_addresses == {ip_address}:
+        if ipv6_nd.interface_nd_prefix_keys(config_db, table_name, interface_name):
+            ctx.fail("Cannot remove the last IP entry of interface {}."
+                     " First remove IPv6 ND prefix configuration".format(interface_name))
         # Check both IPv4 and IPv6 routes.
         ip_versions = [ "ip", "ipv6"]
         for ip_ver in ip_versions:
@@ -6952,7 +6961,11 @@ def remove(ctx, interface_name, ip_addr):
     interface_addresses = get_interface_ipaddresses(config_db, interface_name)
     if len(interface_addresses) == 0 and is_interface_bind_to_vrf(config_db, interface_name) is False and get_intf_ipv6_link_local_mode(ctx, interface_name, table_name) != "enable":
         if table_name != "VLAN_SUB_INTERFACE":
-            config_db.set_entry(table_name, interface_name, None)
+            entry = config_db.get_entry(table_name, interface_name)
+            if ipv6_nd.has_nd_ra_config(entry):
+                config_db.set_entry(table_name, interface_name, {k: v for k, v in entry.items() if k.startswith("nd_")})
+            else:
+                config_db.set_entry(table_name, interface_name, None)
 
 #
 # 'loopback-action' subcommand
@@ -7693,6 +7706,7 @@ def bind(ctx, interface_name, vrf_name):
     interface_addresses = get_interface_ipaddresses(config_db, interface_name)
     for ip_address in interface_addresses:
         remove_router_interface_ip_address(config_db, interface_name, ip_address)
+    ipv6_nd.clear_interface_nd_config(config_db, interface_name)
     if table_name == "VLAN_SUB_INTERFACE":
         subintf_entry = config_db.get_entry(table_name, interface_name)
         if (isVnet):
@@ -7752,17 +7766,22 @@ def unbind(ctx, interface_name):
     if is_interface_bind_to_vrf(config_db, interface_name) is False:
         return
     dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_vrf_unbind')
-    if table_name == "VLAN_SUB_INTERFACE":
-        subintf_entry = config_db.get_entry(table_name, interface_name)
-        if 'vrf_name' in subintf_entry:
-            subintf_entry.pop('vrf_name')
-        elif 'vnet_name' in subintf_entry:
-            subintf_entry.pop('vnet_name')
 
     interface_ipaddresses = get_interface_ipaddresses(config_db, interface_name)
     for ipaddress in interface_ipaddresses:
         remove_router_interface_ip_address(config_db, interface_name, ipaddress)
+    ipv6_nd.clear_interface_nd_config(config_db, interface_name)
     if table_name == "VLAN_SUB_INTERFACE":
+        # Snapshot after ND cleanup. A copy taken before clear_interface_nd_config
+        # still has nd_* fields, and writing it back restores scalar ND in the default VRF.
+        subintf_entry = ipv6_nd.parent_non_nd_fields(
+            config_db.get_entry(table_name, interface_name))
+        if 'vrf_name' in subintf_entry:
+            subintf_entry.pop('vrf_name')
+        elif 'vnet_name' in subintf_entry:
+            subintf_entry.pop('vnet_name')
+        if not subintf_entry:
+            subintf_entry = {"NULL": "NULL"}
         # First delete subinterface, once subinterface deletion successful,
         # recreate same with same config on default vrf
         if 'state_db' not in ctx.obj:
@@ -7899,6 +7918,9 @@ def disable_use_link_local_only(ctx, interface_name):
 
     interface_dict = db.get_table(interface_type)
     set_ipv6_link_local_only_on_interface(db, interface_dict, interface_type, interface_name, "disable")
+
+
+ipv6.add_command(ipv6_nd.nd)
 
 
 def is_vaild_intf_ip_addr(ip_addr) -> bool:
@@ -10644,8 +10666,8 @@ def set_ipv6_link_local_only_on_interface(config_db, interface_dict, interface_t
         config_db.mod_entry(interface_type, interface_name, {"ipv6_use_link_local_only": mode})
         return
 
-    # If we are disabling the ipv6 link local on an interface, and if no other interface
-    # attributes/ip addresses are configured on the interface, delete the interface from the interface table
+    # If we are disabling the ipv6 link local on an interface, and if no IP addresses
+    # or VRF bind remain, drop the field and delete the parent row only if it is unused.
     exists = False
     for key in interface_dict.keys():
         if not isinstance(key, tuple):
@@ -10662,8 +10684,13 @@ def set_ipv6_link_local_only_on_interface(config_db, interface_dict, interface_t
 
     if exists:
         config_db.mod_entry(interface_type, interface_name, {"ipv6_use_link_local_only": mode})
-    else:
-        config_db.set_entry(interface_type, interface_name, None)
+        return
+
+    entry = dict(config_db.get_entry(interface_type, interface_name) or {})
+    entry.pop("ipv6_use_link_local_only", None)
+    leftover = {k: v for k, v in entry.items() if k != "NULL"}
+    config_db.set_entry(interface_type, interface_name, leftover if leftover else {"NULL": "NULL"})
+    ipv6_nd.maybe_remove_nd_parent_stub(config_db, interface_type, interface_name)
 
 #
 # 'ipv6' group ('config ipv6 ...')
@@ -10984,6 +11011,8 @@ def del_subinterface(ctx, subinterface_name):
         sub_intfs = [k for k,v in subintf_config_db.items() if type(k) != tuple]
         if subinterface_name not in sub_intfs:
             ctx.fail("{} does not exists".format(subinterface_name))
+
+    ipv6_nd.clear_interface_nd_config(config_db, subinterface_name)
 
     ips = {}
     ips = [ k[1] for k in config_db.get_table('VLAN_SUB_INTERFACE') if type(k) == tuple and k[0] == subinterface_name ]
