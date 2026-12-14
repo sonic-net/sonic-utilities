@@ -3,12 +3,13 @@
 """
     Script to show Ipv4/Ipv6 neighbor entries
 
-    usage: nbrshow [-h] [-ip IPADDR] [-if IFACE] [-d DISPLAY] [-n NAMESPACE] v
+    usage: nbrshow [-h] [-ip IPADDR] [-if IFACE] [-c] [-d DISPLAY] [-n NAMESPACE] v
     optional arguments:
         -ip IPADDR, --ipaddr IPADDR
                         Neighbor for a specific address
         -if IFACE, --iface IFACE
                         Neighbors learned on specific L3 interface
+        -c, --count     Display only the number of entries
         -d DISPLAY, --display DISPLAY
                         Display all interfaces or only external interfaces
         -n NAMESPACE, --namespace NAMESPACE
@@ -28,6 +29,8 @@
     ---------  -----------------  ---------------  ------  ---------
     fc00::72   52:54:00:87:8f:2c  PortChannel0001  -       REACHABLE
     Total number of entries 1
+    admin@str:~$ nbrshow -4 -c
+    Total number of entries 10
 
 """
 import argparse
@@ -42,6 +45,7 @@ from swsscommon.swsscommon import SonicV2Connector, SonicDBConfig
 from tabulate import tabulate
 from utilities_common import multi_asic as multi_asic_util
 from utilities_common import constants
+from utilities_common.general import bulk_hgetall, get_vlan_id_map_from_bvids
 
 
 """
@@ -54,7 +58,7 @@ class NbrBase(object):
     HEADER = []
     NBR_COUNT = 0
 
-    def __init__(self, cmd, namespace=None):
+    def __init__(self, cmd, namespace=None, count=False):
         super(NbrBase, self).__init__()
         self.namespace = namespace
 
@@ -70,60 +74,70 @@ class NbrBase(object):
         else:
             self.db = SonicV2Connector(host="127.0.0.1")
 
-        self.if_name_map, self.if_oid_map = port_util.get_interface_oid_map(self.db)
-        self.if_br_oid_map = port_util.get_bridge_port_map(self.db)
-        self.fetch_fdb_data()
+        self.fdb_port_map = {}
         self.cmd = cmd
+        self.count = count
         self.err = None
         self.nbrdata = []
         return
 
-    def fetch_fdb_data(self):
+    def fetch_fdb_data(self, vlan_macs):
         """
-            Fetch FDB entries from ASIC DB.
-            @Todo, this code can be reused
+            Map each (vlan id, mac) in vlan_macs to the port of its FDB entry in ASIC DB.
+            Only the FDB entries of these neighbors are read.
         """
-        self.db.connect(self.db.ASIC_DB)
-        self.bridge_mac_list = []
+        self.fdb_port_map = {}
+        if not vlan_macs:
+            return
 
+        _, if_oid_map = port_util.get_interface_oid_map(self.db)
+        if_br_oid_map = port_util.get_bridge_port_map(self.db)
+        if not if_br_oid_map:
+            return
+
+        self.db.connect(self.db.ASIC_DB)
         fdb_str = self.db.keys('ASIC_DB', "ASIC_STATE:SAI_OBJECT_TYPE_FDB_ENTRY:*")
         if not fdb_str:
             return
 
-        if self.if_br_oid_map is None:
-            return
-
-        oid_pfx = len("oid:0x")
+        macs = {mac for _, mac in vlan_macs}
+        fdb_keys = []
         for s in fdb_str:
-            fdb_entry = s
-            fdb = json.loads(fdb_entry .split(":", 2)[-1])
-            if not fdb:
-                continue
+            fdb = json.loads(s.split(":", 2)[-1])
+            if fdb and fdb.get("mac") in macs:
+                fdb_keys.append((s, fdb))
 
-            ent = self.db.get_all('ASIC_DB', s, blocking=True)
-            br_port_id = ent["SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID"][oid_pfx:]
-            if br_port_id not in self.if_br_oid_map:
-                continue
-            port_id = self.if_br_oid_map[br_port_id]
-            if port_id in self.if_oid_map:
-                if_name = self.if_oid_map[port_id]
-            else:
-                if_name = port_id
+        bvid_tlb = get_vlan_id_map_from_bvids(self.db, {fdb["bvid"] for _, fdb in fdb_keys
+                                                       if 'vlan' not in fdb and 'bvid' in fdb})
+        matched = []
+        for s, fdb in fdb_keys:
             if 'vlan' in fdb:
                 vlan_id = fdb["vlan"]
             elif 'bvid' in fdb:
-                try:
-                    vlan_id = port_util.get_vlan_id_from_bvid(self.db, fdb["bvid"])
-                    if vlan_id is None:
-                        # the case could be happened if the FDB entry has created with linking to
-                        # default VLAN 1, which is not present in the system
-                        continue
-                except Exception:
-                    vlan_id = fdb["bvid"]
+                if fdb["bvid"] not in bvid_tlb:
                     print("Failed to get Vlan id for bvid {}\n".format(fdb["bvid"]))
-            self.bridge_mac_list.append((int(vlan_id),) + (fdb["mac"],) + (if_name,))
+                    continue
+                vlan_id = bvid_tlb[fdb["bvid"]]
+                if vlan_id is None:
+                    # the case could be happened if the FDB entry has created with linking to
+                    # default VLAN 1, which is not present in the system
+                    continue
+            else:
+                continue
+            vlan_mac = (int(vlan_id), fdb["mac"])
+            if vlan_mac in vlan_macs:
+                matched.append((s, vlan_mac))
 
-        return
+        oid_pfx = len("oid:0x")
+        fdb_ents = bulk_hgetall(self.db, 'ASIC_DB', [s for s, _ in matched])
+        for (_, vlan_mac), ent in zip(matched, fdb_ents):
+            if "SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID" not in ent:
+                continue
+            br_port_id = ent["SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID"][oid_pfx:]
+            if br_port_id not in if_br_oid_map:
+                continue
+            port_id = if_br_oid_map[br_port_id]
+            self.fdb_port_map.setdefault(vlan_mac, if_oid_map.get(port_id, port_id))
 
     def fetch_nbr_data(self):
         """
@@ -152,6 +166,15 @@ class NbrBase(object):
             Display formatted Neighbor entries (ARP/IPv6 Neigh).
         """
 
+        if self.count:
+            if multi_asic.is_multi_asic() and self.namespace is not None:
+                print("Namespace: {}".format(self.namespace))
+            print("Total number of entries {0} ".format(len(self.nbrdata)))
+            return
+
+        self.fetch_fdb_data({(int(re.search(r'\d+', ent[2]).group()), ent[1].upper())
+                             for ent in self.nbrdata if 'Vlan' in ent[2]})
+
         output = []
 
         for ent in self.nbrdata:
@@ -161,13 +184,8 @@ class NbrBase(object):
             if 'Vlan' in ent[2]:
                 vlanid = int(re.search(r'\d+', ent[2]).group())
                 mac = ent[1].upper()
-                fdb_ent = next((fdb for fdb in self.bridge_mac_list[:]
-                               if fdb[0] == vlanid and fdb[1] == mac), None)
                 vlan = vlanid
-                if fdb_ent is not None:
-                    ent[2] = fdb_ent[2]
-                else:
-                    ent[2] = '-'
+                ent[2] = self.fdb_port_map.get((vlanid, mac), '-')
             ent.insert(vpos, vlan)
             output.append(ent)
 
@@ -188,7 +206,7 @@ class ArpShow(NbrBase):
     HEADER = ['Address', 'MacAddress', 'Iface', 'Vlan']
     CMD = ["/usr/sbin/arp", "-n"]
 
-    def __init__(self, ipaddr, iface, namespace=None):
+    def __init__(self, ipaddr, iface, namespace=None, count=False):
 
         cmd = list(self.CMD)
         if iface is not None:
@@ -197,7 +215,7 @@ class ArpShow(NbrBase):
         if ipaddr is not None:
             cmd += ['--', ipaddr]
 
-        NbrBase.__init__(self, cmd, namespace)
+        NbrBase.__init__(self, cmd, namespace, count)
         return
 
     def display(self):
@@ -228,7 +246,7 @@ class NeighShow(NbrBase):
     HEADER = ['Address', 'MacAddress', 'Iface', 'Vlan', 'Status']
     CMD = ["/bin/ip", "-6", "neigh", "show"]
 
-    def __init__(self, ipaddr, iface, namespace=None):
+    def __init__(self, ipaddr, iface, namespace=None, count=False):
 
         cmd = list(self.CMD)
         if ipaddr is not None:
@@ -238,7 +256,7 @@ class NeighShow(NbrBase):
             cmd += ['dev', iface]
 
         self.iface = iface
-        NbrBase.__init__(self, cmd, namespace)
+        NbrBase.__init__(self, cmd, namespace, count)
         return
 
     def display(self):
@@ -282,6 +300,8 @@ def main():
                         help='Neighbor for a specific address', default=None)
     parser.add_argument('-if', '--iface', type=str,
                         help='Neighbors learned on specific L3 interface', default=None)
+    parser.add_argument('-c', '--count', action='store_true',
+                        help='Display only the number of entries', default=False)
     parser.add_argument('v', help='IP Version -4 or -6')
     parser = multi_asic_util.multi_asic_args(parser)
 
@@ -300,10 +320,10 @@ def main():
             namespace = ns if ns != constants.DEFAULT_NAMESPACE else None
 
             if (args.v == '-6'):
-                neigh = NeighShow(args.ipaddr, args.iface, namespace)
+                neigh = NeighShow(args.ipaddr, args.iface, namespace, args.count)
                 neigh.display()
             else:
-                arp = ArpShow(args.ipaddr, args.iface, namespace)
+                arp = ArpShow(args.ipaddr, args.iface, namespace, args.count)
                 arp.display()
 
             # Add a newline between namespaces for readability

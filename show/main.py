@@ -426,9 +426,10 @@ def event_counters():
 @cli.command()
 @click.argument('ipaddress', required=False)
 @click.option('-if', '--iface')
+@click.option('-c', '--count', is_flag=True, help="Display only the number of entries")
 @multi_asic_util.multi_asic_click_options
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
-def arp(ipaddress, iface, namespace, display, verbose):
+def arp(ipaddress, iface, count, namespace, display, verbose):
     """Show IP ARP table"""
     cmd = ['nbrshow', '-4']
 
@@ -448,6 +449,9 @@ def arp(ipaddress, iface, namespace, display, verbose):
 
     cmd += ['-d', str(display)]
 
+    if count:
+        cmd += ['-c']
+
     run_command(cmd, display_cmd=verbose)
 
 #
@@ -457,9 +461,10 @@ def arp(ipaddress, iface, namespace, display, verbose):
 @cli.command()
 @click.argument('ip6address', required=False)
 @click.option('-if', '--iface')
+@click.option('-c', '--count', is_flag=True, help="Display only the number of entries")
 @multi_asic_util.multi_asic_click_options
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
-def ndp(ip6address, iface, namespace, display, verbose):
+def ndp(ip6address, iface, count, namespace, display, verbose):
     """Show IPv6 Neighbour table"""
     cmd = ['nbrshow', '-6']
 
@@ -473,6 +478,9 @@ def ndp(ip6address, iface, namespace, display, verbose):
         cmd += ['-n', str(namespace)]
 
     cmd += ['-d', str(display)]
+
+    if count:
+        cmd += ['-c']
 
     run_command(cmd, display_cmd=verbose)
 
