@@ -1,5 +1,6 @@
 import json
 import copy
+from pathlib import Path
 import pytest
 from unittest import mock
 
@@ -7,6 +8,11 @@ from click.testing import CliRunner
 
 import config.main as config
 from utilities_common import dhcp_relay_migration as migration
+
+
+@pytest.fixture(autouse=True)
+def scripts_on_path(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
 
 
 def test_reload_rejects_invalid_helpers_before_stopping_services(tmp_path, monkeypatch):
@@ -120,7 +126,7 @@ def test_relay_failure_isolated_and_readiness_scoped_to_namespace(monkeypatch, n
             mock.patch.object(migration, "migrate_database") as database, \
             mock.patch.object(migration, "migrate_saved_config") as saved:
         if failure == "database":
-            database.side_effect = ValueError("Vlan1000 invalid source_interface")
+            database.side_effect = ValueError("Vlan1000\ninvalid source_interface")
         elif failure == "saved":
             saved.side_effect = OSError("No space left on device")
         migrator.migrate_dhcp_relay()
@@ -134,6 +140,7 @@ def test_relay_failure_isolated_and_readiness_scoped_to_namespace(monkeypatch, n
     if failure:
         assert ("state", "ready") not in writes
         assert any(field == "error" and value for field, value in writes)
+        assert all("\n" not in value and "\r" not in value for field, value in writes if field == "error")
     else:
         suffix = namespace.removeprefix("asic") if namespace else ""
         saved.assert_called_once_with("/etc/sonic/config_db{}.json".format(suffix))
@@ -206,3 +213,17 @@ def test_boot_fallback_loads_raw_helpers_for_isolated_migration(tmp_path, monkey
     written = database.mod_config.call_args.args[0]
     assert written["VLAN"]["Vlan1000"]["dhcp_servers"] == ["invalid"]
     assert "DHCPV4_RELAY" not in written
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_explicit_relay_migration_command_reports_failure(monkeypatch, success):
+    import db_migrator
+    import sys
+    migrator = mock.Mock()
+    migrator.migrate_dhcp_relay.return_value = success
+    monkeypatch.setattr(sys, "argv", ["db_migrator.py", "-o", "migrate_dhcp_relay"])
+    with mock.patch.object(db_migrator, "SonicDBConfig"), \
+            mock.patch.object(db_migrator, "DBMigrator", return_value=migrator), \
+            pytest.raises(SystemExit) as result:
+        db_migrator.main()
+    assert result.value.code == (0 if success else 1)

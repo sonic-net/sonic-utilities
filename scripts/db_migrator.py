@@ -1521,12 +1521,14 @@ class DBMigrator():
         except Exception as exc:
             # A failed relay import must not block management, swss or routing.
             # start_dhcp4relay.sh refuses to run until this is repaired.
-            state.set(state.STATE_DB, key, "error", str(exc))
+            error = " ".join(str(exc).splitlines())
+            state.set(state.STATE_DB, key, "error", error)
             state.set(state.STATE_DB, key, "state", "failed")
-            log.log_error("DHCP relay conversion failed in {}: {}".format(self.namespace or "host", exc))
-            return
+            log.log_error("DHCP relay conversion failed in {}: {}".format(self.namespace or "host", error))
+            return False
         state.set(state.STATE_DB, key, "error", "")
         state.set(state.STATE_DB, key, "state", "ready")
+        return True
 
     def migrate(self):
         version = self.get_version()
@@ -1586,6 +1588,8 @@ def main():
             dbmgtr = DBMigrator(namespace)
 
         result = getattr(dbmgtr, operation)()
+        if operation == "migrate_dhcp_relay":
+            sys.exit(1 if result is False else 0)
         if result:
             print(str(result))
 
