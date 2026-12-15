@@ -2,8 +2,20 @@
 
 import os
 
-from utilities_common.redis_protection import REDIS_ENDPOINT_POLICY
+import click
+
+from utilities_common.redis_protection import InvalidRedisEndpointPolicy, REDIS_ENDPOINT_POLICY
 from utilities_common.redis_protection import redis_socket_is_protected as _redis_socket_is_protected
+
+
+class RedisPolicyGroup(click.Group):
+    """Report an invalid Redis endpoint policy at the command boundary."""
+
+    def invoke(self, ctx):
+        try:
+            return super().invoke(ctx)
+        except InvalidRedisEndpointPolicy as exc:
+            raise click.ClickException(str(exc)) from exc
 
 
 def redis_socket_is_protected(db_name, namespace=""):

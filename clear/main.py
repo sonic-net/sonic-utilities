@@ -9,7 +9,7 @@ from sonic_py_common import multi_asic, device_info
 from flow_counter_util.route import exit_if_route_flow_counter_not_support
 from utilities_common import util_base
 from utilities_common.db import Db
-from utilities_common.redis_transport import cli_uses_unix_socket
+from utilities_common.redis_transport import RedisPolicyGroup, cli_uses_unix_socket
 from swsscommon.swsscommon import ConfigDBConnector
 from show.plugins.pbh import read_pbh_counters
 from config.plugins.pbh import serialize_pbh_counters
@@ -40,8 +40,7 @@ class Config(object):
 _config = None
 
 
-
-class AliasedGroup(click.Group):
+class AliasedGroup(RedisPolicyGroup):
     """This subclass of click.Group supports abbreviations and
        looking up aliases in a config file with a bit of magic.
     """

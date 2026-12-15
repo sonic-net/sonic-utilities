@@ -12,8 +12,7 @@ import utilities_common.multi_asic as multi_asic_util
 from importlib import reload
 from natsort import natsorted
 from sonic_py_common import device_info
-from utilities_common.redis_protection import InvalidRedisEndpointPolicy
-from utilities_common.redis_transport import cli_uses_unix_socket
+from utilities_common.redis_transport import RedisPolicyGroup, cli_uses_unix_socket
 from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector
 from tabulate import tabulate
 from utilities_common import util_base
@@ -288,12 +287,8 @@ CONTEXT_SETTINGS = dict(help_option_names=['-h', '--help', '-?'])
 #
 
 
-class ShowGroup(clicommon.AliasedGroup):
-    def invoke(self, ctx):
-        try:
-            return super().invoke(ctx)
-        except InvalidRedisEndpointPolicy as exc:
-            raise click.ClickException(str(exc)) from exc
+class ShowGroup(clicommon.AliasedGroup, RedisPolicyGroup):
+    pass
 
 
 # This is our entrypoint - the main "show" command

@@ -1,6 +1,7 @@
-"""Keep mux local transport explicit, including when TCP metadata is unavailable."""
+"""Exercise local Redis transport selection and CLI policy errors."""
 
 import ast
+from importlib import import_module
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -104,6 +105,62 @@ def test_show_muxcable_reports_invalid_policy_on_one_line(tmp_path, monkeypatch,
     assert result.exit_code == 1
     assert result.output == f'Error: Invalid Redis endpoint policy in {policy}\n'
     connect.assert_not_called()
+
+
+@pytest.fixture
+def malformed_policy(tmp_path, monkeypatch):
+    policy = tmp_path / 'local.json'
+    policy.write_text('bad json')
+    monkeypatch.setattr(redis_protection, 'REDIS_ENDPOINT_POLICY', policy)
+    monkeypatch.delenv('SONIC_REDIS_TRANSPORT', raising=False)
+    return f'Error: Invalid Redis endpoint policy in {policy}\n'
+
+
+@pytest.mark.parametrize('module, entry_point, args', [
+    ('clear.main', 'cli', ['pbh', 'statistics']),
+    ('pfcwd.main', 'cli', ['show', 'stats']),
+    ('consutil.main', 'consutil', ['show']),
+    ('consutil.main', 'consutil', ['refresh-state', '1']),
+    ('connect.main', 'connect', ['line', '1']),
+    ('config.main', 'config', ['mirror_session', 'remove', 'session1']),
+])
+def test_redis_commands_report_invalid_policy_on_one_line(
+        monkeypatch, malformed_policy, module, entry_point, args):
+    command_module = import_module(module)
+    command = getattr(command_module, entry_point)
+    if module == 'config.main':
+        monkeypatch.setattr(command_module.os, 'geteuid', lambda: 0)
+        monkeypatch.setattr(command_module, 'Db', Mock())
+        monkeypatch.setattr(command_module.multi_asic, 'get_all_namespaces', lambda: {'front_ns': []})
+    elif args[0] == 'refresh-state':
+        monkeypatch.setattr(command_module, 'require_root', Mock())
+
+    result = CliRunner().invoke(command, args)
+
+    assert result.exit_code == 1
+    lines = result.output.splitlines(keepends=True)
+    if module == 'config.main':
+        # Mirror removal reports its normal lock acquisition and release on stdout.
+        lines = [line for line in lines if not line.startswith(('Acquired lock on ', 'Released lock on '))]
+    assert lines == [malformed_policy]
+
+
+def test_console_session_reports_invalid_policy_and_reaps_child(monkeypatch, capsys, malformed_policy):
+    from consutil import lib
+
+    child = Mock()
+    child.poll.return_value = None
+    monkeypatch.setattr(lib.subprocess, 'Popen', Mock(return_value=child))
+    refresh = Mock()
+    monkeypatch.setattr(lib.subprocess, 'run', refresh)
+
+    assert lib.run_console_session_cli('1', 'picocom /dev/ttyUSB1-PTS') == 1
+    capture = capsys.readouterr()
+    assert capture.out == ''
+    assert capture.err == malformed_policy
+    child.terminate.assert_called_once_with()
+    child.wait.assert_called_once_with(timeout=5)
+    refresh.assert_not_called()
 
 
 def test_front_end_discovery_uses_config_db_transport_per_namespace(tmp_path, monkeypatch):

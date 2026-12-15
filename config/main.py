@@ -48,7 +48,7 @@ import utilities_common.multi_asic as multi_asic_util
 from utilities_common.flock import try_lock
 from utilities_common import hft as hft_common
 from utilities_common import port_mirror
-from utilities_common.redis_transport import redis_socket_is_protected
+from utilities_common.redis_transport import RedisPolicyGroup, redis_socket_is_protected
 from utilities_common.mirror import connect_mirror_session_state_db, is_mirror_session_label_capable
 
 from .utils import log
@@ -1946,8 +1946,12 @@ def check_dhcpv4_relay_dependencies(db, object_name, object_type):
             raise ValueError("Unsupported object_type: {}".format(object_type))
 
 
+class ConfigGroup(clicommon.AbbreviationGroup, RedisPolicyGroup):
+    pass
+
+
 # This is our main entrypoint - the main 'config' command
-@click.group(cls=clicommon.AbbreviationGroup, context_settings=CONTEXT_SETTINGS)
+@click.group(cls=ConfigGroup, context_settings=CONTEXT_SETTINGS)
 @click.pass_context
 def config(ctx):
     """SONiC command line - 'config' command"""

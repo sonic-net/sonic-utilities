@@ -4,7 +4,6 @@
 # Helper code for CLI for interacting with switches via console device
 #
 
-from utilities_common.redis_transport import redis_socket_is_protected
 import json
 import os
 import re
@@ -20,6 +19,8 @@ import click
 import pexpect  # noqa: F401
 from sonic_py_common import device_info
 from sonic_py_common.general import getstatusoutput_noshell_pipe
+from utilities_common.redis_protection import InvalidRedisEndpointPolicy
+from utilities_common.redis_transport import redis_socket_is_protected
 
 ERR_DISABLE = 1
 ERR_CMD = 2
@@ -112,7 +113,7 @@ trap forward_signal HUP INT TERM
 
 printf 'Successful connection to line [%s]\nPress ^%s ^X to disconnect\n' "$LINE_NUM" "$ESCAPE_DISPLAY"
 python3 -c \
-'import sys; from consutil.lib import run_console_session; sys.exit(run_console_session(sys.argv[1], sys.argv[2]))' \
+'import sys; from consutil.lib import run_console_session_cli; sys.exit(run_console_session_cli(*sys.argv[1:3]))' \
     "$LINE_NUM" "$PICOCOM_CMD" < /dev/tty > /dev/tty 2>&1 &
 picocom_pid=$!
 wait "$picocom_pid"
@@ -568,6 +569,15 @@ def run_console_session(line, command):
         for number, handler in previous.items():
             signal.signal(number, handler)
         _refresh_session_state(line)
+
+
+def run_console_session_cli(line, command):
+    try:
+        return run_console_session(line, command)
+    except InvalidRedisEndpointPolicy as exc:
+        error = click.ClickException(str(exc))
+        error.show()
+        return error.exit_code
 
 
 def initialize_console_runtime(db):

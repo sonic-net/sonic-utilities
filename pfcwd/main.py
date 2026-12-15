@@ -15,7 +15,7 @@ from utilities_common import multi_asic as multi_asic_util
 from utilities_common import constants
 from utilities_common.db import Db
 from utilities_common.general import load_db_config
-from utilities_common.redis_transport import cli_uses_unix_socket
+from utilities_common.redis_transport import RedisPolicyGroup, cli_uses_unix_socket
 from sonic_py_common import logger
 from pfcwd.hw_range import (  # noqa: F401 -- also used as pfcwd.main.<name>
     DETECTION_TIME_RANGE, RESTORATION_TIME_RANGE, HW_TIMERS, parse_hw_recovery_limits,
@@ -133,7 +133,7 @@ def _external_ports(config_db, port_names, namespace):
 
 
 # Main entrypoint
-@click.group()
+@click.group(cls=RedisPolicyGroup)
 def cli():
     """ SONiC PFC Watchdog """
     load_db_config()

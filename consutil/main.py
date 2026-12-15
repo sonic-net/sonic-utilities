@@ -12,6 +12,7 @@ try:
     import pwd
     import sys
     import utilities_common.cli as clicommon
+    from utilities_common.redis_transport import RedisPolicyGroup
 
     from tabulate import tabulate
     from .lib import (
@@ -33,7 +34,7 @@ except ImportError as e:
     raise ImportError("%s - required module not found" % str(e))
 
 
-@click.group()
+@click.group(cls=RedisPolicyGroup)
 @click.pass_context
 def consutil(ctx):
     """consutil - Command-line utility for interacting with switches via console device"""
