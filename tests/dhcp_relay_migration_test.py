@@ -1,5 +1,4 @@
 import copy
-import json
 import os
 import subprocess
 import time
@@ -119,7 +118,8 @@ class ConfigDB:
             for field, value in self.client.hgetall(key).items():
                 if field == "NULL":
                     continue
-                fields[field[:-1] if field.endswith("@") else field] = value.split(",") if field.endswith("@") else value
+                name = field[:-1] if field.endswith("@") else field
+                fields[name] = value.split(",") if field.endswith("@") else value
             result.setdefault(table, {})[entry] = fields
         return result
 
@@ -175,6 +175,7 @@ def test_restored_database_conversion_and_retry(database):
 
 def test_failed_validation_does_not_change_database(database):
     original = database.get_config()
+
     def fail(config):
         raise ValueError("invalid source_interface")
     with pytest.raises(ValueError, match="invalid source_interface"):
