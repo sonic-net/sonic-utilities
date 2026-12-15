@@ -4,7 +4,7 @@ from jsonpointer import JsonPointer
 
 from sonic_py_common import device_info, multi_asic
 from generic_config_updater.generic_updater import GenericUpdater, ConfigFormat
-from generic_config_updater.gu_common import EmptyTableError, genericUpdaterLogging
+from generic_config_updater.gu_common import genericUpdaterLogging
 
 class ValidatedConfigDBConnector(object):
     
@@ -95,13 +95,12 @@ class ValidatedConfigDBConnector(object):
         format = ConfigFormat.CONFIGDB.name
         config_format = ConfigFormat[format.upper()]
 
-        try:
-            # Because all writes to ConfigDB through ValidatedConfigDBConnector are simple and don't require sorting, we set sort=False to skip sorting and improve performance
-            GenericUpdater(scope=self.scope).apply_patch(patch=gcu_patch, config_format=config_format, verbose=False,
-                                                         dry_run=False, ignore_non_yang_tables=False, ignore_paths=None,
-                                                         sort=False)
-        except EmptyTableError:
-            self.validated_delete_table(table)
+        # Because all writes to ConfigDB through ValidatedConfigDBConnector are simple and don't require sorting,
+        # we set sort=False to skip sorting and improve performance.
+        # Removing the last key of a table is rewritten to a table-level remove by GenericUpdater.apply_patch.
+        GenericUpdater(scope=self.scope).apply_patch(patch=gcu_patch, config_format=config_format, verbose=False,
+                                                     dry_run=False, ignore_non_yang_tables=False, ignore_paths=None,
+                                                     sort=False)
 
     def validated_delete_table(self, table):
         gcu_patch = self.create_gcu_patch("remove", table)
