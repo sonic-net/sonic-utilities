@@ -2394,8 +2394,15 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
             click.echo("Input {} config file(s) separated by comma for multiple files ".format(num_cfg_file))
             return
 
+    # Only config-setup's forced fallback may load the previous image's raw
+    # relay data. The subsequent migrator records relay readiness separately.
+    # Live imports still validate before stopping services or clearing CONFIG_DB.
+    relay_boot_fallback = (os.environ.get("SONIC_DHCP_RELAY_BOOT_MIGRATION") == "1"
+                           and force and no_service_restart and filename is None)
+    if relay_boot_fallback:
+        log.log_warning("Loading boot configuration before isolated DHCP relay conversion")
     native_stdin_input = None
-    if file_format == 'config_db' and dhcp_relay_migration.native_only():
+    if file_format == 'config_db' and dhcp_relay_migration.native_only() and not relay_boot_fallback:
         import_files = cfg_files or [DEFAULT_CONFIG_DB_FILE] + [
             "/etc/sonic/config_db{}.json".format(index)
             for index in range(num_cfg_file - 1)
@@ -2526,7 +2533,7 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
 
             if file_format == 'config_db':
                 file_input = read_json_file(file)
-                if dhcp_relay_migration.native_only():
+                if dhcp_relay_migration.native_only() and not relay_boot_fallback:
                     file_input = dhcp_relay_migration.normalize_config(file_input)
                 if not load_sysinfo:
                     load_sysinfo = load_sysinfo_if_missing(file_input)

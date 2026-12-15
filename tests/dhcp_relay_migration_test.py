@@ -8,7 +8,7 @@ import pytest
 from utilities_common import dhcp_relay_migration as migration
 
 
-@pytest.mark.parametrize("selector", [None, "False", "false", False])
+@pytest.mark.parametrize("selector", [None, "False", "false", "true", False])
 def test_isc_helpers_win_over_dormant_native_options(selector):
     source = {"VLAN": {"Vlan1000": {"vlanid": "1000", "dhcp_servers": ["192.0.2.2", "192.0.2.1"]}},
               "DHCPV4_RELAY": {"Vlan1000": {"dhcpv4_servers": ["198.51.100.9"],
@@ -25,7 +25,7 @@ def test_isc_helpers_win_over_dormant_native_options(selector):
     assert migration.normalize_config(result) == result
 
 
-@pytest.mark.parametrize("selector", ["True", "true", True])
+@pytest.mark.parametrize("selector", ["True", True])
 def test_native_settings_and_unrelated_configuration_survive(selector):
     source = {"DEVICE_METADATA": {"localhost": {migration.SELECTOR: selector}},
               "VLAN": {"Vlan1000": {"dhcp_servers": ["192.0.2.1"]}},
@@ -196,7 +196,8 @@ def test_partial_import_preserves_other_vlans_and_removes_staged_options(databas
 
 
 def test_full_saved_import_uses_previous_default_when_selector_is_missing(database):
-    source = {"DEVICE_METADATA": {"localhost": {"hostname": "switch"}},
+    source = {"VERSIONS": {"DATABASE": {"VERSION": "version_202605_01"}},
+              "DEVICE_METADATA": {"localhost": {"hostname": "switch"}},
               "VLAN": {"Vlan1000": {"dhcp_servers": ["192.0.2.3"]}},
               "DHCPV4_RELAY": {"Vlan1000": {"dhcpv4_servers": ["198.51.100.1"]}}}
     migration.load_config(database, source, validate=lambda data: None)
@@ -225,3 +226,57 @@ def test_partial_native_deletion_is_preserved(database, fragment):
     migration.migrate_database(database, validate=lambda data: None)
     migration.load_config(database, fragment, validate=lambda data: None)
     assert not database.client.exists("DHCPV4_RELAY|Vlan1000")
+
+
+def test_native_fragment_with_hostname_preserves_helpers_and_options(database):
+    migration.migrate_database(database, validate=lambda data: None)
+    database.client.hset("DHCPV4_RELAY|Vlan1000", "source_interface", "Loopback1")
+    migration.load_config(database, {
+        "DEVICE_METADATA": {"localhost": {"hostname": "renamed"}},
+        "DHCPV4_RELAY": {"Vlan1000": {"max_hop_count": "8"}},
+    }, validate=lambda data: None)
+    row = database.client.hgetall("DHCPV4_RELAY|Vlan1000")
+    assert row["dhcpv4_servers@"] == "192.0.2.1"
+    assert row["source_interface"] == "Loopback1"
+    assert row["max_hop_count"] == "8"
+    assert database.client.hget("DEVICE_METADATA|localhost", "hostname") == "renamed"
+
+
+def test_hostname_fragment_does_not_change_source_selection():
+    fragment = {"DEVICE_METADATA": {"localhost": {"hostname": "renamed"}}}
+    assert migration.normalize_config(fragment, partial=True) == fragment
+
+
+def test_unrelated_import_does_not_validate_or_change_relay(database):
+    before = database.client.hgetall("VLAN|Vlan1000")
+    database.client.hset("DEPLOYMENT_EXTENSION|local", "value", "retained")
+
+    def fail(config):
+        pytest.fail("An unrelated import must not add relay validation")
+
+    migration.load_config(database, {"NTP_SERVER": {"192.0.2.123": {}}}, validate=fail)
+    assert database.client.hgetall("VLAN|Vlan1000") == before
+    assert database.client.hget("DEPLOYMENT_EXTENSION|local", "value") == "retained"
+    assert database.client.hgetall("NTP_SERVER|192.0.2.123") == {"NULL": "NULL"}
+
+
+def test_relay_import_validates_before_any_change(database):
+    original = database.get_config()
+
+    def fail(config):
+        raise ValueError("invalid relay source")
+
+    with pytest.raises(ValueError, match="invalid relay source"):
+        migration.load_config(database, {"DHCPV4_RELAY": {"Vlan1000": {"source_interface": "missing"}}},
+                              validate=fail)
+    assert database.get_config() == original
+
+
+def test_lowercase_true_import_uses_isc_helpers(database):
+    migration.load_config(database, {
+        "DEVICE_METADATA": {"localhost": {migration.SELECTOR: "true"}},
+        "VLAN": {"Vlan1000": {"dhcp_servers": ["192.0.2.3"]}},
+        "DHCPV4_RELAY": {"Vlan1000": {"dhcpv4_servers": ["198.51.100.1"], "max_hop_count": "2"}},
+    }, validate=lambda data: None)
+    assert database.client.hgetall("DHCPV4_RELAY|Vlan1000") == {
+        "dhcpv4_servers@": "192.0.2.3", "agent_relay_mode": "discard", "max_hop_count": "10"}

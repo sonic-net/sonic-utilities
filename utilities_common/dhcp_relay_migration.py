@@ -10,6 +10,11 @@ import tempfile
 NATIVE_ONLY_MARKER = "/usr/share/sonic/dhcpv4-relay-native-only"
 SELECTOR = "has_sonic_dhcpv4_relay"
 ISC_DEFAULTS = {"agent_relay_mode": "discard", "max_hop_count": "10"}
+MIGRATION_STATE_KEY = "DHCP_RELAY_MIGRATION|STATE"
+RELAY_CONFIG_TABLES = {
+    "DHCPV4_RELAY", "VLAN", "PORT", "PORTCHANNEL", "LOOPBACK_INTERFACE",
+    "VRF", "DEVICE_METADATA",
+}
 
 
 def native_only():
@@ -49,13 +54,13 @@ def normalize_config(config, partial=False, native_selected=None):
     metadata = metadata_table.get("localhost", {})
     if not isinstance(metadata, dict):
         raise ValueError("DEVICE_METADATA localhost must be an object")
-    if partial and "localhost" in metadata_table:
-        partial = False
     selector = metadata.get(SELECTOR)
     allowed_selectors = ("True", "False", "true", "false", True, False)
     if selector is not None and (type(selector) not in (str, bool) or selector not in allowed_selectors):
         raise ValueError("Invalid {} value".format(SELECTOR))
-    selected = selector in ("True", "true", True) if native_selected is None else native_selected
+    # The old Supervisor template selected native only for the exact
+    # string "True"; lowercase "true" was valid metadata but still ran ISC.
+    selected = (selector == "True" or selector is True) if native_selected is None else native_selected
     vlans = result.get("VLAN", {})
     relays = result.get("DHCPV4_RELAY", {})
     if partial and vlans is None:
@@ -96,7 +101,7 @@ def normalize_config(config, partial=False, native_selected=None):
                 row.pop("dhcp_servers")
     if relays or ("DHCPV4_RELAY" in result and result["DHCPV4_RELAY"] is not None):
         result["DHCPV4_RELAY"] = relays
-    if not partial or metadata or "VLAN" in result or "DHCPV4_RELAY" in result:
+    if not partial or SELECTOR in metadata or "VLAN" in result or "DHCPV4_RELAY" in result:
         result.setdefault("DEVICE_METADATA", {}).setdefault("localhost", {})[SELECTOR] = "True"
     return result
 
@@ -220,7 +225,7 @@ def migrate_database(config_db, validate=validate_relay_config):
     _commit(config_db, normalize_config, validate)
 
 
-def load_config(config_db, fragment, validate=validate_config):
+def load_config(config_db, fragment, validate=validate_relay_config):
     """Merge an import while replacing converted ISC entries as complete rows."""
     if not isinstance(fragment, dict):
         raise ValueError("Configuration must be a JSON object")
@@ -230,8 +235,11 @@ def load_config(config_db, fragment, validate=validate_config):
     metadata = metadata_table.get("localhost")
     if metadata is not None and not isinstance(metadata, dict):
         raise ValueError("DEVICE_METADATA localhost must be an object")
-    full_file = metadata is not None
-    native_source = metadata is not None and metadata.get(SELECTOR) in ("True", "true", True)
+    # Saved ConfigDB dumps include the database version. DEVICE_METADATA
+    # alone is also common in partial hostname/platform updates.
+    full_file = "DATABASE" in (fragment.get("VERSIONS") or {})
+    selector = (metadata or {}).get(SELECTOR)
+    native_source = selector == "True" or selector is True
     converted = normalize_config(fragment, partial=not full_file)
 
     def merge(current):
@@ -267,7 +275,8 @@ def load_config(config_db, fragment, validate=validate_config):
     keys = [table + "|" + key for table, entries in converted.items()
             if isinstance(entries, dict) for key in entries]
     keys += ["DHCPV4_RELAY|" + vlan for vlan in (fragment.get("VLAN") or {})]
-    _commit(config_db, merge, validate, keys)
+    validator = validate if RELAY_CONFIG_TABLES.intersection(fragment) else lambda config: None
+    _commit(config_db, merge, validator, keys)
 
 
 def persist_config(path, config):

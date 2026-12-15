@@ -94,5 +94,7 @@ class FilesLoader:
 
         raise ValueError(f"There is no file called '{file_name}' in 'files/' directory")
 
+# The generic leaf-list fixtures use inactive IPv6 values in VLAN.dhcp_servers
+# so they remain valid with both the old and native-only relay models.
 # Files.File_Name will look for a file called "file_name" in the "files/" directory
 Files = FilesLoader()

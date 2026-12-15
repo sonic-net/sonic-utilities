@@ -47,7 +47,8 @@ def test_boot_conversion_runs_even_when_schema_version_is_current(monkeypatch):
     migrator.common_migration_ops = mock.Mock()
     monkeypatch.setattr(migration, "native_only", lambda: True)
     with mock.patch.object(migration, "migrate_database") as database, \
-            mock.patch.object(migration, "migrate_saved_config") as saved:
+            mock.patch.object(migration, "migrate_saved_config") as saved, \
+            mock.patch.object(db_migrator, "SonicV2Connector"):
         migrator.migrate()
     database.assert_called_once_with(migrator.configDB)
     saved.assert_called_once_with("/etc/sonic/config_db.json")
@@ -104,3 +105,104 @@ def test_native_reload_writes_converted_helpers(tmp_path, monkeypatch):
     assert written["DHCPV4_RELAY"]["Vlan1000"]["max_hop_count"] == "10"
     assert "dhcp_servers" not in written["VLAN"]["Vlan1000"]
     assert written["DEVICE_METADATA"]["localhost"][migration.SELECTOR] == "True"
+
+
+@pytest.mark.parametrize("namespace", [None, "asic0", "asic1"])
+@pytest.mark.parametrize("failure", ["database", "saved", None])
+def test_relay_failure_isolated_and_readiness_scoped_to_namespace(monkeypatch, namespace, failure):
+    import db_migrator
+    migrator = db_migrator.DBMigrator.__new__(db_migrator.DBMigrator)
+    migrator.namespace = namespace
+    migrator.configDB = mock.Mock()
+    monkeypatch.setattr(migration, "native_only", lambda: True)
+    state = mock.Mock()
+    with mock.patch.object(db_migrator, "SonicV2Connector", return_value=state) as connector, \
+            mock.patch.object(migration, "migrate_database") as database, \
+            mock.patch.object(migration, "migrate_saved_config") as saved:
+        if failure == "database":
+            database.side_effect = ValueError("Vlan1000 invalid source_interface")
+        elif failure == "saved":
+            saved.side_effect = OSError("No space left on device")
+        migrator.migrate_dhcp_relay()
+    connector.assert_called_once_with(use_unix_socket_path=True, namespace=namespace)
+    assert state.set.call_args_list[0].args[2:] == ("state", "pending")
+    writes = {(call.args[2], call.args[3]) for call in state.set.call_args_list}
+    assert ("state", "pending") in writes
+    assert ("state", "failed" if failure else "ready") in writes
+    with open("/proc/sys/kernel/random/boot_id") as stream:
+        assert ("boot_id", stream.read().strip()) in writes
+    if failure:
+        assert ("state", "ready") not in writes
+        assert any(field == "error" and value for field, value in writes)
+    else:
+        suffix = namespace.removeprefix("asic") if namespace else ""
+        saved.assert_called_once_with("/etc/sonic/config_db{}.json".format(suffix))
+
+
+def test_default_server_vrf_does_not_require_explicit_vrf_row():
+    migration.validate_relay_config({
+        "VLAN": {"Vlan1000": {"vlanid": "1000"}},
+        "LOOPBACK_INTERFACE": {"Loopback1": {}},
+        "DHCPV4_RELAY": {"Vlan1000": {
+            "dhcpv4_servers": ["192.0.2.1"], "source_interface": "Loopback1",
+            "link_selection": "enable", "server_id_override": "enable",
+            "vrf_selection": "enable", "server_vrf": "default"}},
+    })
+
+
+@pytest.mark.parametrize("target", [
+    {},
+    {"DEVICE_METADATA": {}},
+    {"DEVICE_METADATA": {"localhost": {"hostname": "switch"}}},
+])
+def test_gcu_cannot_remove_native_compatibility_field(monkeypatch, target):
+    from generic_config_updater.gu_common import ConfigWrapper, IllegalPatchOperationError
+    monkeypatch.setattr(migration, "native_only", lambda: True)
+    original = {"DEVICE_METADATA": {"localhost": {migration.SELECTOR: "True", "hostname": "switch"}}}
+    with pytest.raises(IllegalPatchOperationError, match="Cannot remove.*has_sonic_dhcpv4_relay"):
+        ConfigWrapper().validate_field_operation(original, target)
+
+
+def test_retained_ipv6_does_not_block_ipv4_address_or_vrf_changes(monkeypatch):
+    monkeypatch.setattr(migration, "native_only", lambda: True)
+    from utilities_common.dhcp_relay_util import check_dhcp_relay_dependencies
+    from types import SimpleNamespace
+    from ipaddress import ip_interface
+    db = mock.Mock()
+    db.get_entry.return_value = {"dhcp_servers": ["2001:db8::1"]}
+    db.get_table.side_effect = lambda table: {
+        "VLAN_INTERFACE": {("Vlan1000", "192.0.2.1/24"): {}, "Vlan1000": {}},
+        "DHCPV4_RELAY": {},
+    }.get(table, {})
+    db.get_keys.return_value = []
+    ctx = SimpleNamespace(fail=lambda message: pytest.fail(message))
+    for operation in ("interface_ip", "interface_vrf_bind", "interface_vrf_unbind"):
+        check_dhcp_relay_dependencies(ctx, db, "Vlan1000", operation, ip_interface("192.0.2.1/24"))
+    db.get_entry.return_value = {"dhcp_servers": ["192.0.2.10", "2001:db8::1"]}
+    ctx.fail = mock.Mock()
+    check_dhcp_relay_dependencies(ctx, db, "Vlan1000", "interface_vrf_bind")
+    assert "192.0.2.10" in ctx.fail.call_args.args[0]
+    assert "2001:db8::1" not in ctx.fail.call_args.args[0]
+
+
+def test_boot_fallback_loads_raw_helpers_for_isolated_migration(tmp_path, monkeypatch):
+    source = tmp_path / "config_db.json"
+    source.write_text(json.dumps({
+        "DEVICE_METADATA": {"localhost": {"platform": "test", "mac": "00:11:22:33:44:55"}},
+        "VLAN": {"Vlan1000": {"vlanid": "1000", "dhcp_servers": ["invalid"]}},
+    }))
+    monkeypatch.setattr(config, "DEFAULT_CONFIG_DB_FILE", str(source))
+    monkeypatch.setattr(config, "INIT_CFG_FILE", str(tmp_path / "missing_init.json"))
+    monkeypatch.setattr(migration, "native_only", lambda: True)
+    monkeypatch.setenv("SONIC_DHCP_RELAY_BOOT_MIGRATION", "1")
+    client, database = mock.Mock(), mock.Mock()
+    with mock.patch.object(config, "flush_configdb", return_value=(client, database)), \
+            mock.patch.object(config, "delete_transceiver_tables"), \
+            mock.patch.object(config, "delete_bgp_peer_table"), \
+            mock.patch.object(config, "migrate_db_to_lastest"), \
+            mock.patch.object(config, "update_sonic_environment"):
+        result = CliRunner().invoke(config.config.commands["reload"], ["-y", "-n", "-f"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    written = database.mod_config.call_args.args[0]
+    assert written["VLAN"]["Vlan1000"]["dhcp_servers"] == ["invalid"]
+    assert "DHCPV4_RELAY" not in written
