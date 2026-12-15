@@ -1,0 +1,226 @@
+import copy
+import json
+import os
+import subprocess
+import time
+
+import pytest
+
+from utilities_common import dhcp_relay_migration as migration
+
+
+@pytest.mark.parametrize("selector", [None, "False", "false", False])
+def test_isc_helpers_win_over_dormant_native_options(selector):
+    source = {"VLAN": {"Vlan1000": {"vlanid": "1000", "dhcp_servers": ["192.0.2.2", "192.0.2.1"]}},
+              "DHCPV4_RELAY": {"Vlan1000": {"dhcpv4_servers": ["198.51.100.9"],
+                                            "source_interface": "Loopback1", "link_selection": "enable"}}}
+    if selector is not None:
+        source["DEVICE_METADATA"] = {"localhost": {migration.SELECTOR: selector}}
+    original = copy.deepcopy(source)
+    result = migration.normalize_config(source)
+    assert result["DHCPV4_RELAY"]["Vlan1000"] == {
+        "dhcpv4_servers": ["192.0.2.2", "192.0.2.1"],
+        "agent_relay_mode": "discard", "max_hop_count": "10"}
+    assert result["VLAN"]["Vlan1000"] == {"vlanid": "1000"}
+    assert source == original
+    assert migration.normalize_config(result) == result
+
+
+@pytest.mark.parametrize("selector", ["True", "true", True])
+def test_native_settings_and_unrelated_configuration_survive(selector):
+    source = {"DEVICE_METADATA": {"localhost": {migration.SELECTOR: selector}},
+              "VLAN": {"Vlan1000": {"dhcp_servers": ["192.0.2.1"]}},
+              "DHCPV4_RELAY": {"Vlan1000": {"dhcpv4_servers": ["198.51.100.1"],
+                                            "source_interface": "Loopback1", "max_hop_count": "7"}},
+              "DHCP_RELAY": {"Vlan1000": {"dhcpv6_servers": ["2001:db8::1"]}}}
+    result = migration.normalize_config(source)
+    assert result["DHCPV4_RELAY"] == source["DHCPV4_RELAY"]
+    assert result["DHCP_RELAY"] == source["DHCP_RELAY"]
+
+
+def test_conversion_does_not_activate_dormant_native_only_vlan():
+    source = {"VLAN": {"Vlan1000": {"vlanid": "1000"}},
+              "DHCPV4_RELAY": {"Vlan1000": {"dhcpv4_servers": ["192.0.2.1"]}}}
+    assert migration.normalize_config(source)["DHCPV4_RELAY"] == {}
+
+
+def test_mixed_helpers_do_not_enable_ipv6_or_enter_native_ipv4_table():
+    source = {"VLAN": {"Vlan1000": {"dhcp_servers": ["192.0.2.1", "2001:db8::1"]}}}
+    result = migration.normalize_config(source)
+    assert result["VLAN"]["Vlan1000"]["dhcp_servers"] == ["2001:db8::1"]
+    assert result["DHCPV4_RELAY"]["Vlan1000"]["dhcpv4_servers"] == ["192.0.2.1"]
+    assert "DHCP_RELAY" not in result
+
+
+@pytest.mark.parametrize("helpers", [["invalid"], "192.0.2.1", [42], None])
+def test_invalid_legacy_helpers_fail_before_replacement(helpers):
+    source = {"VLAN": {"Vlan1000": {"dhcp_servers": helpers}}}
+    with pytest.raises(ValueError, match="Vlan1000"):
+        migration.normalize_config(source)
+
+
+def test_partial_native_update_without_selector_is_preserved():
+    source = {"DHCPV4_RELAY": {"Vlan1000": {"max_hop_count": "8"}}}
+    assert migration.normalize_config(source, partial=True)["DHCPV4_RELAY"] == source["DHCPV4_RELAY"]
+
+
+def test_partial_ambiguous_import_requires_source_selector():
+    source = {"VLAN": {"Vlan1000": {"dhcp_servers": ["192.0.2.1"]}},
+              "DHCPV4_RELAY": {"Vlan1000": {"dhcpv4_servers": ["198.51.100.1"]}}}
+    with pytest.raises(ValueError, match="Vlan1000.*both helper tables"):
+        migration.normalize_config(source, partial=True)
+
+
+def test_multiasic_saved_file_converts_each_scope():
+    source = {"localhost": {"VLAN": {"Vlan1000": {"dhcp_servers": ["192.0.2.1"]}}},
+              "asic0": {"DEVICE_METADATA": {"localhost": {"hostname": "switch"}}}}
+    result = migration.normalize_config(source)
+    assert result["localhost"]["DHCPV4_RELAY"]["Vlan1000"]["max_hop_count"] == "10"
+    assert result["asic0"]["DEVICE_METADATA"]["localhost"][migration.SELECTOR] == "True"
+
+
+def test_saved_conversion_is_atomic_and_preserves_permissions(tmp_path, monkeypatch):
+    path = tmp_path / "config_db.json"
+    original = '{"VLAN": {"Vlan1000": {"dhcp_servers": ["192.0.2.1"]}}}'
+    path.write_text(original)
+    path.chmod(0o600)
+    replace = os.replace
+    monkeypatch.setattr(migration.os, "replace", lambda *args: (_ for _ in ()).throw(OSError("interrupted")))
+    with pytest.raises(OSError, match="interrupted"):
+        migration.migrate_saved_config(str(path), validate=lambda data: None)
+    assert path.read_text() == original
+    assert list(tmp_path.iterdir()) == [path]
+    monkeypatch.setattr(migration.os, "replace", replace)
+    migration.migrate_saved_config(str(path), validate=lambda data: None)
+    converted = path.read_bytes()
+    migration.migrate_saved_config(str(path), validate=lambda data: None)
+    assert path.read_bytes() == converted
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+class ConfigDB:
+    CONFIG_DB = 4
+
+    def __init__(self, client):
+        self.client = client
+
+    def get_redis_client(self, db):
+        assert db == self.CONFIG_DB
+        return self.client
+
+    def get_config(self):
+        result = {}
+        for key in self.client.scan_iter():
+            if "|" not in key:
+                continue
+            table, entry = key.split("|", 1)
+            entry = tuple(entry.split("|")) if "|" in entry else entry
+            fields = {}
+            for field, value in self.client.hgetall(key).items():
+                if field == "NULL":
+                    continue
+                fields[field[:-1] if field.endswith("@") else field] = value.split(",") if field.endswith("@") else value
+            result.setdefault(table, {})[entry] = fields
+        return result
+
+
+@pytest.fixture
+def database(tmp_path):
+    redis = pytest.importorskip("redis")
+    socket = str(tmp_path / "redis.sock")
+    process = subprocess.Popen(["redis-server", "--port", "0", "--unixsocket", socket,
+                                "--save", "", "--appendonly", "no"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    client = redis.Redis(unix_socket_path=socket, db=4, decode_responses=True)
+    try:
+        for _ in range(50):
+            try:
+                if client.ping():
+                    break
+            except redis.ConnectionError:
+                time.sleep(0.02)
+        else:
+            pytest.fail("Private Redis did not start")
+        client.hset("VLAN|Vlan1000", mapping={"vlanid": "1000", "dhcp_servers@": "192.0.2.1"})
+        client.hset("DEVICE_METADATA|localhost", mapping={migration.SELECTOR: "False", "hostname": "switch"})
+        yield ConfigDB(client)
+    finally:
+        client.connection_pool.disconnect()
+        process.terminate()
+        process.wait(timeout=5)
+
+
+def test_restored_database_conversion_and_retry(database):
+    client = database.client
+    calls = []
+
+    def validate(config):
+        assert config["DEVICE_METADATA"]["localhost"][migration.SELECTOR] == "True"
+        assert "dhcp_servers" not in config["VLAN"]["Vlan1000"]
+        if not calls:
+            # A concurrent update to a watched key must survive the retry.
+            client.hset("VLAN|Vlan1000", "description", "concurrent change")
+        calls.append(config)
+
+    migration.migrate_database(database, validate=validate)
+    assert len(calls) == 2
+    assert client.hget("VLAN|Vlan1000", "description") == "concurrent change"
+    assert client.hget("DHCPV4_RELAY|Vlan1000", "dhcpv4_servers@") == "192.0.2.1"
+    assert client.hget("DHCPV4_RELAY|Vlan1000", "max_hop_count") == "10"
+    assert client.hget("DEVICE_METADATA|localhost", migration.SELECTOR) == "True"
+    first = database.get_config()
+    migration.migrate_database(database, validate=lambda data: None)
+    assert database.get_config() == first
+
+
+def test_failed_validation_does_not_change_database(database):
+    original = database.get_config()
+    def fail(config):
+        raise ValueError("invalid source_interface")
+    with pytest.raises(ValueError, match="invalid source_interface"):
+        migration.migrate_database(database, validate=fail)
+    assert database.get_config() == original
+
+
+def test_partial_import_preserves_other_vlans_and_removes_staged_options(database):
+    client = database.client
+    client.hset("DHCPV4_RELAY|Vlan1000", mapping={"source_interface": "Loopback1", "link_selection": "enable"})
+    client.hset("DHCPV4_RELAY|Vlan2000", mapping={"dhcpv4_servers@": "198.51.100.2"})
+    migration.load_config(database, {"VLAN": {"Vlan1000": {"dhcp_servers": ["192.0.2.2"]}}},
+                          validate=lambda data: None)
+    assert client.hget("DHCPV4_RELAY|Vlan2000", "dhcpv4_servers@") == "198.51.100.2"
+    assert client.hgetall("DHCPV4_RELAY|Vlan1000") == {
+        "dhcpv4_servers@": "192.0.2.2", "agent_relay_mode": "discard", "max_hop_count": "10"}
+    assert client.hget("VLAN|Vlan1000", "dhcp_servers@") is None
+
+
+def test_full_saved_import_uses_previous_default_when_selector_is_missing(database):
+    source = {"DEVICE_METADATA": {"localhost": {"hostname": "switch"}},
+              "VLAN": {"Vlan1000": {"dhcp_servers": ["192.0.2.3"]}},
+              "DHCPV4_RELAY": {"Vlan1000": {"dhcpv4_servers": ["198.51.100.1"]}}}
+    migration.load_config(database, source, validate=lambda data: None)
+    assert database.client.hget("DHCPV4_RELAY|Vlan1000", "dhcpv4_servers@") == "192.0.2.3"
+
+
+def test_native_only_is_an_image_capability(tmp_path, monkeypatch):
+    marker = tmp_path / "native-only"
+    monkeypatch.setattr(migration, "NATIVE_ONLY_MARKER", str(marker))
+    assert not migration.native_only()
+    marker.touch()
+    assert migration.native_only()
+
+
+@pytest.mark.parametrize("selector", [1, "invalid", [], {}])
+def test_invalid_selector_is_rejected(selector):
+    with pytest.raises(ValueError, match=migration.SELECTOR):
+        migration.normalize_config({"DEVICE_METADATA": {"localhost": {migration.SELECTOR: selector}}})
+
+
+@pytest.mark.parametrize("fragment", [
+    {"DHCPV4_RELAY": {"Vlan1000": None}},
+    {"DHCPV4_RELAY": None},
+])
+def test_partial_native_deletion_is_preserved(database, fragment):
+    migration.migrate_database(database, validate=lambda data: None)
+    migration.load_config(database, fragment, validate=lambda data: None)
+    assert not database.client.exists("DHCPV4_RELAY|Vlan1000")

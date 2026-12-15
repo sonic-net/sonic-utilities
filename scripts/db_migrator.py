@@ -10,6 +10,7 @@ import re
 from sonic_py_common import device_info, logger
 from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector, SonicDBConfig
 from minigraph import parse_xml
+from utilities_common import dhcp_relay_migration
 from utilities_common.helper import update_config
 
 INIT_CFG_FILE = '/etc/sonic/init_cfg.json'
@@ -59,6 +60,7 @@ class DBMigrator():
               build: sequentially increase within a minor version domain.
         """
         self.CURRENT_VERSION = 'version_202605_01'
+        self.namespace = namespace
 
         self.TABLE_NAME      = 'VERSIONS'
         self.TABLE_KEY       = 'DATABASE'
@@ -1297,6 +1299,8 @@ class DBMigrator():
         return 'version_202305_01'
 
     def check_has_sonic_dhcpv4_relay_flag(self):
+        if dhcp_relay_migration.native_only():
+            return False
         device_metadata_table = self.configDB.get_table("DEVICE_METADATA")
         dhcp_relay_feature = device_metadata_table.get("localhost", {})
         if dhcp_relay_feature.get("has_sonic_dhcpv4_relay") == "True":
@@ -1505,6 +1509,10 @@ class DBMigrator():
             version = next_version
         # Perform common migration ops
         self.common_migration_ops()
+        if dhcp_relay_migration.native_only():
+            dhcp_relay_migration.migrate_database(self.configDB)
+            suffix = self.namespace.removeprefix("asic") if self.namespace else ""
+            dhcp_relay_migration.migrate_saved_config("/etc/sonic/config_db{}.json".format(suffix))
 
 def main():
     try:
