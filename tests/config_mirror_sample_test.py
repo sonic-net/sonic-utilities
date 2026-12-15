@@ -106,7 +106,7 @@ def test_sflow_global_blocks_even_disabled_binding(database, global_entry):
 
 @pytest.mark.parametrize('session,port,expected', [
     ('missing', 'Ethernet4', 'does not exist'),
-    ('span', 'Ethernet4', 'ERSPAN'),
+    ('span', 'Ethernet4', 'sampled mirror session'),
     ('source', 'Ethernet4', 'src_port'),
     ('export1', 'Vlan100', 'Source interface'),
 ])
@@ -117,6 +117,147 @@ def test_invalid_references(database, session, port, expected):
     assert result.exit_code != 0
     assert expected in result.output
     assert not database.writes
+
+
+@pytest.fixture
+def hwsflow_database(database, monkeypatch):
+    """Route the session writes of hwsflow add to the isolated ConfigDB."""
+    monkeypatch.setattr(config.multi_asic, 'get_all_namespaces', lambda: {'front_ns': []})
+    monkeypatch.setattr(config, 'ConfigDBConnector', lambda **kwargs: mock.Mock())
+    monkeypatch.setattr(config, 'ValidatedConfigDBConnector', lambda connector: database)
+    monkeypatch.setattr(config, 'validate_mirror_session_config', lambda *args, **kwargs: True)
+    database.connect = lambda: None
+    return database
+
+
+HWSFLOW_ADD = ['hwsflow', 'add', 'hws1', '10.1.0.32', '10.0.0.3', '8', '64']
+
+
+@pytest.mark.parametrize('options,fields', [
+    (['--sample_rate', '1024'], {}),
+    (['--sample_rate', '1024', '--truncate_size', '128', '--udp_src_port', '6400', '--udp_dst_port', '6344'],
+     {'truncate_size': 128, 'udp_src_port': 6400, 'udp_dst_port': 6344}),
+])
+def test_hwsflow_add_writes_only_configured_fields(hwsflow_database, options, fields):
+    result = invoke(HWSFLOW_ADD + options)
+    assert result.exit_code == 0, result.output
+    assert hwsflow_database.get_entry('MIRROR_SESSION', 'hws1') == dict(
+        {'type': 'HWSFLOW', 'src_ip': '10.1.0.32', 'dst_ip': '10.0.0.3', 'dscp': 8, 'ttl': 64,
+         'sample_rate': 1024}, **fields)
+
+
+@pytest.mark.parametrize('options,expected', [
+    ([], "Missing option '--sample_rate'"),
+    (['--sample_rate', '1024', '--udp_dst_port', '0'], 'udp_dst_port'),
+])
+def test_hwsflow_add_invalid_options_never_write(hwsflow_database, options, expected):
+    result = invoke(HWSFLOW_ADD + options)
+    assert result.exit_code != 0
+    assert expected in result.output
+    assert not hwsflow_database.writes
+
+
+@pytest.mark.parametrize('unsupported,options,expected', [
+    (['MIRROR_SESSION_HWSFLOW_CAPABLE'], [], 'HWSFLOW mirror session is not supported by the ASIC'),
+    (['MIRROR_SESSION_SAMPLE_RATE_CAPABLE'], [], 'HWSFLOW mirror session sample rate is not supported by the ASIC'),
+    (['MIRROR_SESSION_TRUNCATION_CAPABLE'], ['--truncate_size', '256'],
+     'HWSFLOW mirror session truncation is not supported by the ASIC'),
+    (['MIRROR_SESSION_TRUNCATION_CAPABLE'], [], None),
+])
+def test_hwsflow_add_follows_capabilities(hwsflow_database, monkeypatch, unsupported, options, expected):
+    state = mock.Mock()
+    state.get.side_effect = lambda db, key, field: 'false' if field in unsupported else 'true'
+    monkeypatch.setattr(config, 'SonicV2Connector', lambda **kwargs: state)
+    result = invoke(HWSFLOW_ADD + ['--sample_rate', '1024'] + options)
+    if expected is None:
+        assert result.exit_code == 0, result.output
+        return
+    assert result.exit_code != 0
+    assert expected in result.output
+    assert not hwsflow_database.writes
+
+
+def test_unbound_hwsflow_session_coexists_with_sflow_global(hwsflow_database):
+    hwsflow_database.tables['SFLOW'] = {'global': {'admin_state': 'down'}}
+    result = invoke(HWSFLOW_ADD + ['--sample_rate', '1024'])
+    assert result.exit_code == 0, result.output
+
+    result = CliRunner().invoke(config.config.commands['sflow'].commands['polling-interval'], ['20'],
+                                obj={'db': hwsflow_database})
+    assert result.exit_code == 0, result.output
+    assert hwsflow_database.tables['SFLOW']['global']['polling_interval'] == 20
+
+
+def test_hwsflow_binding_and_sflow_global_exclude_each_other(database):
+    database.tables['MIRROR_SESSION']['hws1'] = {'type': 'HWSFLOW', 'sample_rate': '1024'}
+    database.tables['SFLOW'] = {'global': {'admin_state': 'down'}}
+    result = invoke(['sample', 'add', 'hws1', 'Ethernet4', 'rx'])
+    assert result.exit_code != 0
+    assert 'cannot coexist' in result.output
+    assert not database.writes
+
+    database.tables['SFLOW'] = {}
+    database.tables['PORT_MIRROR_SAMPLE'] = {('Ethernet4', 'rx'): {'mirror_session': 'hws1', 'admin_state': 'down'}}
+    result = CliRunner().invoke(config.config.commands['sflow'].commands['enable'], [],
+                                obj={'db': database})
+    assert result.exit_code != 0
+    assert 'cannot coexist' in result.output
+    assert not database.writes
+
+
+def test_hwsflow_binding_takes_its_policy_from_the_session(database):
+    database.tables['MIRROR_SESSION']['hws1'] = {'type': 'HWSFLOW', 'sample_rate': '1024'}
+    for options in (['--sample_rate', '512'], ['--truncate_size', '128']):
+        result = invoke(['sample', 'add', 'hws1', 'Ethernet4', 'rx'] + options)
+        assert result.exit_code != 0
+        assert 'An HWSFLOW session carries the sample rate and truncate size' in result.output
+        assert not database.writes
+    result = invoke(['sample', 'add', 'hws1', 'Ethernet4', 'rx'])
+    assert result.exit_code == 0, result.output
+    assert database.get_table('PORT_MIRROR_SAMPLE') == {
+        ('Ethernet4', 'rx'): {'mirror_session': 'hws1', 'admin_state': 'up'}
+    }
+
+
+def lag_capability_state(lag_capable):
+    state = mock.Mock()
+    state.get.side_effect = lambda db, key, field: str(field in lag_capable or not field.startswith('LAG_')).lower()
+    return state
+
+
+# The binding is rx: a PortChannel that samples only tx still blocks its member.
+@pytest.mark.parametrize('lag_capable', [['LAG_INGRESS_SAMPLE_MIRROR_CAPABLE'],
+                                         ['LAG_EGRESS_SAMPLE_MIRROR_CAPABLE'], []])
+def test_hwsflow_binding_rejects_a_member_where_the_portchannel_is_sampled(database, monkeypatch, lag_capable):
+    database.tables['MIRROR_SESSION']['hws1'] = {'type': 'HWSFLOW', 'sample_rate': '1024'}
+    monkeypatch.setattr(config, 'SonicV2Connector', lambda **kwargs: lag_capability_state(lag_capable))
+    result = invoke(['sample', 'add', 'hws1', 'Ethernet0', 'rx'])
+    if lag_capable:
+        assert result.exit_code != 0
+        assert 'Ethernet0 is a member of PortChannel1; bind PortChannel1 instead.' in result.output
+        assert not database.writes
+    else:
+        assert result.exit_code == 0, result.output
+        assert database.get_keys('PORT_MIRROR_SAMPLE') == [('Ethernet0', 'rx')]
+
+
+# The binding is disabled: sample enable has no PortChannel check of its own.
+@pytest.mark.parametrize('lag_capable', [['LAG_EGRESS_SAMPLE_MIRROR_CAPABLE'], []])
+def test_portchannel_member_add_rejects_a_port_with_an_hwsflow_binding(database, monkeypatch, lag_capable):
+    database.tables['MIRROR_SESSION']['hws1'] = {'type': 'HWSFLOW', 'sample_rate': '1024'}
+    database.tables['PORT_MIRROR_SAMPLE'] = {('Ethernet4', 'rx'): {'mirror_session': 'hws1', 'admin_state': 'down'}}
+    monkeypatch.setattr(config, 'ADHOC_VALIDATION', False)
+    monkeypatch.setattr(config, 'ValidatedConfigDBConnector', lambda connector: connector)
+    monkeypatch.setattr(config, 'SonicV2Connector', lambda **kwargs: lag_capability_state(lag_capable))
+    result = CliRunner().invoke(config.config.commands['portchannel'].commands['member'].commands['add'],
+                                ['PortChannel1', 'Ethernet4'], obj={'db': database, 'namespace': ''})
+    if lag_capable:
+        assert result.exit_code != 0
+        assert 'Ethernet4 has an HWSFLOW binding to hws1; remove the binding first.' in result.output
+        assert not database.writes
+    else:
+        assert result.exit_code == 0, result.output
+        assert ('PortChannel1', 'Ethernet4') in database.get_keys('PORTCHANNEL_MEMBER')
 
 
 @pytest.mark.parametrize('name,entry,source', [
@@ -341,6 +482,7 @@ def test_export_delete_rejects_referenced_session(database):
 def test_namespace_and_alias_resolution(database, monkeypatch):
     host = Database()
     host.tables['PORT'] = {}
+    host.tables['SFLOW'] = {'global': {'admin_state': 'up'}}
     other = Database()
     other.tables['PORT'] = {}
     other.tables['PORTCHANNEL'] = {}
@@ -353,8 +495,33 @@ def test_namespace_and_alias_resolution(database, monkeypatch):
     assert not host.writes and not other.writes
     other.tables['SFLOW'] = {'global': {'admin_state': 'down'}}
     result = invoke(['sample', 'add', 'export1', 'Ethernet4', 'rx', '--sample_rate', '2'])
+    assert result.exit_code == 0, result.output
+    database.tables['SFLOW'] = {'global': {'admin_state': 'down'}}
+    result = invoke(['sample', 'add', 'export1', 'Ethernet4', 'tx', '--sample_rate', '2'])
     assert result.exit_code != 0
     assert 'cannot coexist' in result.output
+
+
+@pytest.mark.parametrize('command,initial,expected', [
+    ('enable', 'down', 'up'), ('disable', 'up', 'down'),
+])
+def test_binding_admin_update_ignores_sflow_in_another_namespace(
+        database, monkeypatch, command, initial, expected):
+    other = Database()
+    other.tables['PORT'] = {}
+    other.tables['PORTCHANNEL'] = {}
+    other.tables['SFLOW'] = {'global': {'admin_state': 'up'}}
+    database.tables['PORT_MIRROR_SAMPLE'] = {
+        ('Ethernet4', 'rx'): {'mirror_session': 'export1', 'admin_state': initial},
+    }
+    monkeypatch.setattr(port_mirror, 'config_databases',
+                        lambda: {'asic0': database, 'asic1': other})
+
+    result = invoke(['sample', command, 'export1', 'Ethernet4', 'rx'])
+
+    assert result.exit_code == 0, result.output
+    assert database.get_entry('PORT_MIRROR_SAMPLE', ('Ethernet4', 'rx'))['admin_state'] == expected
+    assert not other.writes
 
 
 def test_explicit_unsupported_capability_rejects_both(database, monkeypatch):
@@ -438,14 +605,16 @@ def test_yang_failure_reported_without_direct_writes(database, monkeypatch):
     assert not database.writes
 
 
-def test_global_sflow_conflict_detected_on_another_asic(database, monkeypatch):
+def test_global_sflow_allows_binding_on_another_asic(database, monkeypatch):
     other = Database()
     other.tables['PORT_MIRROR_SAMPLE'] = {('Ethernet0', 'tx'): {'admin_state': 'down'}}
+    database.tables['SFLOW'] = {'global': {'admin_state': 'up'}}
+    monkeypatch.setattr(config, 'ValidatedConfigDBConnector', lambda db: db)
     monkeypatch.setattr(port_mirror, 'config_databases', lambda host_db=None: {'': database, 'asic0': other})
     result = CliRunner().invoke(config.config.commands['sflow'].commands['disable'], [], obj={'db': database})
-    assert result.exit_code != 0
-    assert 'cannot coexist' in result.output
-    assert not database.writes and not other.writes
+    assert result.exit_code == 0, result.output
+    assert database.get_entry('SFLOW', 'global')['admin_state'] == 'down'
+    assert not other.writes
 
 
 @pytest.mark.parametrize('field', ['MIRROR_ACTION', 'MIRROR_INGRESS_ACTION', 'MIRROR_EGRESS_ACTION'])
@@ -672,7 +841,7 @@ def test_source_list_yang_one_patch_per_namespace(database, monkeypatch):
     assert not database.writes
 
 
-@pytest.mark.parametrize('problem', [None, 'missing_export', 'unsupported', 'mismatch'])
+@pytest.mark.parametrize('problem', [None, 'missing_export', 'unsupported', 'mismatch', 'sflow'])
 def test_source_list_cross_namespace_prevalidation(database, monkeypatch, problem):
     other = Database()
     database.tables['PORT'] = {'Ethernet0': {}}
@@ -687,6 +856,8 @@ def test_source_list_cross_namespace_prevalidation(database, monkeypatch, proble
             if namespace == 'asic1':
                 ctx.fail('unsupported')
         monkeypatch.setattr(config, 'validate_mirror_sample_capabilities', capability)
+    if problem == 'sflow':
+        other.tables['SFLOW'] = {'global': {'admin_state': 'down'}}
     if problem == 'mismatch':
         database.tables['PORT_MIRROR_SAMPLE'] = {('Ethernet0', 'rx'): {'mirror_session': 'export1'}}
         other.tables['PORT_MIRROR_SAMPLE'] = {('Ethernet4', 'rx'): {'mirror_session': 'export2'}}

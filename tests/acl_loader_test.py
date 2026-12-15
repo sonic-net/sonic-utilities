@@ -10,6 +10,7 @@ sys.path.insert(0, modules_path)
 
 from acl_loader import *
 from acl_loader.main import *
+from acl_loader.main import AclLoader, AclLoaderException  # noqa: E402
 
 class TestAclLoader(object):
     @pytest.fixture(scope="class")
@@ -240,6 +241,13 @@ class TestAclLoader(object):
             "PACKET_ACTION": "FORWARD",
             "PRIORITY": "9999"
         }
+
+    def test_hwsflow_session_is_not_a_mirror_action(self):
+        acl_loader = AclLoader()
+        acl_loader.sessions_db_info = {"everflow_hws": {"type": "HWSFLOW"}, "everflow1": {"type": "ERSPAN"}}
+        with pytest.raises(AclLoaderException, match="not supported as an ACL mirror action"):
+            acl_loader.set_session_name("everflow_hws")
+        assert acl_loader.get_session_name() == "everflow1"
 
     def test_ingress_default_deny_rule(self, acl_loader):
         acl_loader.set_mirror_stage("ingress")

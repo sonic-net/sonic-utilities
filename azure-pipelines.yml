@@ -5,6 +5,7 @@
 
 trigger:
 - master
+- gh-readonly-queue/master/*
 
 resources:
   repositories:
@@ -32,6 +33,7 @@ stages:
     - template: .azure-pipelines/pre-commit-check.yml
 
 - stage: Build
+  condition: and(succeeded(), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/')))
 
   jobs:
   - job:
@@ -162,8 +164,10 @@ stages:
     - script: |
         pip3 install ".[testing]"
         pip3 uninstall --yes sonic-utilities
-        pytest
+        mkdir -p "$GCOV_PREFIX" && pytest
       displayName: 'Test Python 3'
+      env:
+        GCOV_PREFIX: /tmp/sonic-utilities-gcov-$(Build.BuildId)
 
     - task: PublishTestResults@2
       inputs:
@@ -212,6 +216,7 @@ stages:
       displayName: "Publish Python wheels for GCU"
 
 - stage: BuildData
+  condition: and(succeeded(), not(startsWith(variables['Build.SourceBranch'], 'refs/heads/gh-readonly-queue/')))
 
   jobs:
   - job:
