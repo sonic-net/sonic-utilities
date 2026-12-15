@@ -130,8 +130,9 @@ def reporthook(count, block_size, total_size):
 # TODO: Embed tag name info into docker image meta data at build time,
 # and extract tag name from docker image file.
 def get_docker_tag_name(image):
-    # Try to get tag name from label metadata
-    cmd = ["docker", "inspect", "--format", '{{.ContainerConfig.Labels.Tag}}', image]
+    # Try to get tag name from label metadata. Docker 26+ no longer reports ContainerConfig
+    # in image inspect, so read the labels from the image Config.
+    cmd = ["docker", "inspect", "--format", '{{.Config.Labels.Tag}}', image]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
     (out, _) = proc.communicate()
     if proc.returncode != 0:
