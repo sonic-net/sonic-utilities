@@ -2718,10 +2718,10 @@ class TestLowLevelMoveGenerator(unittest.TestCase):
     def test_generate__add_all_list_items__multiple_add_moves(self):
         self.verify(
             cc_ops=[{"op": "replace", 'path': '/VLAN/Vlan1000/dhcp_servers', 'value':[]}],
-            ex_ops=[{"op": "add", 'path': '/VLAN/Vlan1000/dhcp_servers/0', 'value':'2001:db8::1'},
-                    {"op": "add", 'path': '/VLAN/Vlan1000/dhcp_servers/0', 'value':'2001:db8::2'},
-                    {"op": "add", 'path': '/VLAN/Vlan1000/dhcp_servers/0', 'value':'2001:db8::3'},
-                    {"op": "add", 'path': '/VLAN/Vlan1000/dhcp_servers/0', 'value':'2001:db8::4'}]
+            ex_ops=[{"op": "add", 'path': '/VLAN/Vlan1000/dhcp_servers/0', 'value': '2001:db8::1'},
+                    {"op": "add", 'path': '/VLAN/Vlan1000/dhcp_servers/0', 'value': '2001:db8::2'},
+                    {"op": "add", 'path': '/VLAN/Vlan1000/dhcp_servers/0', 'value': '2001:db8::3'},
+                    {"op": "add", 'path': '/VLAN/Vlan1000/dhcp_servers/0', 'value': '2001:db8::4'}]
             )
 
     def test_generate__replace_multiple_list_items__multiple_remove_add_replace_moves(self):
@@ -3578,7 +3578,7 @@ class TestUpperLevelMoveExtender(unittest.TestCase):
         self.verify(OperationType.REPLACE,
                     ["VLAN", "Vlan1000", "dhcp_servers", 1],
                     ["VLAN", "Vlan1000", "dhcp_servers", 1],
-                    cc_ops=[{'op':'replace', 'path':'/VLAN/Vlan1000/dhcp_servers/1', 'value':'2001:db8::7'}],
+                    cc_ops=[{'op': 'replace', 'path': '/VLAN/Vlan1000/dhcp_servers/1', 'value': '2001:db8::7'}],
                     ex_ops=[{'op':'replace', 'path':'/VLAN/Vlan1000/dhcp_servers', 'value':[
                         "2001:db8::1",
                         "2001:db8::2",
@@ -3590,7 +3590,7 @@ class TestUpperLevelMoveExtender(unittest.TestCase):
         self.verify(OperationType.REPLACE,
                     ["VLAN"],
                     ["VLAN"],
-                    cc_ops=[{'op':'replace', 'path':'/VLAN/Vlan1000/dhcp_servers/1', 'value':'2001:db8::7'}],
+                    cc_ops=[{'op': 'replace', 'path': '/VLAN/Vlan1000/dhcp_servers/1', 'value': '2001:db8::7'}],
                     ex_ops=[{'op':'replace', 'path':'', 'value':Files.CROPPED_CONFIG_DB_AS_JSON}])
 
     def test_extend__remove_table_while_config_has_only_that_table__replace_whole_config_with_empty_config(self):
@@ -3651,7 +3651,7 @@ class TestDeleteInsteadOfReplaceMoveExtender(unittest.TestCase):
         self.verify(OperationType.REPLACE,
                     ["VLAN", "Vlan1000", "dhcp_servers", 1],
                     ["VLAN", "Vlan1000", "dhcp_servers", 1],
-                    cc_ops=[{'op':'replace', 'path':'/VLAN/Vlan1000/dhcp_servers/1', 'value':'2001:db8::7'}],
+                    cc_ops=[{'op': 'replace', 'path': '/VLAN/Vlan1000/dhcp_servers/1', 'value': '2001:db8::7'}],
                     ex_ops=[{'op':'remove', 'path':'/VLAN/Vlan1000/dhcp_servers/1'}])
 
     def test_extend__replace_table__delete_table(self):
