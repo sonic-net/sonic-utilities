@@ -49,7 +49,7 @@ import utilities_common.multi_asic as multi_asic_util
 from utilities_common.flock import try_lock
 from utilities_common import hft as hft_common
 from utilities_common import port_mirror
-from utilities_common.redis_transport import RedisPolicyGroup, redis_socket_is_protected
+from utilities_common.redis_transport import RedisPolicyGroup, redis_all_namespaces, redis_socket_is_protected
 from utilities_common.mirror import connect_mirror_session_state_db, is_mirror_session_label_capable
 
 from .utils import log
@@ -564,7 +564,7 @@ def get_port_namespace(port):
         else:
             return None
 
-    ns_list = multi_asic.get_all_namespaces()
+    ns_list = redis_all_namespaces()
     namespaces = ns_list['front_ns'] + ns_list['back_ns']
     for namespace in namespaces:
         config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace)
@@ -594,7 +594,7 @@ def _load_other_namespace_ports(namespace):
     other_ns_ports = {}
     if not multi_asic.is_multi_asic():
         return other_ns_ports
-    ns_list = multi_asic.get_all_namespaces()
+    ns_list = redis_all_namespaces()
     for ns in ns_list['front_ns'] + ns_list['back_ns']:
         if ns == namespace:
             continue
@@ -748,7 +748,7 @@ def set_interface_naming_mode(mode):
 
     namespaces = [DEFAULT_NAMESPACE]
     if multi_asic.is_multi_asic():
-        namespaces = multi_asic.get_all_namespaces()['front_ns']
+        namespaces = redis_all_namespaces()['front_ns']
 
     # Ensure all interfaces have an 'alias' key in PORT dict
     config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespaces[0], authenticate=True)
@@ -3859,7 +3859,7 @@ def add_erspan(session_name, src_ip, dst_ip, dscp, ttl,
     """
     For multi-npu platforms we need to program all front asic namespaces
     """
-    namespaces = multi_asic.get_all_namespaces()
+    namespaces = redis_all_namespaces()
     if not namespaces['front_ns']:
         config_db = ValidatedConfigDBConnector(ConfigDBConnector(use_unix_socket_path=True, authenticate=True))
         config_db.connect()
@@ -4011,7 +4011,7 @@ def hwsflow_add(ctx, session_name, src_ip, dst_ip, dscp, ttl, sample_rate, trunc
     """
     For multi-npu platforms we need to program all front asic namespaces
     """
-    namespaces = multi_asic.get_all_namespaces()
+    namespaces = redis_all_namespaces()
     if not namespaces['front_ns']:
         config_db = ValidatedConfigDBConnector(ConfigDBConnector())
         config_db.connect()
@@ -4117,7 +4117,7 @@ def add_span(session_name, dst_port,
     """
     For multi-npu platforms we need to program all front asic namespaces
     """
-    namespaces = multi_asic.get_all_namespaces()
+    namespaces = redis_all_namespaces()
     if not namespaces['front_ns']:
         config_db = ValidatedConfigDBConnector(ConfigDBConnector(use_unix_socket_path=True, authenticate=True))
         config_db.connect()
@@ -4204,7 +4204,7 @@ def remove(session_name):
     """
     For multi-npu platforms we need to program all front asic namespaces
     """
-    namespaces = multi_asic.get_all_namespaces()
+    namespaces = redis_all_namespaces()
     ctx = click.get_current_context()
     host_reader = None
     if redis_socket_is_protected('CONFIG_DB'):
@@ -5751,7 +5751,7 @@ def all(verbose):
     namespaces = [DEFAULT_NAMESPACE]
 
     if multi_asic.is_multi_asic():
-        ns_list = multi_asic.get_all_namespaces()
+        ns_list = redis_all_namespaces()
         namespaces = ns_list['front_ns']
 
     # Connect to CONFIG_DB in linux host (in case of single ASIC) or CONFIG_DB in all the
@@ -5776,7 +5776,7 @@ def neighbor(ipaddr_or_hostname, verbose):
     found_neighbor = False
 
     if multi_asic.is_multi_asic():
-        ns_list = multi_asic.get_all_namespaces()
+        ns_list = redis_all_namespaces()
         namespaces = ns_list['front_ns'] + ns_list['back_ns']
 
     # Connect to CONFIG_DB in linux host (in case of single ASIC) or CONFIG_DB in all the
@@ -5806,7 +5806,7 @@ def all(verbose):
     namespaces = [DEFAULT_NAMESPACE]
 
     if multi_asic.is_multi_asic():
-        ns_list = multi_asic.get_all_namespaces()
+        ns_list = redis_all_namespaces()
         namespaces = ns_list['front_ns']
 
     # Connect to CONFIG_DB in linux host (in case of single ASIC) or CONFIG_DB in all the
@@ -5831,7 +5831,7 @@ def neighbor(ipaddr_or_hostname, verbose):
     found_neighbor = False
 
     if multi_asic.is_multi_asic():
-        ns_list = multi_asic.get_all_namespaces()
+        ns_list = redis_all_namespaces()
         namespaces = ns_list['front_ns'] + ns_list['back_ns']
 
     # Connect to CONFIG_DB in linux host (in case of single ASIC) or CONFIG_DB in all the
@@ -5864,7 +5864,7 @@ def remove_neighbor(neighbor_ip_or_hostname):
     removed_neighbor = False
 
     if multi_asic.is_multi_asic():
-        ns_list = multi_asic.get_all_namespaces()
+        ns_list = redis_all_namespaces()
         namespaces = ns_list['front_ns'] + ns_list['back_ns']
 
     # Connect to CONFIG_DB in linux host (in case of single ASIC) or CONFIG_DB in all the

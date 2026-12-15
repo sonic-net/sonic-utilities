@@ -3405,7 +3405,7 @@ All commands under this section are not applicable when SONiC used as regular sw
 **show line**
 
 This command displays serial port or a virtual network connection status.
-Session ownership comes from the running terminal processes. Ordinary display commands do not update the saved session state.
+Session ownership comes from the running terminal processes. When Redis protection is enabled for STATE_DB, console display commands run by ordinary users leave the saved session state alone.
 
 - Usage:
   ```
@@ -9893,12 +9893,13 @@ Go Back To [Beginning of the document](#) or [Beginning of this section](#manage
 
 ### Muxcable Show commands
 
-Queries that request fresh cable data use fixed passwordless sudo commands.
+With Redis protection enabled, supported queries that request fresh cable data
+use fixed passwordless sudo commands.
 The command syntax and output remain the same.
 
-Vendor debug commands require an administrator:
-`sudo show muxcable debugdumpregisters <port> [option] [--json]`.
-The default vendor register dump can clear hardware status registers.
+Run `sudo show muxcable debugdumpregisters <port> [option] [--json]` as an
+administrator in either Redis mode. The default vendor register dump can clear
+hardware status registers.
 
 **show muxcable status**
 

@@ -1228,10 +1228,18 @@ save_redis() {
     else
         local dest_file_name="$db_name"
     fi
-    if $host_namespace; then
-        save_cmd "sonic-db-dump -t '$dump_transport' -n '$db_name' -y" "$dest_file_name.json" false $cleanup_method
-    else
-        save_cmd_all_ns "sonic-db-dump -t '$dump_transport' -n '$db_name' -y" "$dest_file_name.json" false $cleanup_method
+    local dump_cmd="sonic-db-dump -t '$dump_transport'"
+    local dump_args="-n '$db_name' -y"
+    if ! $host_namespace && [[ $dump_transport == tcp ]]; then
+        save_cmd_all_ns "$dump_cmd $dump_args" "$dest_file_name.json" false "$cleanup_method"
+        return
+    fi
+    save_cmd "$dump_cmd $dump_args" "$dest_file_name.json" false "$cleanup_method"
+    if ! $host_namespace && [[ $NUM_ASICS -gt 1 ]]; then
+        local i
+        for ((i=0; i<NUM_ASICS; i++)); do
+            save_cmd "$dump_cmd --netns asic$i $dump_args" "$dest_file_name.json.$i" false "$cleanup_method"
+        done
     fi
 }
 

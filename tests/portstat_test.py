@@ -845,7 +845,8 @@ class TestPortStat(object):
         return module
 
     @pytest.mark.parametrize('namespace', ['', 'asic0'])
-    def test_reset_fec_rate_fields(self, namespace):
+    @pytest.mark.parametrize('protected', [False, True])
+    def test_reset_fec_rate_fields(self, namespace, protected):
         # Verify _reset_fec_rate_fields issues an HDEL for every port OID
         # in COUNTERS_PORT_NAME_MAP, targeting exactly the FEC running-max
         # fields declared in scripts/portstat.
@@ -868,17 +869,22 @@ class TestPortStat(object):
         mock_portstat.multi_asic.get_ns_list_based_on_options.return_value = [namespace]
         mock_portstat.get_db_client.return_value = mock_db
 
-        with mock.patch.object(portstat_script, 'SonicV2Connector') as mock_connector:
-            mock_writer = mock_connector.return_value
-            mock_writer.get_redis_client.return_value = mock_redis
+        with mock.patch.object(portstat_script, 'SonicV2Connector') as mock_connector, \
+                mock.patch.object(portstat_script, 'redis_socket_is_protected', return_value=protected) as policy:
+            writer = mock_connector.return_value if protected else mock_db
+            writer.get_redis_client.return_value = mock_redis
             portstat_script._reset_fec_rate_fields(mock_portstat)
 
         mock_portstat.get_db_client.assert_called_once_with(namespace)
         mock_db.get_all.assert_called_once_with('COUNTERS_DB', portstat_script.COUNTERS_PORT_NAME_MAP)
-        mock_db.get_redis_client.assert_not_called()
-        mock_connector.assert_called_once_with(use_unix_socket_path=True, namespace=namespace, authenticate=True)
-        mock_writer.connect.assert_called_once_with('COUNTERS_DB', retry_on=False)
-        mock_writer.get_redis_client.assert_called_once_with('COUNTERS_DB')
+        policy.assert_called_once_with('COUNTERS_DB', namespace)
+        if protected:
+            mock_db.get_redis_client.assert_not_called()
+            mock_connector.assert_called_once_with(use_unix_socket_path=True, namespace=namespace, authenticate=True)
+            writer.connect.assert_called_once_with('COUNTERS_DB', retry_on=False)
+        else:
+            mock_connector.assert_not_called()
+        writer.get_redis_client.assert_called_once_with('COUNTERS_DB')
         assert mock_redis.hdel.call_count == len(port_name_map)
         called_keys = set()
         for call in mock_redis.hdel.call_args_list:
@@ -935,7 +941,8 @@ class TestPortStat(object):
         failed_writer.connect.side_effect = RuntimeError("redis down")
         mock_writer = mock.MagicMock()
         with mock.patch.object(portstat_script, 'SonicV2Connector',
-                               side_effect=[failed_writer, mock_writer]) as mock_connector:
+                               side_effect=[failed_writer, mock_writer]) as mock_connector, \
+                mock.patch.object(portstat_script, 'redis_socket_is_protected', return_value=True):
             portstat_script._reset_fec_rate_fields(mock_portstat)
 
         assert mock_connector.call_args_list == [
@@ -1665,6 +1672,7 @@ class TestPortstatNamespaceClear(object):
         expected_ns = namespaces if tag_name is None else []
         with mock.patch.object(portstat_script, 'Portstat', return_value=portstat) as portstat_cls, \
                 mock.patch.object(portstat_script, 'UserCache', return_value=cache), \
+                mock.patch.object(portstat_script, 'redis_socket_is_protected', return_value=True), \
                 mock.patch.object(portstat_script, 'SonicV2Connector',
                                   side_effect=[writers[ns] for ns in expected_ns]) as connect, \
                 mock.patch.object(portstat_script.sys, 'argv', argv):

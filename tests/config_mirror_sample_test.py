@@ -627,7 +627,7 @@ def test_export_delete_rejects_acl_references(database, field):
 
 
 def test_database_discovery_includes_host_and_front_asics(monkeypatch):
-    monkeypatch.setattr(port_mirror.multi_asic, 'get_all_namespaces', lambda: {'front_ns': ['asic0', 'asic1']})
+    monkeypatch.setattr(port_mirror, 'redis_all_namespaces', lambda: {'front_ns': ['asic0', 'asic1']})
     factory = mock.Mock(side_effect=[mock.Mock(), mock.Mock(), mock.Mock()])
     databases = port_mirror.config_databases(connector_factory=factory)
     assert list(databases) == ['', 'asic0', 'asic1']
@@ -731,7 +731,7 @@ def test_export_removal_uses_separate_host_reader_and_writer(monkeypatch, protec
     monkeypatch.setattr(config, 'ValidatedConfigDBConnector', lambda db: db)
     monkeypatch.setattr(config, 'redis_socket_is_protected', lambda db: protected)
     monkeypatch.setattr(config, 'log_mirror_session_removed', mock.Mock())
-    monkeypatch.setattr(port_mirror.multi_asic, 'get_all_namespaces', lambda: {'front_ns': []})
+    monkeypatch.setattr(port_mirror, 'redis_all_namespaces', lambda: {'front_ns': []})
 
     result = invoke(['remove', 'export1'])
 

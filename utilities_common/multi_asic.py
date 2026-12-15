@@ -1,4 +1,4 @@
-from utilities_common.redis_transport import cli_uses_unix_socket
+from utilities_common.redis_transport import cli_uses_unix_socket, redis_all_namespaces
 import argparse
 import functools
 
@@ -82,7 +82,7 @@ class MultiAsic(object):
         if not self.is_multi_asic:
             return [constants.DEFAULT_NAMESPACE]
         else:
-            namespaces = multi_asic.get_all_namespaces()
+            namespaces = redis_all_namespaces()
             if self.namespace_option is None:
                 if self.get_display_option() == constants.DISPLAY_ALL:
                     ns_list = namespaces['front_ns'] + namespaces['back_ns'] + namespaces['fabric_ns']

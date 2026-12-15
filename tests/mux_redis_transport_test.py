@@ -163,7 +163,8 @@ def test_console_session_reports_invalid_policy_and_reaps_child(monkeypatch, cap
     refresh.assert_not_called()
 
 
-def test_front_end_discovery_uses_config_db_transport_per_namespace(tmp_path, monkeypatch):
+@pytest.mark.parametrize('front_only', [False, True])
+def test_discovery_uses_config_db_transport_per_namespace(tmp_path, monkeypatch, front_only):
     policy = tmp_path / 'local.json'
     policy.write_text('[]')
     monkeypatch.setattr(redis_transport, 'REDIS_ENDPOINT_POLICY', policy)
@@ -171,11 +172,39 @@ def test_front_end_discovery_uses_config_db_transport_per_namespace(tmp_path, mo
                         lambda db, ns: db == 'CONFIG_DB' and ns == 'asic0')
     connections = Mock(side_effect=[
         SimpleNamespace(get_entry=Mock(return_value={'sub_role': role}))
-        for role in ('FrontEnd', 'BackEnd')
+        for role in ('FrontEnd', 'BackEnd', 'Fabric')
     ])
-    multi_asic = SimpleNamespace(is_multi_asic=lambda: True, get_num_asics=lambda: 2,
+    multi_asic = SimpleNamespace(is_multi_asic=lambda: True, get_num_asics=lambda: 3,
                                  ASIC_NAME_PREFIX='asic', FRONTEND_ASIC_SUB_ROLE='FrontEnd',
+                                 BACKEND_ASIC_SUB_ROLE='BackEnd', FABRIC_ASIC_SUB_ROLE='Fabric',
                                  connect_config_db_for_ns=connections)
     monkeypatch.setitem(sys.modules, 'sonic_py_common', SimpleNamespace(multi_asic=multi_asic))
-    assert redis_transport.redis_front_end_namespaces() == ['asic0']
-    assert connections.call_args_list == [call('asic0', use_tcp=False), call('asic1', use_tcp=True)]
+    if front_only:
+        assert redis_transport.redis_front_end_namespaces() == ['asic0']
+    else:
+        assert redis_transport.redis_all_namespaces() == {
+            'front_ns': ['asic0'], 'back_ns': ['asic1'], 'fabric_ns': ['asic2'],
+        }
+    assert connections.call_args_list == [
+        call('asic0', use_tcp=False), call('asic1', use_tcp=True), call('asic2', use_tcp=True),
+    ]
+
+
+@pytest.mark.parametrize('protected', [False, True])
+def test_watermark_display_uses_reader_transport(monkeypatch, protected, capsys):
+    from .utils import load_source
+
+    path = Path(__file__).resolve().parents[1] / 'scripts/watermarkcfg'
+    watermarkcfg = load_source('watermarkcfg', str(path))
+    policy = Mock(return_value=protected)
+    connector = Mock()
+    connector.return_value.get_entry.return_value = {'interval': '30'}
+    monkeypatch.setattr(watermarkcfg, 'cli_uses_unix_socket', policy)
+    monkeypatch.setattr(watermarkcfg, 'ConfigDBConnector', connector)
+
+    watermarkcfg.Watermarkcfg().show_interval()
+
+    policy.assert_called_once_with('CONFIG_DB')
+    connector.assert_called_once_with(use_unix_socket_path=protected)
+    connector.return_value.connect.assert_called_once_with()
+    assert 'Telemetry interval: 30 second(s)' in capsys.readouterr().out

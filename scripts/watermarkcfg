@@ -9,6 +9,7 @@
 import argparse
 import sys
 from swsscommon.swsscommon import ConfigDBConnector
+from utilities_common.redis_transport import cli_uses_unix_socket
 
 
 class Watermarkcfg(object):
@@ -23,7 +24,7 @@ class Watermarkcfg(object):
         configdb.mod_entry('WATERMARK_TABLE', 'TELEMETRY_INTERVAL', {'interval': interval})
 
     def show_interval(self):
-        configdb = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
+        configdb = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket('CONFIG_DB'))
         configdb.connect()
 
         wm_info = configdb.get_entry('WATERMARK_TABLE', 'TELEMETRY_INTERVAL')

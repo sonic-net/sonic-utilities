@@ -12,6 +12,7 @@ from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector
 from swsscommon import swsscommon
 from tabulate import tabulate
 from utilities_common import platform_sfputil_helper
+from utilities_common.redis_transport import redis_front_end_namespaces
 from utilities_common.general import get_optional_value_for_key_in_config_tbl 
 
 platform_sfputil = None
@@ -58,7 +59,7 @@ def delete_all_keys_in_db_table(db_type, table_name):
     table = {}
     table_keys = {}
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
         redis_db[asic_id] = db_connect(db_type, namespace)
@@ -81,7 +82,7 @@ def update_and_get_response_for_xcvr_cmd(cmd_name, rsp_name, exp_rsp, cmd_table_
     time_start = time.time()
 
     sel = swsscommon.Select()
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
         state_db[asic_id] = db_connect("STATE_DB", namespace)
@@ -365,7 +366,7 @@ def mode(db, state, port, json_output):
 
     # Getting all front asic namespace and correspding config and state DB connector
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
         # replace these with correct macros
@@ -455,7 +456,7 @@ def probertype(db, probertype, port):
 
     # Getting all front asic namespace and correspding config and state DB connector
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
         # replace these with correct macros
@@ -512,7 +513,7 @@ def probertype(db, probertype, port):
 def kill_radv(db, knob):
     """config muxcable kill radv"""
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace, authenticate=True)
         config_db.connect()
@@ -538,7 +539,7 @@ def packetloss(db, action, port):
 
     # Getting all front asic namespace and correspding config and state DB connector
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
         # replace these with correct macros
@@ -1376,7 +1377,7 @@ def telemetry(db, state):
 
     # Getting all front asic namespace and correspding config and state DB connector
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_id = multi_asic.get_asic_index_from_namespace(namespace)
         # replace these with correct macros
@@ -1414,7 +1415,7 @@ def reset_heartbeat_suspend(db, port):
     mux_config_tables = {}
 
     # Getting all front asic namespace and correspding config DB connector
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
         asic_index = multi_asic.get_asic_index_from_namespace(namespace)
         config_dbs[asic_index] = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace, authenticate=True)

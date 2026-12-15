@@ -24,7 +24,9 @@ import sys
 import time
 
 from sonic_py_common import logger, multi_asic
+from swsscommon.swsscommon import SonicV2Connector
 from utilities_common.general import load_db_config
+from utilities_common.redis_transport import redis_socket_is_protected
 
 from pfcwd.main import (DEFAULT_DETECTION_TIME, apply_hw_range, configurable_limits, parse_hw_recovery_limits,
                         remove_poll_interval, start_default_pfc_ports, sw_default_multiplier,
@@ -77,11 +79,18 @@ def where(namespace):
     return " in namespace '{}'".format(namespace) if namespace else ""
 
 
+def connect_config_db(namespace, authenticate=False):
+    if redis_socket_is_protected('CONFIG_DB', namespace):
+        return multi_asic.connect_config_db_for_ns(namespace, use_tcp=False, authenticate=authenticate)
+    return multi_asic.connect_config_db_for_ns(namespace)
+
+
 def hw_namespace(namespace, mode_deadline):
     """Return (config_db, limits) if orchagent runs the hardware watchdog in this namespace,
     otherwise None. limits is None when orchagent reports no timer range."""
-    config_db = multi_asic.connect_config_db_for_ns(namespace)
-    state_db = multi_asic.connect_to_all_dbs_for_ns(namespace)
+    state_db = SonicV2Connector(use_unix_socket_path=redis_socket_is_protected('STATE_DB', namespace),
+                                namespace=namespace)
+    state_db.connect(state_db.STATE_DB)
     mechanism = wait_for_mode(state_db, mode_deadline)
     if mechanism.lower() != 'hardware':
         log.log_info("PFC watchdog runs {}{}, nothing to do".format(
@@ -92,7 +101,7 @@ def hw_namespace(namespace, mode_deadline):
     limits = parse_hw_recovery_limits(entry)
     if limits is not None and all(value is None for value in limits.values()):
         limits = None
-    return config_db, limits
+    return connect_config_db(namespace, authenticate=True), limits
 
 
 def default_enabled(config_db):
@@ -112,7 +121,7 @@ def rerun_start_default(namespaces, hw):
     enabled, orchagent runs the hardware watchdog and PFC_WD is unchanged software-mode
     start_default output. start_default configures every namespace at once and skips the ones
     where the default is not enabled. Returns the exit status, 0 when it is not run."""
-    enabled = [ns for ns in namespaces if default_enabled(multi_asic.connect_config_db_for_ns(ns))]
+    enabled = [ns for ns in namespaces if default_enabled(hw[ns][0] if ns in hw else connect_config_db(ns))]
     if not enabled:
         log.log_info("Default PFC watchdog not enabled, start_default not run")
         return 0

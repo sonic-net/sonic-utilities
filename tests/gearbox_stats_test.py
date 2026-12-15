@@ -93,6 +93,7 @@ def clear_env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(portstat, 'Portstat', portstat_factory)
     monkeypatch.setattr(portstat, 'SonicV2Connector', writer_factory)
+    monkeypatch.setattr(portstat, 'redis_socket_is_protected', lambda db, ns: True)
     monkeypatch.setattr(gearbox, 'SonicV2Connector',
                         lambda namespace='', **kwargs: databases[namespace or 'asic0'])
 
