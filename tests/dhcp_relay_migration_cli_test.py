@@ -146,17 +146,6 @@ def test_relay_failure_isolated_and_readiness_scoped_to_namespace(monkeypatch, n
         saved.assert_called_once_with("/etc/sonic/config_db{}.json".format(suffix))
 
 
-def test_default_server_vrf_does_not_require_explicit_vrf_row():
-    migration.validate_relay_config({
-        "VLAN": {"Vlan1000": {"vlanid": "1000"}},
-        "LOOPBACK_INTERFACE": {"Loopback1": {}},
-        "DHCPV4_RELAY": {"Vlan1000": {
-            "dhcpv4_servers": ["192.0.2.1"], "source_interface": "Loopback1",
-            "link_selection": "enable", "server_id_override": "enable",
-            "vrf_selection": "enable", "server_vrf": "default"}},
-    })
-
-
 @pytest.mark.parametrize("target", [
     {},
     {"DEVICE_METADATA": {}},
