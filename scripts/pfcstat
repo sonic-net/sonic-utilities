@@ -17,7 +17,7 @@ from copy import deepcopy
 from natsort import natsorted
 from tabulate import tabulate
 
-from sonic_py_common.multi_asic import get_external_ports
+from sonic_py_common.multi_asic import EXTERNAL_PORT, PORT_CFG_DB_TABLE, PORT_ROLE
 
 # mock the redis for unit test purposes #
 try:
@@ -102,6 +102,16 @@ class Pfcstat(object):
         self.cnstat_dict = OrderedDict()
         self.hist_dict = OrderedDict()
 
+    def _get_display_ports(self, port_names):
+        if self.multi_asic.display_option != constants.DISPLAY_EXTERNAL:
+            return set(port_names)
+
+        ports = self.config_db.get_table(PORT_CFG_DB_TABLE)
+        return {
+            port for port in port_names
+            if port in ports and ports[port].get(PORT_ROLE, EXTERNAL_PORT) == EXTERNAL_PORT
+        }
+
     @multi_asic_util.run_on_multi_asic
     def collect_cnstat(self, rx):
         """
@@ -134,11 +144,7 @@ class Pfcstat(object):
         )
         if counter_port_name_map is None:
             return
-        display_ports_set = set(counter_port_name_map.keys())
-        if self.multi_asic.display_option == constants.DISPLAY_EXTERNAL:
-            display_ports_set = get_external_ports(
-                display_ports_set, self.multi_asic.current_namespace
-            )
+        display_ports_set = self._get_display_ports(counter_port_name_map)
         # Build a dictionary of the stats
         cnstat_dict = OrderedDict()
         cnstat_dict['time'] = datetime.datetime.now()
@@ -202,11 +208,7 @@ class Pfcstat(object):
         if counter_port_name_map is None:
             return
 
-        display_ports_set = set(counter_port_name_map.keys())
-        if self.multi_asic.display_option == constants.DISPLAY_EXTERNAL:
-            display_ports_set = get_external_ports(
-                display_ports_set, self.multi_asic.current_namespace
-            )
+        display_ports_set = self._get_display_ports(counter_port_name_map)
         # Build a dictionary of the stats
         hist_dict = OrderedDict()
         hist_dict['time'] = datetime.datetime.now()

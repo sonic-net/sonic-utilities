@@ -107,6 +107,7 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import sonic_platform.platform
+from utilities_common.redis_transport import redis_socket_is_protected
 
 try:
     import psutil
@@ -631,7 +632,10 @@ LEGACY_THRESHOLD_PATH = "/usr/share/sonic/hwsku/%s" % THRESHOLD_FILENAME
 def device_hwsku() -> str:
     try:
         from sonic_py_common import device_info
-        hwsku = to_text(device_info.get_hwsku())
+        if redis_socket_is_protected(DB_CONFIG):
+            hwsku = to_text(device_info.get_localhost_info("hwsku", use_tcp=False))
+        else:
+            hwsku = to_text(device_info.get_hwsku())
         if hwsku:
             return hwsku
     except Exception:
@@ -650,7 +654,7 @@ def default_threshold_path() -> str:
     try:
         from sonic_py_common import device_info
         platform = to_text(device_info.get_platform())
-        hwsku = to_text(device_info.get_hwsku())
+        hwsku = device_hwsku()
         if platform and hwsku:
             return os.path.join("/usr/share/sonic/device", platform, hwsku,
                                 THRESHOLD_FILENAME)
@@ -734,14 +738,13 @@ class DbAccess:
     failures are recorded in `self.failed` so the self-check can turn a
     total DB outage into exit code 2.
 
-    The only table this program writes is STATE_DB.PORT_HEALTH, which
-    holds its own result snapshot; every table it judges stays read-only.
+    The monitor writes its result snapshot and FEC history to STATE_DB.
     """
 
     def __init__(self, log: "MonitorLogger"):
         self.log = log
-        self._conns: Dict[Tuple[str, str], Any] = {}
-        self._tables: Dict[Tuple[str, str, str], Any] = {}
+        self._conns: Dict[Tuple[str, str, bool], Any] = {}
+        self._tables: Dict[Tuple[str, str, str, bool], Any] = {}
         self._rows_cache: Dict[Tuple[str, str, str], Dict[str, Dict[str, str]]] = {}
         self.failed = False
 
@@ -750,31 +753,41 @@ class DbAccess:
         from swsscommon import swsscommon
         return swsscommon
 
-    def connect(self, db_name: str, namespace: str = "") -> Optional[Any]:
-        key = (db_name, namespace or "")
+    def connect(self, db_name: str, namespace: str = "", *, write=False) -> Optional[Any]:
+        namespace = namespace or ""
+        try:
+            protected = redis_socket_is_protected(db_name, namespace)
+        except ValueError as e:
+            self.log.debug("connect %s/%s failed: %s" % (db_name, namespace, e))
+            self.failed = True
+            return None
+        authenticate = write and protected
+        key = (db_name, namespace, authenticate)
         if key in self._conns:
             return self._conns[key]
         conn = None
         try:
             from sonic_py_common import daemon_base
-            conn = daemon_base.db_connect(db_name, namespace or "")
-        except Exception:
-            try:
-                swsscommon = self._swss()
-                conn = swsscommon.DBConnector(db_name, 0, True)
-            except Exception as e:
+            conn = daemon_base.db_connect(db_name, namespace, use_tcp=not protected, authenticate=authenticate)
+        except Exception as e:
+            if protected:
                 self.log.debug("connect %s/%s failed: %s" % (db_name, namespace, e))
+            else:
+                try:
+                    conn = self._swss().DBConnector(db_name, 0, True, namespace)
+                except Exception as fallback_error:
+                    self.log.debug("connect %s/%s failed: %s" % (db_name, namespace, fallback_error))
         if conn is None:
             self.failed = True
             return None
         self._conns[key] = conn
         return conn
 
-    def table(self, db_name: str, table_name: str, namespace: str = "") -> Optional[Any]:
-        key = (db_name, table_name, namespace or "")
+    def table(self, db_name: str, table_name: str, namespace: str = "", *, write=False) -> Optional[Any]:
+        key = (db_name, table_name, namespace or "", write)
         if key in self._tables:
             return self._tables[key]
-        conn = self.connect(db_name, namespace)
+        conn = self.connect(db_name, namespace, write=write)
         if conn is None:
             return None
         try:
@@ -867,7 +880,7 @@ class DbAccess:
         is a warning, not an exception: losing the snapshot costs a couple
         of duplicate log lines, it must not fail the round.
         """
-        tbl = self.table(db_name, table_name, namespace)
+        tbl = self.table(db_name, table_name, namespace, write=True)
         if tbl is None:
             return False
         try:

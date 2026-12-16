@@ -492,7 +492,7 @@ class FakeTable:
 def install_fake_swss(monkeypatch, store, fail_table=None, fail_connector=False):
     class FakeSwss:
         @staticmethod
-        def DBConnector(db_name, timeout, wait):
+        def DBConnector(db_name, timeout, wait, namespace):
             if fail_connector:
                 raise RuntimeError("no db")
             store.setdefault(db_name, {})
@@ -557,7 +557,7 @@ def test_db_access_get_all_skips_rows_that_cannot_be_read(monkeypatch):
         "Ethernet0": {"admin_status": "up"}, "Ethernet4": {"admin_status": "up"}}}}
 
     class FakeSwss:
-        DBConnector = staticmethod(lambda db, timeout, wait: types.SimpleNamespace(store=store[db]))
+        DBConnector = staticmethod(lambda db, timeout, wait, namespace: types.SimpleNamespace(store=store[db]))
         Table = staticmethod(lambda conn, name: HalfBrokenTable(conn.store, name))
 
     monkeypatch.setattr(port_check.DbAccess, "_swss", staticmethod(lambda: FakeSwss))
@@ -580,7 +580,7 @@ def test_db_access_write_row_persists_and_reports_failure(monkeypatch):
             raise RuntimeError("write rejected")
 
     class FakeSwss:
-        DBConnector = staticmethod(lambda db, timeout, wait: types.SimpleNamespace(store=store[db]))
+        DBConnector = staticmethod(lambda db, timeout, wait, namespace: types.SimpleNamespace(store=store[db]))
         Table = staticmethod(lambda conn, name: BrokenTable(conn.store, name))
 
     monkeypatch.setattr(port_check.DbAccess, "_swss", staticmethod(lambda: FakeSwss))
@@ -2133,13 +2133,38 @@ def test_db_access_prefers_the_sonic_py_common_connector(monkeypatch):
     class Conn:
         pass
 
-    daemon_base = fake_module("daemon_base", db_connect=lambda db_name, namespace: Conn())
+    daemon_base = fake_module("daemon_base", db_connect=lambda db_name, namespace, **kwargs: Conn())
     monkeypatch.setitem(sys.modules, "sonic_py_common", fake_module("sonic_py_common"))
     monkeypatch.setitem(sys.modules, "sonic_py_common.daemon_base", daemon_base)
 
     db = port_check.DbAccess(RecordingLog())
     assert isinstance(db.connect(port_check.DB_CONFIG, "asic0"), Conn)
     assert db.failed is False
+
+
+def test_db_access_separates_protected_read_and_write_connections(monkeypatch):
+    calls = []
+
+    def connect(name, namespace, **options):
+        calls.append((name, namespace, options))
+        return object()
+
+    daemon = fake_module("daemon_base", db_connect=connect)
+    monkeypatch.setitem(sys.modules, "sonic_py_common", fake_module("sonic_py_common", daemon_base=daemon))
+    monkeypatch.setattr(port_check, "redis_socket_is_protected", lambda db, ns: ns == "asic1")
+    db = port_check.DbAccess(RecordingLog())
+    reader = db.connect(port_check.DB_STATE, "asic1")
+    writer = db.connect(port_check.DB_STATE, "asic1", write=True)
+    legacy = db.connect(port_check.DB_STATE, "asic0")
+
+    assert reader is not writer
+    assert db.connect(port_check.DB_STATE, "asic1", write=True) is writer
+    assert db.connect(port_check.DB_STATE, "asic0", write=True) is legacy
+    assert calls == [
+        (port_check.DB_STATE, "asic1", {"use_tcp": False, "authenticate": False}),
+        (port_check.DB_STATE, "asic1", {"use_tcp": False, "authenticate": True}),
+        (port_check.DB_STATE, "asic0", {"use_tcp": True, "authenticate": False}),
+    ]
 
 
 def test_db_access_survives_getkeys_and_get_failures(monkeypatch):
@@ -2155,7 +2180,7 @@ def test_db_access_survives_getkeys_and_get_failures(monkeypatch):
 
     for table_class, row in ((NoKeys, {"admin_status": "up"}), (NoGet, {})):
         class FakeSwss:
-            DBConnector = staticmethod(lambda db, timeout, wait: types.SimpleNamespace(store=store[db]))
+            DBConnector = staticmethod(lambda db, timeout, wait, namespace: types.SimpleNamespace(store=store[db]))
             Table = staticmethod(lambda conn, name, cls=table_class: cls(conn.store, name))
 
         monkeypatch.setattr(port_check.DbAccess, "_swss", staticmethod(lambda: FakeSwss))

@@ -1747,6 +1747,7 @@ EEPROM hexdump for port Ethernet4
         result = runner.invoke(sfputil.cli.commands['firmware'].commands['commit'], ["Ethernet0"])
         assert result.exit_code == 0
 
+    @pytest.mark.parametrize('protected', [False, True])
     @pytest.mark.parametrize(
         "port_name, first_subport, physical_port, namespaces, transceiver_info, expected_calls, expected_logs",
         [
@@ -1787,7 +1788,7 @@ EEPROM hexdump for port Ethernet4
     )
     @patch("sfputil.main.get_first_subport")
     @patch("sfputil.main.logical_port_to_physical_port_index")
-    @patch("sfputil.main.multi_asic.get_front_end_namespaces")
+    @patch("sfputil.main.redis_front_end_namespaces")
     @patch('sfputil.main.platform_chassis')
     @patch("sfputil.main.SonicV2Connector")
     def test_update_firmware_info_to_state_db(
@@ -1804,7 +1805,9 @@ EEPROM hexdump for port Ethernet4
         transceiver_info,
         expected_calls,
         expected_logs,
+        protected,
         capsys,
+        monkeypatch,
     ):
         # Mock get_first_subport
         mock_get_first_subport.return_value = first_subport
@@ -1825,6 +1828,7 @@ EEPROM hexdump for port Ethernet4
         mock_state_db.STATE_DB = "STATE_DB"
         mock_state_db.connect = MagicMock()
         mock_sonic_v2_connector.return_value = mock_state_db
+        monkeypatch.setattr(sfputil, 'redis_socket_is_protected', lambda db, ns: protected)
 
         # Call the function
         sfputil.update_firmware_info_to_state_db(port_name)
@@ -1836,6 +1840,10 @@ EEPROM hexdump for port Ethernet4
 
         # Verify database updates
         if first_subport or transceiver_info:
+            auth = {'authenticate': True} if protected else {}
+            mock_sonic_v2_connector.assert_called_once_with(
+                use_unix_socket_path=protected, namespace=namespaces[0], **auth,
+            )
             mock_state_db.connect.assert_called_once_with(mock_state_db.STATE_DB)
             for call in expected_calls:
                 mock_state_db.set.assert_any_call(mock_state_db.STATE_DB, *call)
@@ -2138,11 +2146,11 @@ EEPROM hexdump for port Ethernet4
         assert result.output == 'Target Mode set failed!\n'
         assert result.exit_code == EXIT_FAIL
 
-    @patch('sfputil.main.multi_asic.is_multi_asic')
+    @patch('sonic_py_common.multi_asic.is_multi_asic')
     @patch('sfputil.main.platform_sfputil', MagicMock())
-    @patch('sfputil.main.device_info.get_paths_to_platform_and_hwsku_dirs',
-        MagicMock(return_value=(None, None)))
-    @patch('sfputil.main.device_info.get_path_to_port_config_file', MagicMock(return_value=('')))
+    @patch('sonic_py_common.device_info.get_path_to_platform_dir', MagicMock(return_value='/tmp/platform'))
+    @patch('sonic_py_common.device_info.get_hwsku', MagicMock(return_value='test-sku'))
+    @patch('sonic_py_common.device_info.get_path_to_port_config_file', MagicMock(return_value=''))
     def test_load_port_config(self, mock_is_multi_asic):
         mock_is_multi_asic.return_value = True
         assert sfputil.load_port_config() == True

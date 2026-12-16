@@ -4,6 +4,7 @@ import pytest
 import os
 import logging
 import show.main as show
+from utilities_common import general, redis_transport
 from utilities_common.db import Db
 from utilities_common.general import load_module_from_source
 from .mock_tables import dbconnector
@@ -345,6 +346,43 @@ class TestCoppStatsCapabilityGate:
     @classmethod
     def teardown_class(cls):
         os.environ["UTILITIES_UNIT_TESTING"] = "0"
+
+    @pytest.mark.parametrize('action', ['show', 'clear'])
+    @pytest.mark.parametrize('use_socket', [False, True])
+    def test_copp_capability_uses_cli_transport(self, tmp_path, monkeypatch, action, use_socket):
+        policy = tmp_path / 'local.json'
+        if use_socket:
+            policy.write_text('[{"unix_socket": "/run/redis/redis.sock"}]')
+        monkeypatch.setattr(redis_transport, 'REDIS_ENDPOINT_POLICY', policy)
+        monkeypatch.delenv('SONIC_REDIS_TRANSPORT', raising=False)
+        if action == 'show':
+            command = show.cli.commands['copp'].commands['stats']
+            command_runner = 'show.copp.clicommon.run_command'
+            expected = ['coppstat']
+        else:
+            command = _clear_main.cli.commands['copp']
+            command_runner = 'clear.main.run_command'
+            expected = ['coppstat', '-c']
+
+        with _patch.object(general.swsscommon, 'SonicV2Connector') as connector, \
+             _patch(command_runner) as run:
+            db = connector.return_value
+            db.STATE_DB = 'STATE_DB'
+            db.get.return_value = 'true'
+            result = CliRunner().invoke(command)
+
+        assert result.exit_code == 0, result.output
+        connector.assert_called_once_with(use_unix_socket_path=use_socket, namespace='')
+        db.connect.assert_called_once_with('STATE_DB')
+        db.get.assert_called_once_with('STATE_DB', 'SWITCH_CAPABILITY|switch', 'COPP_POLICER_STATS_CAPABLE')
+        run.assert_called_once_with(expected)
+
+    def test_copp_capability_preserves_asic_namespace(self, monkeypatch):
+        monkeypatch.setenv('SONIC_REDIS_TRANSPORT', 'unix')
+        with _patch.object(general.swsscommon, 'SonicV2Connector') as connector:
+            connector.return_value.get.return_value = 'true'
+            assert general.is_copp_policer_stats_supported('asic1')
+        connector.assert_called_once_with(use_unix_socket_path=True, namespace='asic1')
 
     def test_show_copp_stats_unsupported_platform(self):
         """When COPP_POLICER_STATS_CAPABLE is false, the CLI prints the
