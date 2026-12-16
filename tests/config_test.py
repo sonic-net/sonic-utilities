@@ -2022,12 +2022,34 @@ class TestConfigCbf(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
+        setup_cbf_mock_apis.assert_called_once_with('hwsku', use_tcp=False)
 
         cwd = os.path.dirname(os.path.realpath(__file__))
         expected_result = os.path.join(
             cwd, "cbf_config_input", "config_cbf.json"
         )
         assert filecmp.cmp(output_file, expected_result, shallow=False)
+
+    @pytest.mark.parametrize('hwsku', [None, 'missing-platform'])
+    def test_cbf_reload_preserves_maps_when_path_lookup_fails(self, get_cmd_module, monkeypatch, hwsku):
+        config, _ = get_cmd_module
+        lookup = mock.Mock(return_value=hwsku)
+        clear = mock.Mock()
+        platform_path = mock.Mock(side_effect=OSError('platform directory missing'))
+        monkeypatch.setattr(config.device_info, 'get_localhost_info', lookup)
+        monkeypatch.setattr(config.device_info, 'get_path_to_platform_dir', platform_path)
+        monkeypatch.setattr(config, '_clear_cbf', clear)
+
+        result = CliRunner().invoke(config.config.commands['cbf'], ['reload'])
+
+        assert result.exit_code != 0
+        lookup.assert_called_once_with('hwsku', use_tcp=False)
+        clear.assert_not_called()
+        if hwsku is None:
+            assert 'Could not read HwSKU from local CONFIG_DB' in result.output
+            platform_path.assert_not_called()
+        else:
+            assert str(result.exception) == 'platform directory missing'
 
     @classmethod
     def teardown_class(cls):
@@ -2072,6 +2094,7 @@ class TestConfigCbfMasic(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
+        setup_cbf_mock_apis.assert_called_once_with('hwsku', use_tcp=False)
 
         cwd = os.path.dirname(os.path.realpath(__file__))
 

@@ -926,10 +926,10 @@ def _clear_cbf():
 
     for ns in namespace_list:
         if ns is DEFAULT_NAMESPACE:
-            config_db = ConfigDBConnector()
+            config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
         else:
             config_db = ConfigDBConnector(
-                use_unix_socket_path=True, namespace=ns
+                use_unix_socket_path=True, namespace=ns, authenticate=True
             )
         config_db.connect()
         for cbf_table in CBF_TABLE_NAMES:
@@ -3968,6 +3968,20 @@ def hwsflow(ctx):
 # 'add' subcommand
 #
 
+def _get_hwsflow_front_namespaces():
+    if not multi_asic.is_multi_asic():
+        return []
+
+    front_namespaces = []
+    for asic in range(multi_asic.get_num_asics()):
+        namespace = f"{multi_asic.ASIC_NAME_PREFIX}{asic}"
+        config_db = multi_asic.connect_config_db_for_ns(namespace, use_tcp=False)
+        metadata = config_db.get_entry("DEVICE_METADATA", "localhost")
+        if metadata["sub_role"] == multi_asic.FRONTEND_ASIC_SUB_ROLE:
+            front_namespaces.append(namespace)
+    return front_namespaces
+
+
 @hwsflow.command('add')
 @click.argument('session_name', metavar='<session_name>', required=True)
 @click.argument('src_ip', metavar='<src_ip>', callback=validate_ipv4_address, required=True)
@@ -4003,9 +4017,9 @@ def hwsflow_add(ctx, session_name, src_ip, dst_ip, dscp, ttl, sample_rate, trunc
     """
     For multi-npu platforms we need to program all front asic namespaces
     """
-    namespaces = multi_asic.get_all_namespaces()
-    if not namespaces['front_ns']:
-        config_db = ValidatedConfigDBConnector(ConfigDBConnector())
+    front_namespaces = _get_hwsflow_front_namespaces()
+    if not front_namespaces:
+        config_db = ValidatedConfigDBConnector(ConfigDBConnector(use_unix_socket_path=True, authenticate=True))
         config_db.connect()
         if ADHOC_VALIDATION:
             if validate_mirror_session_config(config_db, session_name, None, None, None) is False:
@@ -4017,20 +4031,20 @@ def hwsflow_add(ctx, session_name, src_ip, dst_ip, dscp, ttl, sample_rate, trunc
             ctx.fail("Invalid ConfigDB. Error: {}".format(e))
     else:
         per_npu_configdb = {}
-        for front_asic_namespaces in namespaces['front_ns']:
+        for front_asic_namespaces in front_namespaces:
             per_npu_configdb[front_asic_namespaces] = ValidatedConfigDBConnector(
-                ConfigDBConnector(use_unix_socket_path=True, namespace=front_asic_namespaces)
+                ConfigDBConnector(use_unix_socket_path=True, namespace=front_asic_namespaces, authenticate=True)
             )
             per_npu_configdb[front_asic_namespaces].connect()
 
-        for front_asic_namespaces in namespaces['front_ns']:
+        for front_asic_namespaces in front_namespaces:
             if ADHOC_VALIDATION:
                 if validate_mirror_session_config(per_npu_configdb[front_asic_namespaces], session_name,
                                                   None, None, None) is False:
                     return
             validate_hwsflow_session_capability(ctx, front_asic_namespaces, truncate_size)
 
-        for front_asic_namespaces in namespaces['front_ns']:
+        for front_asic_namespaces in front_namespaces:
             try:
                 per_npu_configdb[front_asic_namespaces].set_entry("MIRROR_SESSION", session_name, session_info)
             except ValueError as e:
@@ -4345,6 +4359,13 @@ def clear():
     log.log_info("'cbf clear' executing...")
     _clear_cbf()
 
+def _get_local_hwsku_path():
+    hwsku = device_info.get_localhost_info('hwsku', use_tcp=False)
+    if not hwsku:
+        raise click.ClickException("Could not read HwSKU from local CONFIG_DB")
+    return os.path.join(device_info.get_path_to_platform_dir(), hwsku)
+
+
 @cbf.command('reload')
 @click.pass_context
 @click.option(
@@ -4358,11 +4379,10 @@ def clear():
 def reload(ctx, dry_run, json_data):
     """Reload CBF configuration"""
     log.log_info("'cbf reload' executing...")
-    _clear_cbf()
-
-    _, hwsku_path = device_info.get_paths_to_platform_and_hwsku_dirs()
+    hwsku_path = _get_local_hwsku_path()
     sonic_version_file = device_info.get_sonic_version_file()
-    from_db = ['-d', '--write-to-db']
+    _clear_cbf()
+    from_db = ['-d', '--redis-unix-socket', '--write-to-db']
     if dry_run:
         from_db = ['--additional-data'] + [str(json_data)] if json_data else []
 
@@ -4373,7 +4393,7 @@ def reload(ctx, dry_run, json_data):
     for ns in namespace_list:
         if ns is DEFAULT_NAMESPACE:
             asic_id_suffix = ""
-            config_db = ConfigDBConnector()
+            config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
         else:
             asic_id = multi_asic.get_asic_id_from_name(ns)
             if asic_id is None:
@@ -4386,7 +4406,7 @@ def reload(ctx, dry_run, json_data):
             asic_id_suffix = str(asic_id)
 
             config_db = ConfigDBConnector(
-                use_unix_socket_path=True, namespace=ns
+                use_unix_socket_path=True, namespace=ns, authenticate=True
             )
 
         config_db.connect()
