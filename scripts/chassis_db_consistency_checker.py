@@ -42,6 +42,7 @@ import json
 import logging
 import argparse
 import sys
+from swsscommon.swsscommon import SonicDBConfig
 import sonic_py_common.multi_asic as multi_asic
 import sonic_py_common.device_info as device_info
 
@@ -128,13 +129,16 @@ def extract_table_ids_from_chassis_db(table_output):
 
 
 def run_redis_dump_asic_namespace(asic_netns, db_id, key_pattern):
-    """Run redis-dump against a local ASIC redis instance (optionally in a netns).
+    """Run redis-dump against a local ASIC redis instance over its Unix socket.
 
     Raises ConsistencyCheckError when redis-dump fails.
     """
-    cmd = ["redis-dump", "-d", str(db_id), "-k", key_pattern, "-y"]
+    db_name = DB_NAMES[db_id]
     if asic_netns != multi_asic.DEFAULT_NAMESPACE:
-        cmd = ["sudo", "ip", "netns", "exec", asic_netns] + cmd
+        SonicDBConfig.load_sonic_global_db_config()
+    socket = SonicDBConfig.getDbSock(db_name, asic_netns)
+    database = SonicDBConfig.getDbId(db_name, asic_netns)
+    cmd = ["redis-dump", "-s", socket, "-d", str(database), "-k", key_pattern, "-y"]
     output = run_redis_dump(cmd)
     if output is None:
         raise ConsistencyCheckError(

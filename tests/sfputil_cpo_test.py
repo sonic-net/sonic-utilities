@@ -97,7 +97,7 @@ def test_global_presence_and_empty_sfp(platform):
 
 def test_version_works_with_cpo_config(platform, monkeypatch):
     detector = mock.Mock(side_effect=AssertionError('must not inspect cpo.json'))
-    monkeypatch.setattr(main.device_info, 'get_cpo_data', detector)
+    monkeypatch.setattr(main.platform_sfputil_helper.device_info, 'get_cpo_data', detector)
     result = CliRunner().invoke(main.cli, ['version'])
     assert result.exit_code == 0
     detector.assert_not_called()
