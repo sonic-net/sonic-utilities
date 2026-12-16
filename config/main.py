@@ -1906,7 +1906,7 @@ def config_file_yang_validation(filename):
             config_to_check = config if scope == HOST_NAMESPACE else None
         if config_to_check:
             try:
-                sy.loadData(configdbJson=config_to_check)
+                sy.loadData(configdbJson=get_vrrp_yang_validation_view(config_to_check))
                 sy.validate_data_tree()
             except sonic_yang.SonicYangException as e:
                 click.secho("{} fails YANG validation! Error: {}".format(filename, str(e)),
@@ -1919,6 +1919,47 @@ def config_file_yang_validation(filename):
                         fg='magenta')
             raise click.Abort()
     return True
+
+
+def get_vrrp_yang_validation_view(config_to_check):
+    """
+    Build a validation-only view for VRRP tables.
+    This helper does not modify runtime config or persisted DB content.
+    """
+    validation_view = copy.deepcopy(config_to_check)
+
+    for table_name in ("VRRP", "VRRP6"):
+        table = validation_view.get(table_name)
+        if not isinstance(table, dict):
+            continue
+
+        for _, entry in table.items():
+            if not isinstance(entry, dict):
+                continue
+
+            if "vid" in entry and "vrid" not in entry:
+                entry["vrid"] = entry["vid"]
+            entry.pop("vid", None)
+
+            for vip_key in ("vip", "vip@"):
+                if vip_key not in entry:
+                    continue
+
+                value = entry[vip_key]
+                vip_values = value if isinstance(value, list) else [value]
+                normalized = []
+                for vip in vip_values:
+                    vip_str = str(vip).strip()
+                    if "/" in vip_str:
+                        try:
+                            vip_str = str(ipaddress.ip_interface(vip_str).ip)
+                        except ValueError:
+                            # Keep original and let strict validation report it.
+                            pass
+                    normalized.append(vip_str)
+                entry[vip_key] = normalized
+
+    return validation_view
 
 
 # This is our main entrypoint - the main 'config' command
@@ -6917,6 +6958,13 @@ def remove(ctx, interface_name, ip_addr):
         ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan/Loopback]")
     dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_ip', ip_address)
     interface_addresses = get_interface_ipaddresses(config_db, interface_name)
+    if ip_address in interface_addresses:
+        conflicts = vrrp_list_owned_prefix_conflicts(config_db, interface_name, ip_address)
+        if conflicts:
+            verb = "is" if len(conflicts) == 1 else "are"
+            ctx.fail(
+                "Cannot remove IP {} from interface {}. {} {} associated with this prefix."
+                .format(ip_address, interface_name, ", ".join(conflicts), verb))
     # If we deleting the last IP entry of the interface, check whether a static route present for the RIF
     # before deleting the entry and also the RIF.
     if interface_addresses == {ip_address}:
@@ -7911,20 +7959,20 @@ def is_vaild_intf_ip_addr(ip_addr) -> bool:
 
     if ip_address.version == 6:
         if ip_address.is_unspecified:
-            click.echo("IPv6 address {} is unspecified".format(str(ip_address)))
+            click.echo("IPv6 address {} is unspecified".format(str(ip_address.ip)))
             return False
     elif ip_address.version == 4:
         if str(ip_address.ip) == "0.0.0.0":
-            click.echo("IPv4 address {} is Zero".format(str(ip_address)))
+            click.echo("IPv4 address {} is Zero".format(str(ip_address.ip)))
             return False
 
     if ip_address.is_multicast:
-        click.echo("IP address {} is multicast".format(str(ip_address)))
+        click.echo("IP address {} is multicast".format(str(ip_address.ip)))
         return False
 
     ip = ip_address.ip
     if ip.is_loopback:
-        click.echo("IP address {} is loopback address".format(str(ip_address)))
+        click.echo("IP address {} is loopback address".format(str(ip_address.ip)))
         return False
 
     return True
@@ -7966,17 +8014,19 @@ def add_vrrp_ip(ctx, interface_name, vrrp_id, ip_addr):
 
     table_name = get_interface_table_name(interface_name)
     if table_name == "" or table_name == "LOOPBACK_INTERFACE":
-        ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan]")
+        ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan/<Port|PortChannel>.Vlan]")
     if interface_name not in config_db.get_table(table_name):
         ctx.fail("Router Interface '{}' not found".format(interface_name))
+
+    if "/" in ip_addr:
+        ctx.fail("IP address {} must not include a mask. Such as xx.xx.xx.xx".format(str(ip_addr)))
 
     if not is_vaild_intf_ip_addr(ip_addr):
         ctx.abort()
     if check_vrrp_ip_exist(config_db, ip_addr):
         ctx.abort()
-
-    if "/" not in ip_addr:
-        ctx.fail("IP address {} is missing a mask. Such as xx.xx.xx.xx/yy or xx:xx::xx/yy".format(str(ip_addr)))
+    if not check_vip_parent_subnet(config_db, ip_addr, interface_name):
+        ctx.fail("VIP {} is not in the same subnet of parent interface {}".format(ip_addr, interface_name))
 
     # check vip exist
     vrrp_entry = config_db.get_entry("VRRP", (interface_name, str(vrrp_id)))
@@ -7997,16 +8047,19 @@ def add_vrrp_ip(ctx, interface_name, vrrp_id, ip_addr):
             ctx.fail("Has already configured 254 vrrp instances")
         intf_cfg = 0
         for key in vrrp_keys:
-            if key[1] == str(vrrp_id):
+            if key[0] == interface_name and key[1] == str(vrrp_id):
                 ctx.fail("The vrrp instance {} has already configured!".format(vrrp_id))
             if key[0] == interface_name:
                 intf_cfg += 1
             if intf_cfg >= 16:
                 ctx.fail("{} has already configured 16 vrrp instances!".format(interface_name))
-        vrrp_entry["vid"] = vrrp_id
+        vrrp_entry["vrid"] = vrrp_id
 
     address_list.append(ip_addr)
     vrrp_entry['vip'] = address_list
+    if "vrid" not in vrrp_entry:
+        vrrp_entry["vrid"] = vrrp_id
+    vrrp_entry.pop("vid", None)
 
     config_db.set_entry("VRRP", (interface_name, str(vrrp_id)), vrrp_entry)
 
@@ -8027,9 +8080,12 @@ def remove_vrrp_ip(ctx, interface_name, vrrp_id, ip_addr):
 
     table_name = get_interface_table_name(interface_name)
     if table_name == "" or table_name == "LOOPBACK_INTERFACE":
-        ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan]")
+        ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan/<Port|PortChannel>.Vlan]")
     if interface_name not in config_db.get_table(table_name):
         ctx.fail("Router Interface '{}' not found".format(interface_name))
+
+    if "/" in ip_addr:
+        ctx.fail("IP address {} must not include a mask. Such as xx.xx.xx.xx".format(str(ip_addr)))
 
     try:
         ipaddress.ip_interface(ip_addr)
@@ -8050,7 +8106,12 @@ def remove_vrrp_ip(ctx, interface_name, vrrp_id, ip_addr):
         address_list.remove(ip_addr)
     else:
         ctx.fail("{} is not configured on the vrrp instance {}!".format(ip_addr, vrrp_id))
-    vrrp_entry['vip'] = address_list
+
+    if address_list:
+        vrrp_entry['vip'] = address_list
+    else:
+        vrrp_entry.pop('vip', None)
+
     config_db.set_entry("VRRP", (interface_name, str(vrrp_id)), vrrp_entry)
 
 
@@ -8068,10 +8129,10 @@ def track_interface(ctx):
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('vrrp_id', metavar='<vrrp_id>', required=True, type=click.IntRange(1, 255))
 @click.argument("track_interface", metavar="<track_interface>", required=True)
-@click.argument('priority_increment', metavar='<priority_increment>', required=True, type=click.IntRange(10, 50),
+@click.argument('priority_decrement', metavar='<priority_decrement>', required=True, type=click.IntRange(10, 50),
                 default=20)
 @click.pass_context
-def add_track_interface(ctx, interface_name, vrrp_id, track_interface, priority_increment):
+def add_track_interface(ctx, interface_name, vrrp_id, track_interface, priority_decrement):
     """add track_interface to the vrrp instance"""
     config_db = ctx.obj["config_db"]
 
@@ -8091,7 +8152,7 @@ def add_track_interface(ctx, interface_name, vrrp_id, track_interface, priority_
 
     table_name_t = get_interface_table_name(track_interface)
     if table_name_t == "" or table_name_t == "LOOPBACK_INTERFACE":
-        ctx.fail("'track_interface' is not valid. Valid names [Ethernet/PortChannel/Vlan]")
+        ctx.fail("'track_interface' is not valid. Valid names [Ethernet/PortChannel/Vlan/<Port|PortChannel>.Vlan]")
     if track_interface not in config_db.get_table(table_name_t):
         ctx.fail("Router Interface '{}' not found".format(track_interface))
 
@@ -8101,10 +8162,10 @@ def add_track_interface(ctx, interface_name, vrrp_id, track_interface, priority_
 
     track_entry = config_db.get_entry("VRRP_TRACK", (interface_name, str(vrrp_id), track_interface))
     if track_entry:
-        track_entry['priority_increment'] = priority_increment
+        track_entry['priority_decrement'] = priority_decrement
     else:
         track_entry = {}
-        track_entry["priority_increment"] = priority_increment
+        track_entry["priority_decrement"] = priority_decrement
 
     vrrp_track_keys = config_db.get_keys("VRRP_TRACK")
     if vrrp_track_keys:
@@ -8140,13 +8201,13 @@ def remove_track_interface(ctx, interface_name, vrrp_id, track_interface):
 
     table_name = get_interface_table_name(interface_name)
     if table_name == "" or table_name == "LOOPBACK_INTERFACE":
-        ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan]")
+        ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan/<Port|PortChannel>.Vlan]")
     if interface_name not in config_db.get_table(table_name):
         ctx.fail("Router Interface '{}' not found".format(interface_name))
 
     table_name_t = get_interface_table_name(track_interface)
     if table_name_t == "" or table_name_t == "LOOPBACK_INTERFACE":
-        ctx.fail("'track_interface' is not valid. Valid names [Ethernet/PortChannel/Vlan]")
+        ctx.fail("'track_interface' is not valid. Valid names [Ethernet/PortChannel/Vlan/<Port|PortChannel>.Vlan]")
 
     vrrp_entry = config_db.get_entry("VRRP", (interface_name, str(vrrp_id)))
     if not vrrp_entry:
@@ -8221,15 +8282,15 @@ def adv_interval(ctx, interface_name, vrrp_id, interval):
 
 
 #
-# 'vrrp' subcommand ('config interface vrrp pre_empt ...')
+# 'vrrp' subcommand ('config interface vrrp preempt ...')
 #
-@vrrp.command("pre_empt")
+@vrrp.command("preempt")
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('vrrp_id', metavar='<vrrp_id>', required=True, type=click.IntRange(1, 255))
 @click.argument('mode', metavar='<mode>', required=True, type=click.Choice(["enabled", "disabled"]))
 @click.pass_context
-def pre_empt(ctx, interface_name, vrrp_id, mode):
-    """Config pre_empt mode to the vrrp instance"""
+def preempt(ctx, interface_name, vrrp_id, mode):
+    """Config preempt mode to the vrrp instance"""
     config_db = ctx.obj["config_db"]
 
     if clicommon.get_interface_naming_mode() == "alias":
@@ -8248,6 +8309,66 @@ def pre_empt(ctx, interface_name, vrrp_id, mode):
         ctx.fail("vrrp instance {} not found on interface {}".format(vrrp_id, interface_name))
 
     vrrp_entry['preempt'] = mode
+    config_db.set_entry("VRRP", (interface_name, str(vrrp_id)), vrrp_entry)
+
+
+#
+# 'vrrp' subcommand ('config interface vrrp shutdown ...')
+#
+@vrrp.command("shutdown")
+@click.argument('interface_name', metavar='<interface_name>', required=True)
+@click.argument('vrrp_id', metavar='<vrrp_id>', required=True, type=click.IntRange(1, 255))
+@click.pass_context
+def vrrp_instance_shutdown(ctx, interface_name, vrrp_id):
+    """Administratively shut down the VRRP instance"""
+    config_db = ctx.obj["config_db"]
+
+    if clicommon.get_interface_naming_mode() == "alias":
+        interface_name = interface_alias_to_name(config_db, interface_name)
+        if interface_name is None:
+            ctx.fail("'interface_name' is None!")
+
+    table_name = get_interface_table_name(interface_name)
+    if table_name == "" or table_name == "LOOPBACK_INTERFACE":
+        ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan]")
+    if interface_name not in config_db.get_table(table_name):
+        ctx.fail("Router Interface '{}' not found".format(interface_name))
+
+    vrrp_entry = config_db.get_entry("VRRP", (interface_name, str(vrrp_id)))
+    if not vrrp_entry:
+        ctx.fail("vrrp instance {} not found on interface {}".format(vrrp_id, interface_name))
+
+    vrrp_entry['admin_status'] = 'down'
+    config_db.set_entry("VRRP", (interface_name, str(vrrp_id)), vrrp_entry)
+
+
+#
+# 'vrrp' subcommand ('config interface vrrp startup ...')
+#
+@vrrp.command("startup")
+@click.argument('interface_name', metavar='<interface_name>', required=True)
+@click.argument('vrrp_id', metavar='<vrrp_id>', required=True, type=click.IntRange(1, 255))
+@click.pass_context
+def vrrp_instance_startup(ctx, interface_name, vrrp_id):
+    """Administratively start up the VRRP instance"""
+    config_db = ctx.obj["config_db"]
+
+    if clicommon.get_interface_naming_mode() == "alias":
+        interface_name = interface_alias_to_name(config_db, interface_name)
+        if interface_name is None:
+            ctx.fail("'interface_name' is None!")
+
+    table_name = get_interface_table_name(interface_name)
+    if table_name == "" or table_name == "LOOPBACK_INTERFACE":
+        ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan]")
+    if interface_name not in config_db.get_table(table_name):
+        ctx.fail("Router Interface '{}' not found".format(interface_name))
+
+    vrrp_entry = config_db.get_entry("VRRP", (interface_name, str(vrrp_id)))
+    if not vrrp_entry:
+        ctx.fail("vrrp instance {} not found on interface {}".format(vrrp_id, interface_name))
+
+    vrrp_entry['admin_status'] = 'up'
     config_db.set_entry("VRRP", (interface_name, str(vrrp_id)), vrrp_entry)
 
 
@@ -8313,14 +8434,14 @@ def add_vrrp(ctx, interface_name, vrrp_id):
             ctx.fail("Has already configured 254 vrrp instances!")
         intf_cfg = 0
         for key in vrrp_keys:
-            if key[1] == str(vrrp_id):
+            if key[0] == interface_name and key[1] == str(vrrp_id):
                 ctx.fail("The vrrp instance {} has already configured!".format(vrrp_id))
             if key[0] == interface_name:
                 intf_cfg += 1
             if intf_cfg >= 16:
                 ctx.fail("{} has already configured 16 vrrp instances!".format(interface_name))
 
-        config_db.set_entry('VRRP', (interface_name, str(vrrp_id)), {"vid": vrrp_id})
+        config_db.set_entry('VRRP', (interface_name, str(vrrp_id)), {"vrid": vrrp_id})
 
 
 @vrrp.command("remove")
@@ -8388,13 +8509,15 @@ def add_vrrp6_ipv6(ctx, interface_name, vrrp_id, ipv6_addr):
     if interface_name not in config_db.get_table(table_name):
         ctx.fail("Router Interface '{}' not found".format(interface_name))
 
+    if "/" in ipv6_addr:
+        ctx.fail("IPv6 address {} must not include a mask. Such as xx:xx::xx".format(str(ipv6_addr)))
+
     if not is_vaild_intf_ip_addr(ipv6_addr):
         ctx.abort()
     if check_vrrp_ip_exist(config_db, ipv6_addr):
         ctx.abort()
-
-    if "/" not in ipv6_addr:
-        ctx.fail("IPv6 address {} is missing a mask. Such as xx:xx::xx/yy".format(str(ipv6_addr)))
+    if not check_vip_parent_subnet(config_db, ipv6_addr, interface_name):
+        ctx.fail("VIP {} is not in the same subnet of parent interface {}".format(ipv6_addr, interface_name))
 
     # check vip exist
     vrrp6_entry = config_db.get_entry("VRRP6", (interface_name, str(vrrp_id)))
@@ -8415,16 +8538,19 @@ def add_vrrp6_ipv6(ctx, interface_name, vrrp_id, ipv6_addr):
             ctx.fail("Has already configured 254 Vrrpv6 instances.")
         intf_cfg = 0
         for key in vrrp6_keys:
-            if key[1] == str(vrrp_id):
+            if key[0] == interface_name and key[1] == str(vrrp_id):
                 ctx.fail("The Vrrpv6 instance {} has already configured!".format(vrrp_id))
             if key[0] == interface_name:
                 intf_cfg += 1
             if intf_cfg >= 16:
                 ctx.fail("{} has already configured 16 Vrrpv6 instances!".format(interface_name))
-        vrrp6_entry["vid"] = vrrp_id
+        vrrp6_entry["vrid"] = vrrp_id
 
     address_list.append(ipv6_addr)
     vrrp6_entry['vip'] = address_list
+    if "vrid" not in vrrp6_entry:
+        vrrp6_entry["vrid"] = vrrp_id
+    vrrp6_entry.pop("vid", None)
 
     config_db.set_entry("VRRP6", (interface_name, str(vrrp_id)), vrrp6_entry)
 
@@ -8449,6 +8575,9 @@ def remove_vrrp_ipv6(ctx, interface_name, vrrp_id, ipv6_addr):
     if interface_name not in config_db.get_table(table_name):
         ctx.fail("Router Interface '{}' not found".format(interface_name))
 
+    if "/" in ipv6_addr:
+        ctx.fail("IPv6 address {} must not include a mask. Such as xx:xx::xx".format(str(ipv6_addr)))
+
     try:
         ipaddress.ip_interface(ipv6_addr)
     except ValueError as err:
@@ -8468,7 +8597,12 @@ def remove_vrrp_ipv6(ctx, interface_name, vrrp_id, ipv6_addr):
         address_list.remove(ipv6_addr)
     else:
         ctx.fail("{} is not configured on the Vrrpv6 instance {}!".format(ipv6_addr, vrrp_id))
-    vrrp6_entry['vip'] = address_list
+
+    if address_list:
+        vrrp6_entry['vip'] = address_list
+    else:
+        vrrp6_entry.pop('vip', None)
+
     config_db.set_entry("VRRP6", (interface_name, str(vrrp_id)), vrrp6_entry)
 
 
@@ -8487,6 +8621,74 @@ def check_vrrp_ip_exist(config_db, ip_addr) -> bool:
     return False
 
 
+def check_vip_parent_subnet(config_db, vip, interface_name):
+    table_name = get_interface_table_name(interface_name)
+    vip_addr = ipaddress.ip_address(vip)
+
+    for key in config_db.get_table(table_name):
+        if not (isinstance(key, tuple) and len(key) >= 2 and key[0] == interface_name):
+            continue
+
+        try:
+            parent = ipaddress.ip_interface(key[1])
+        except ValueError:
+            continue
+
+        if parent.version == vip_addr.version and vip_addr in parent.network:
+            return True
+
+    return False
+
+
+def vrrp_owned_parent_prefix(vip, parent_prefixes):
+    try:
+        vip_addr = ipaddress.ip_address(str(vip).split('/')[0])
+    except ValueError:
+        return None
+
+    best = None
+    best_len = -1
+    for pref in parent_prefixes:
+        try:
+            iface = ipaddress.ip_interface(str(pref))
+        except ValueError:
+            continue
+        if iface.version != vip_addr.version:
+            continue
+        if vip_addr in iface.network and iface.network.prefixlen > best_len:
+            best = iface.network
+            best_len = iface.network.prefixlen
+    return best
+
+
+def _vrrp_entry_vips(entry):
+    vips = (entry or {}).get("vip") or (entry or {}).get("vip@") or []
+    if isinstance(vips, str):
+        vips = [v.strip() for v in vips.split(",") if v.strip()]
+    return vips
+
+
+def vrrp_list_owned_prefix_conflicts(config_db, interface_name, ip_to_remove):
+    try:
+        removing = ipaddress.ip_interface(str(ip_to_remove))
+    except ValueError:
+        return []
+
+    parents = get_interface_ipaddresses(config_db, interface_name)
+    details = []
+    table = "VRRP" if removing.version == 4 else "VRRP6"
+    for key in config_db.get_keys(table):
+        if not (isinstance(key, tuple) and len(key) >= 2 and key[0] == interface_name):
+            continue
+        vrid = key[1]
+        for vip in _vrrp_entry_vips(config_db.get_entry(table, key)):
+            owner = vrrp_owned_parent_prefix(vip, parents)
+            if owner is not None and owner == removing.network:
+                details.append("{} VIP {} (VR Id: {})".format(
+                    table, str(vip).split("/")[0], vrid))
+    return details
+
+
 #
 # track interface subgroup ('config interface vrrp6 track_interface ...')
 #
@@ -8501,10 +8703,10 @@ def vrrp6_track_interface(ctx):
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('vrrp_id', metavar='<vrrp_id>', required=True, type=click.IntRange(1, 255))
 @click.argument("track_interface", metavar="<track_interface>", required=True)
-@click.argument('priority_increment', metavar='<priority_increment>', required=True, type=click.IntRange(10, 50),
+@click.argument('priority_decrement', metavar='<priority_decrement>', required=True, type=click.IntRange(10, 50),
                 default=20)
 @click.pass_context
-def add_track_interface_v6(ctx, interface_name, vrrp_id, track_interface, priority_increment):
+def add_track_interface_v6(ctx, interface_name, vrrp_id, track_interface, priority_decrement):
     """add track_interface to the vrrp instance"""
     config_db = ctx.obj["config_db"]
 
@@ -8524,7 +8726,7 @@ def add_track_interface_v6(ctx, interface_name, vrrp_id, track_interface, priori
 
     table_name_t = get_interface_table_name(track_interface)
     if table_name_t == "" or table_name_t == "LOOPBACK_INTERFACE":
-        ctx.fail("'track_interface' is not valid. Valid names [Ethernet/PortChannel/Vlan]")
+        ctx.fail("'track_interface' is not valid. Valid names [Ethernet/PortChannel/Vlan/<Port|PortChannel>.Vlan]")
     if track_interface not in config_db.get_table(table_name_t):
         ctx.fail("Router Interface '{}' not found".format(track_interface))
 
@@ -8547,7 +8749,7 @@ def add_track_interface_v6(ctx, interface_name, vrrp_id, track_interface, priori
 
     # create a new entry
     track6_entry = {}
-    track6_entry["priority_increment"] = priority_increment
+    track6_entry["priority_decrement"] = priority_decrement
     config_db.set_entry("VRRP6_TRACK", (interface_name, str(vrrp_id), track_interface), track6_entry)
 
 
@@ -8570,13 +8772,13 @@ def remove_track_interface_v6(ctx, interface_name, vrrp_id, track_interface):
 
     table_name = get_interface_table_name(interface_name)
     if table_name == "" or table_name == "LOOPBACK_INTERFACE":
-        ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan]")
+        ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan/<Port|PortChannel>.Vlan]")
     if interface_name not in config_db.get_table(table_name):
         ctx.fail("Router Interface '{}' not found".format(interface_name))
 
     table_name_t = get_interface_table_name(track_interface)
     if table_name_t == "" or table_name_t == "LOOPBACK_INTERFACE":
-        ctx.fail("'track_interface' is not valid. Valid names [Ethernet/PortChannel/Vlan]")
+        ctx.fail("'track_interface' is not valid. Valid names [Ethernet/PortChannel/Vlan/<Port|PortChannel>.Vlan]")
 
     vrrp_entry = config_db.get_entry("VRRP6", (interface_name, str(vrrp_id)))
     if not vrrp_entry:
@@ -8651,15 +8853,15 @@ def adv_interval_v6(ctx, interface_name, vrrp_id, interval):
 
 
 #
-# 'vrrp' subcommand ('config interface vrrp6 pre_empt ...')
+# 'vrrp' subcommand ('config interface vrrp6 preempt ...')
 #
-@vrrp6.command("pre_empt")
+@vrrp6.command("preempt")
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('vrrp_id', metavar='<vrrp_id>', required=True, type=click.IntRange(1, 255))
 @click.argument('mode', metavar='<mode>', required=True, type=click.Choice(["enabled", "disabled"]))
 @click.pass_context
-def pre_empt_v6(ctx, interface_name, vrrp_id, mode):
-    """Config pre_empt mode to the Vrrpv6 instance"""
+def preempt_v6(ctx, interface_name, vrrp_id, mode):
+    """Config preempt mode to the Vrrpv6 instance"""
     config_db = ctx.obj["config_db"]
 
     if clicommon.get_interface_naming_mode() == "alias":
@@ -8678,6 +8880,66 @@ def pre_empt_v6(ctx, interface_name, vrrp_id, mode):
         ctx.fail("Vrrpv6 instance {} not found on interface {}".format(vrrp_id, interface_name))
 
     vrrp6_entry['preempt'] = mode
+    config_db.set_entry("VRRP6", (interface_name, str(vrrp_id)), vrrp6_entry)
+
+
+#
+# 'vrrp6' subcommand ('config interface vrrp6 shutdown ...')
+#
+@vrrp6.command("shutdown")
+@click.argument('interface_name', metavar='<interface_name>', required=True)
+@click.argument('vrrp_id', metavar='<vrrp_id>', required=True, type=click.IntRange(1, 255))
+@click.pass_context
+def vrrp6_instance_shutdown(ctx, interface_name, vrrp_id):
+    """Administratively shut down the VRRPv6 instance"""
+    config_db = ctx.obj["config_db"]
+
+    if clicommon.get_interface_naming_mode() == "alias":
+        interface_name = interface_alias_to_name(config_db, interface_name)
+        if interface_name is None:
+            ctx.fail("'interface_name' is None!")
+
+    table_name = get_interface_table_name(interface_name)
+    if table_name == "" or table_name == "LOOPBACK_INTERFACE":
+        ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan]")
+    if interface_name not in config_db.get_table(table_name):
+        ctx.fail("Router Interface '{}' not found".format(interface_name))
+
+    vrrp6_entry = config_db.get_entry("VRRP6", (interface_name, str(vrrp_id)))
+    if not vrrp6_entry:
+        ctx.fail("Vrrpv6 instance {} not found on interface {}".format(vrrp_id, interface_name))
+
+    vrrp6_entry['admin_status'] = 'down'
+    config_db.set_entry("VRRP6", (interface_name, str(vrrp_id)), vrrp6_entry)
+
+
+#
+# 'vrrp6' subcommand ('config interface vrrp6 startup ...')
+#
+@vrrp6.command("startup")
+@click.argument('interface_name', metavar='<interface_name>', required=True)
+@click.argument('vrrp_id', metavar='<vrrp_id>', required=True, type=click.IntRange(1, 255))
+@click.pass_context
+def vrrp6_instance_startup(ctx, interface_name, vrrp_id):
+    """Administratively start up the VRRPv6 instance"""
+    config_db = ctx.obj["config_db"]
+
+    if clicommon.get_interface_naming_mode() == "alias":
+        interface_name = interface_alias_to_name(config_db, interface_name)
+        if interface_name is None:
+            ctx.fail("'interface_name' is None!")
+
+    table_name = get_interface_table_name(interface_name)
+    if table_name == "" or table_name == "LOOPBACK_INTERFACE":
+        ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan]")
+    if interface_name not in config_db.get_table(table_name):
+        ctx.fail("Router Interface '{}' not found".format(interface_name))
+
+    vrrp6_entry = config_db.get_entry("VRRP6", (interface_name, str(vrrp_id)))
+    if not vrrp6_entry:
+        ctx.fail("Vrrpv6 instance {} not found on interface {}".format(vrrp_id, interface_name))
+
+    vrrp6_entry['admin_status'] = 'up'
     config_db.set_entry("VRRP6", (interface_name, str(vrrp_id)), vrrp6_entry)
 
 
@@ -8712,14 +8974,14 @@ def add_vrrp_v6(ctx, interface_name, vrrp_id):
             ctx.fail("Has already configured 254 Vrrpv6 instances!")
         intf_cfg = 0
         for key in vrrp6_keys:
-            if key[1] == str(vrrp_id):
+            if key[0] == interface_name and key[1] == str(vrrp_id):
                 ctx.fail("The Vrrpv6 instance {} has already configured!".format(vrrp_id))
             if key[0] == interface_name:
                 intf_cfg += 1
             if intf_cfg >= 16:
                 ctx.fail("{} has already configured 16 Vrrpv6 instances!".format(interface_name))
 
-        config_db.set_entry('VRRP6', (interface_name, str(vrrp_id)), {"vid": vrrp_id})
+        config_db.set_entry('VRRP6', (interface_name, str(vrrp_id)), {"vrid": vrrp_id})
 
 
 @vrrp6.command("remove")
