@@ -584,7 +584,7 @@ def test_asic_redis_dump_failed_is_error(monkeypatch, mock_run_redis_dump, mock_
     chassis_mock = chassis_db_consistency_checker.run_redis_dump
 
     def _mock(cmd_args):
-        if "asic1" in cmd_args:
+        if "asic1" in str(cmd_args):
             return None
         return chassis_mock(cmd_args)
 
