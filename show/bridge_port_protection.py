@@ -65,7 +65,8 @@ def bridge_port_protection(db, interface, verbose, namespace):
                         state.get("admin_mode") or "—", arbitration,
                         state.get("last_resync_ts") or "—"])
             if verbose:
-                row.extend(["n/a" if software or convergence == "disabled" else
+                row.extend([state.get("reconciliation_reason") or "—",
+                            "n/a" if software or convergence == "disabled" else
                             state.get("t_reconcile_armed_at") or "—",
                             "n/a" if software or convergence == "disabled" else
                             state.get("last_arbitration_source") or "—",
@@ -82,5 +83,6 @@ def bridge_port_protection(db, interface, verbose, namespace):
     headers.extend(["STATE", "TYPE", "CONVERGENCE", "RECONCILIATION",
                     "ADMIN_MODE", "LAST_ARBITRATION", "LAST_RESYNC"])
     if verbose:
-        headers.extend(["T_RECONCILE_ARMED_AT", "LAST_ARBITRATION_SOURCE", "LAST_CACHE_UPDATE"])
+        headers.extend(["RECONCILIATION_REASON", "T_RECONCILE_ARMED_AT",
+                        "LAST_ARBITRATION_SOURCE", "LAST_CACHE_UPDATE"])
     click.echo(tabulate(rows, headers, tablefmt="simple"))

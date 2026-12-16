@@ -257,6 +257,7 @@ def test_software_show_uses_hld_columns_only(cli, monkeypatch, verbose):
     entry = {
         "protection_state": "PROTECTION", "protection_type": "sw_protection",
         "admin_mode": "AUTO", "reconciliation_state": "STEADY",
+        "reconciliation_reason": "path_confirmed",
         "last_resync_ts": "2026-10-12T21:00:00Z",
         # Older writer diagnostics must not extend the HLD show contract.
         "programmed_sai_admin_mode": "PROTECTION", "last_event": "stale_event",
@@ -276,6 +277,8 @@ def test_software_show_uses_hld_columns_only(cli, monkeypatch, verbose):
     assert "n/a" in result.output
     assert ("T_RECONCILE_ARMED_AT" in result.output) == verbose
     assert ("LAST_CACHE_UPDATE" in result.output) == verbose
+    assert ("RECONCILIATION_REASON" in result.output) == verbose
+    assert ("path_confirmed" in result.output) == verbose
 
 
 def test_verbose_handles_older_rows_and_missing_interface(cli, monkeypatch):
@@ -284,6 +287,7 @@ def test_verbose_handles_older_rows_and_missing_interface(cli, monkeypatch):
     result = show_rows(cli, entries, ["--verbose"])
     assert result.exit_code == 0, result.output
     assert "—" in result.output and "LAST_RESYNC" in result.output
+    assert "RECONCILIATION_REASON" in result.output
     assert "UNKNOWN" not in result.output and "LAST_EVENT" not in result.output
     result = show_rows(cli, entries, ["PortChannel1", "--verbose"])
     assert result.exit_code == 0 and "No bridge-port protection state" in result.output
