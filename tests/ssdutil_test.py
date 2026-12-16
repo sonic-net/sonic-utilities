@@ -84,7 +84,7 @@ class TestSsdutil:
         outcome = ssdutil.is_number("nope")
         assert outcome is False
 
-    @patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', MagicMock(return_value=("test_path", "")))  # noqa: E501
+    @patch('sonic_py_common.device_info.get_path_to_platform_dir', MagicMock(return_value="test_path"))
     @patch('os.geteuid', MagicMock(return_value=0))
     @patch('os.stat', MagicMock(st_rdev=2049))
     @patch('os.major', MagicMock(return_value=8))
