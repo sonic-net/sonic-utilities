@@ -2548,17 +2548,19 @@ This command displays the ARP entries in the device with following options.
 1) Display the entire table.
 2) Display the ARP entries learnt on a specific interface.
 3) Display the ARP of a specific ip-address.
-4) On multi-ASIC platforms, filter by namespace and display option (all or frontend interfaces).
+4) Display only the number of ARP entries.
+5) On multi-ASIC platforms, filter by namespace and display option (all or frontend interfaces).
 
 - Usage:
   ```
-  show arp [-if <interface_name>] [<ip_address>] [-n|--namespace <namespace>] [-d|--display all|frontend]
+  show arp [-if <interface_name>] [<ip_address>] [-c|--count] [-n|--namespace <namespace>] [-d|--display all|frontend]
   ```
 
 - Details:
   - show arp: Displays all entries
   - show arp -if <ifname>: Displays the ARP specific to the specified interface.
   - show arp <ip-address>: Displays the ARP specific to the specified ip-address.
+  - -c, --count: Displays only the number of entries, without reading the FDB.
   - -n, --namespace: (Multi-ASIC) Namespace name. Omit to show all namespaces.
   - -d, --display: (Multi-ASIC) all = all interfaces, frontend = external interfaces only.
 
@@ -2604,6 +2606,14 @@ Optionally, you can specify an IP address in order to display only that particul
   Total number of entries 1
   ```
 
+Use the count option to display only the number of ARP entries; this is much faster than displaying the table when there are many entries
+
+- Example:
+  ```
+  admin@sonic:~$ show arp -c
+  Total number of entries 3
+  ```
+
 ### NDP show commands
 
 **show ndp**
@@ -2612,10 +2622,11 @@ This command displays either all the IPv6 neighbor mac addresses, or for a parti
 
 - Usage:
   ```
-  show ndp [-if|--iface <interface_name>] [<ipv6_address>] [-n|--namespace <namespace>] [-d|--display all|frontend]
+  show ndp [-if|--iface <interface_name>] [<ipv6_address>] [-c|--count] [-n|--namespace <namespace>] [-d|--display all|frontend]
   ```
 
 - Details:
+  - -c, --count: Displays only the number of entries, without reading the FDB.
   - -n, --namespace: (Multi-ASIC) Namespace name. Omit to show all namespaces.
   - -d, --display: (Multi-ASIC) all = all interfaces, frontend = external interfaces only.
 
@@ -2647,6 +2658,12 @@ This command displays either all the IPv6 neighbor mac addresses, or for a parti
   fe80::20c:29ff:feb8:b11e  00:0c:29:b8:b1:1e  eth0     -       REACHABLE
   fe80::20c:29ff:feb8:cff0  00:0c:29:b8:cf:f0  eth0     -       REACHABLE
   fe80::20c:29ff:fef9:324   00:0c:29:f9:03:24  eth0     -       REACHABLE
+  Total number of entries 3
+  ```
+
+- Example (show only the number of IPv6 neighbors):
+  ```
+  admin@sonic:~$ show ndp -c
   Total number of entries 3
   ```
 
