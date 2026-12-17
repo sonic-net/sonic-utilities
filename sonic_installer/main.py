@@ -312,8 +312,8 @@ def update_sonic_environment(bootloader, binary_image_version):
                 # back to machine.conf and CONFIG_DB, and validate there too.
                 echo_and_log(
                     "Warning: refusing to write SONiC environment for the new image: "
-                    "rendered content has an unsafe PLATFORM/HWSKU or a line that is "
-                    "not an assignment. Check DEVICE_METADATA in CONFIG_DB.",
+                    "rendered content has an unsafe PLATFORM/HWSKU/DEVICE_TYPE or a line "
+                    "that is not an assignment. Check DEVICE_METADATA in CONFIG_DB.",
                     LOG_ERR, fg="red"
                 )
                 return
