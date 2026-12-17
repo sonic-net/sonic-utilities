@@ -46,6 +46,7 @@ NUM_ASICS=1
 HOME=${HOME:-/root}
 USER=${USER:-root}
 TIMEOUT_MIN="5"
+BMC_NOOP_TASK_ID="<task-id>"
 SKIP_BCMCMD=0
 SAVE_STDERR=true
 RETURN_CODE=$EXT_SUCCESS
@@ -1053,6 +1054,8 @@ save_sdk_sysfs() {
     local excludes=("$@")
     # there are module's sysfs which we cannot access while the module is in fw control
     local fw_control_skip_list=(frequency_support frequency hw_present hw_reset low_power_mode power_good power_limit interrupt)
+    # there are module's sysfs which we cannot access while the module is in sw control
+    local sw_control_skip_list=(module_ext_info els_laser_status els_error module_cpo_info)
 
     $MKDIR $V -p "$dest"
 
@@ -1116,6 +1119,7 @@ save_sdk_sysfs() {
                     local base="$(basename "$f")"
                     should_skip "$base" "${excludes[@]}" && continue
                     [[ "$control" == "0" ]] && should_skip "$base" "${fw_control_skip_list[@]}" && continue
+                    [[ "$control" == "1" ]] && should_skip "$base" "${sw_control_skip_list[@]}" && continue
 
                     [[ "$only_copy_presence_files" == true && "$base" != "present" && "$base" != "hw_present" ]] && continue
                     [[ "$frequency_support" == "0" && "$base" == "frequency" ]] && continue
@@ -1247,15 +1251,27 @@ save_redis() {
     local cleanup_method=${4:-dummy_cleanup_method}
     trap 'handle_error $? $LINENO' ERR
     local db_name=$1
+    local dump_transport=unix_socket
+    case "$db_name" in
+        CHASSIS_APP_DB|CHASSIS_STATE_DB) dump_transport=tcp ;;
+    esac
     if [ $# -ge 2 ] && [ -n "$2" ]; then
         local dest_file_name=$2
     else
         local dest_file_name="$db_name"
     fi
-    if $host_namespace; then
-        save_cmd "sonic-db-dump -n '$db_name' -y" "$dest_file_name.json" false $cleanup_method
-    else
-        save_cmd_all_ns "sonic-db-dump -n '$db_name' -y" "$dest_file_name.json" false $cleanup_method
+    local dump_cmd="sonic-db-dump -t '$dump_transport'"
+    local dump_args="-n '$db_name' -y"
+    if ! $host_namespace && [[ $dump_transport == tcp ]]; then
+        save_cmd_all_ns "$dump_cmd $dump_args" "$dest_file_name.json" false "$cleanup_method"
+        return
+    fi
+    save_cmd "$dump_cmd $dump_args" "$dest_file_name.json" false "$cleanup_method"
+    if ! $host_namespace && [[ $NUM_ASICS -gt 1 ]]; then
+        local i
+        for ((i=0; i<NUM_ASICS; i++)); do
+            save_cmd "$dump_cmd --netns asic$i $dump_args" "$dest_file_name.json.$i" false "$cleanup_method"
+        done
     fi
 }
 
@@ -1598,9 +1614,10 @@ collect_mellanox_sai_sdk_dump() {
     local sai_dump_filename="${sai_dump_folder}/sai_sdk_dump${asic_id}_$(date +"%m_%d_%Y_%I_%M_%p")"
 
     if [[ "$( docker container inspect -f '{{.State.Running}}' $container_name )" == "true" ]]; then
-        if [[ x"$(sonic-db-cli $namespace APPL_DB EXISTS PORT_TABLE:PortInitDone)" == x"1" ]]; then
+        if [[ x"$(sonic-db-cli -s $namespace APPL_DB EXISTS PORT_TABLE:PortInitDone)" == x"1" ]]; then
             ${CMD_PREFIX}docker exec $container_name mkdir -p $sai_dump_folder
-            ${CMD_PREFIX}docker exec $container_name saisdkdump -f $sai_dump_filename
+            ${CMD_PREFIX}docker exec $container_name saisdkdump -f $sai_dump_filename \
+                -p /run/nv-syncd-shared/sai.profile
 
             if [ $? != 0 ]; then
                 echo "Failed to collect saisdkdump."
@@ -1640,6 +1657,7 @@ collect_mellanox() {
         "media_settings.json"
         "optics_si_settings.json"
     )
+    local nv_syncd_shared_dir="/run/nv-syncd-shared"
 
     local pids=()
     for ((i=0; i<NUM_ASICS; i++)); do
@@ -1649,6 +1667,7 @@ collect_mellanox() {
 
         local cmis_host_mgmt_path="cmis-host-mgmt"
         local sku_folder_path="${sku_folder}"
+        local sai_profile_path="${nv_syncd_shared_dir}/sai.profile"
 
         if [[ "$NUM_ASICS" > 1 ]]; then
             namespace="-n asic$i"
@@ -1657,9 +1676,10 @@ collect_mellanox() {
 
             cmis_host_mgmt_path="cmis-host-mgmt/asic${i}"
             sku_folder_path="${sku_folder}/$i"
+            sai_profile_path="${nv_syncd_shared_dir}/${i}/sai.profile"
         fi
 
-        ${CMD_PREFIX}save_file "/tmp/nv-syncd-shared/sai.profile" "$cmis_host_mgmt_path" false true
+        ${CMD_PREFIX}save_file "$sai_profile_path" "$cmis_host_mgmt_path" false true
 
         if [[ ! -f "${sku_folder_path}/pmon_daemon_control.json" && -f "${platform_folder}/pmon_daemon_control.json" ]]; then
             ${CMD_PREFIX}save_file "${platform_folder}/pmon_daemon_control.json" "$cmis_host_mgmt_path" false true
@@ -2115,31 +2135,6 @@ collect_broadcom() {
 }
 
 ###############################################################################
-# Collect Barefoot specific information
-# Globals:
-#  None
-# Arguments:
-#  None
-# Returns:
-#  None
-###############################################################################
-collect_barefoot() {
-    local bf_logs="/tmp/bf_logs"
-    $( rm -rf ${bf_logs} )
-    $( mkdir  ${bf_logs} )
-    unset array
-    array=( $(docker exec -ti syncd ls -1 | grep bf_drivers.log) )
-    for y in "${array[@]}"; do
-        itstr=`echo ${y} | tr -d "\r\n"`
-        copy_from_masic_docker "syncd" "/${itstr}" "${bf_logs}"
-    done
-
-    for file in $(find /tmp/bf_logs -type f); do
-        save_file "${file}" log true
-    done
-} 
-
-###############################################################################
 # Collect Cisco-8000 specific information
 # Globals:
 #  None
@@ -2483,7 +2478,7 @@ save_log_files() {
 #  0 if BMC is supported, 1 otherwise
 ###############################################################################
 is_bmc_supported() {
-    python3 -I -c "from sonic_py_common import device_info; import sys; sys.exit(0 if (device_info.is_switch_host() and device_info.get_bmc_data()) else 1)"
+    python3 -I -c "from sonic_py_common import device_info; import sys; sys.exit(0 if (device_info.is_switch_host() and device_info.get_bmc_data() and device_info.get_bmc_os() == device_info.BMC_OS_OPENBMC) else 1)"
 }
 
 ###############################################################################
@@ -2496,7 +2491,11 @@ is_bmc_supported() {
 trigger_bmc_debug_log_dump() {
     trap 'handle_error $? $LINENO' ERR
     if ! is_bmc_supported; then
-        echo "INFO: BMC is not found on this platform. Skipping..."
+        echo "INFO: BMC (OpenBMC) is not found on this platform. Skipping..."
+        return
+    fi
+    if $NOOP; then
+        echo "python3 /usr/local/bin/bmc_techsupport.py -m trigger"
         return
     fi
     # Trigger BMC redfish API to start BMC debug log dump task
@@ -2523,6 +2522,12 @@ collect_bmc_files() {
 
     local bmc_debug_log_dump_task_id=$1
     local TARBALL_XZ="/tmp/bmc_debug_log_dump.tar.xz"
+
+    if $NOOP; then
+        echo "python3 /usr/local/bin/bmc_techsupport.py -m collect -p $TARBALL_XZ -t $bmc_debug_log_dump_task_id"
+        return
+    fi
+
     # Remove existing tarball files if they exist
     [ -f "$TARBALL_XZ" ] && rm -f "$TARBALL_XZ"
 
@@ -2928,9 +2933,15 @@ main() {
     start_t=$(date +%s%3N)
 
     # Trigger BMC debug log dump task - Must be the first task to run
-    bmc_debug_log_dump_task_id=$(trigger_bmc_debug_log_dump)
-    if [ "$bmc_debug_log_dump_task_id" == "-1" ]; then
-        echo "INFO: Fail to trigger BMC debug log dump. Skipping..."
+    if $NOOP; then
+        # stdout is command-substituted below, so the noop line is printed here
+        trigger_bmc_debug_log_dump
+        bmc_debug_log_dump_task_id="$BMC_NOOP_TASK_ID"
+    else
+        bmc_debug_log_dump_task_id=$(trigger_bmc_debug_log_dump)
+        if [ "$bmc_debug_log_dump_task_id" == "-1" ]; then
+            echo "INFO: Fail to trigger BMC debug log dump. Skipping..."
+        fi
     fi
 
     # Capture /proc state early
@@ -2970,7 +2981,7 @@ main() {
     wait
 
     local asic="$(/usr/local/bin/sonic-cfggen -y /etc/sonic/sonic_version.yml -v asic_type)"
-    local device_type=`sonic-db-cli CONFIG_DB hget 'DEVICE_METADATA|localhost' type`
+    local device_type=`sonic-db-cli -s CONFIG_DB hget 'DEVICE_METADATA|localhost' type`
     local platform=$(python3 -I -c "from sonic_py_common import device_info; print(device_info.get_platform())")
 
     # 1st counter snapshot early (self-skips on a Switch-BMC); need 2 for a trend.
@@ -3027,7 +3038,13 @@ main() {
         save_show_cli_all "show interface status" "interface.status" "-d all" &
         save_cmd "show interface transceiver presence" "interface.xcvrs.presence" &
         save_cmd "show interface transceiver eeprom --dom" "interface.xcvrs.eeprom" &
+        # Collect SFP EEPROM data; sfputil filters out CPO ports.
         save_cmd "sfputil show eeprom-hexdump" "interface.xcvrs.eeprom.raw" &
+        # CPO devices may coexist with pluggable transceivers.
+        if python3 -I -c 'from sonic_py_common import device_info; import sys; sys.exit(0 if device_info.get_cpo_data() else 1)' 2>/dev/null; then
+            save_cmd "cpoutil read-eeprom oe" "interface.cpo.oe.eeprom" &
+            save_cmd "cpoutil read-eeprom els" "interface.cpo.els.eeprom" &
+        fi
         save_cmd "show interface link-training status" "interface.link_training.status" &
     fi
     save_gearbox_data &
@@ -3110,10 +3127,6 @@ main() {
     # SAI dump (vtysh route-size probe + syncd) self-skips on a Switch-BMC.
     save_saidump_by_route_size
 
-    if [ "$asic" = "barefoot" ]; then
-        collect_barefoot
-    fi
-
     if [[ "$asic" = "mellanox" ]]; then
         collect_mellanox
     fi
@@ -3122,7 +3135,7 @@ main() {
         collect_broadcom
     fi
 
-    if [ "$asic" = "cisco-8000" ]; then
+    if [ "$asic" = "cisco-8000" ] || [ "$asic" = "cisco" ]; then
         collect_cisco_8000
     fi
 
@@ -3459,7 +3472,7 @@ if [ -f "$CHASSIS_DB_CONF" ]; then
     IS_CHASSIS_MODULE=true
 fi
 
-switch_type=$(sonic-db-cli CONFIG_DB hget "DEVICE_METADATA|localhost" "switch_type")
+switch_type=$(sonic-db-cli -s CONFIG_DB hget "DEVICE_METADATA|localhost" "switch_type")
 
 # define IS_VOQ_CHASSIS for voq based platform (chassis or multi-asic Pizza Box)
 # This is for "show fabric ..." commands 
