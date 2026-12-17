@@ -2017,13 +2017,15 @@ class TestConfigCbf(object):
             os.remove(output_file)
         except OSError:
             pass
-        result = runner.invoke(
-           config.config.commands["cbf"],
-             ["reload", "--dry_run", output_file]
-        )
+        with mock.patch.object(config, '_clear_cbf') as clear:
+            result = runner.invoke(
+                config.config.commands["cbf"],
+                ["reload", "--dry_run", output_file]
+            )
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
+        clear.assert_not_called()
         setup_cbf_mock_apis.assert_called_once_with('hwsku', use_tcp=False)
 
         cwd = os.path.dirname(os.path.realpath(__file__))
@@ -2031,6 +2033,15 @@ class TestConfigCbf(object):
             cwd, "cbf_config_input", "config_cbf.json"
         )
         assert filecmp.cmp(output_file, expected_result, shallow=False)
+
+    def test_cbf_reload_rejects_empty_dry_run_path(self, get_cmd_module):
+        config, _ = get_cmd_module
+        with mock.patch.object(config, '_clear_cbf') as clear:
+            result = CliRunner().invoke(config.config.commands['cbf'], ['reload', '--dry_run', ''])
+
+        assert result.exit_code == 2
+        assert 'Output file must not be empty' in result.output
+        clear.assert_not_called()
 
     @pytest.mark.parametrize('hwsku', [None, 'missing-platform'])
     def test_cbf_reload_preserves_maps_when_path_lookup_fails(self, get_cmd_module, monkeypatch, hwsku):
@@ -2089,13 +2100,15 @@ class TestConfigCbfMasic(object):
                 os.remove(file)
             except OSError:
                 pass
-        result = runner.invoke(
-            config.config.commands["cbf"],
-            ["reload", "--dry_run", output_file]
-        )
+        with mock.patch.object(config, '_clear_cbf') as clear:
+            result = runner.invoke(
+                config.config.commands["cbf"],
+                ["reload", "--dry_run", output_file]
+            )
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
+        clear.assert_not_called()
         setup_cbf_mock_apis.assert_called_once_with('hwsku', use_tcp=False)
 
         cwd = os.path.dirname(os.path.realpath(__file__))

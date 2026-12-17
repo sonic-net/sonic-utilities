@@ -4369,13 +4369,17 @@ def clear():
 )
 def reload(ctx, dry_run, json_data):
     """Reload CBF configuration"""
+    if dry_run == "":
+        raise click.BadParameter("Output file must not be empty", param_hint="--dry_run")
+
     log.log_info("'cbf reload' executing...")
     hwsku_path = _get_qos_hwsku_path()
     sonic_version_file = device_info.get_sonic_version_file()
-    _clear_cbf()
-    from_db = ['-d', '--redis-unix-socket', '--write-to-db']
     if dry_run:
         from_db = ['--additional-data'] + [str(json_data)] if json_data else []
+    else:
+        _clear_cbf()
+        from_db = ['-d', '--redis-unix-socket', '--write-to-db']
 
     namespace_list = [DEFAULT_NAMESPACE]
     if multi_asic.get_num_asics() > 1:
