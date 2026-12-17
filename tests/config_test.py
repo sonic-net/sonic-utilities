@@ -2034,6 +2034,26 @@ class TestConfigCbf(object):
         )
         assert filecmp.cmp(output_file, expected_result, shallow=False)
 
+    def test_cbf_reload_clears_maps_before_writing(
+            self, get_cmd_module, setup_cbf_mock_apis, setup_single_broadcom_asic, monkeypatch):
+        config, _ = get_cmd_module
+        config_db = mock.Mock()
+        actions = mock.Mock()
+        actions.attach_mock(config_db.delete_table, 'delete_table')
+        monkeypatch.setattr(config, 'ConfigDBConnector', mock.Mock(return_value=config_db))
+        monkeypatch.setattr(config.clicommon, 'run_command', actions.run_command)
+
+        result = CliRunner().invoke(config.config.commands['cbf'], ['reload'])
+
+        assert result.exit_code == 0, result.exception
+        command, = actions.run_command.call_args.args
+        assert command[:4] == [config.SONIC_CFGGEN_PATH, '-d', '--redis-unix-socket', '--write-to-db']
+        assert actions.mock_calls == [
+            mock.call.delete_table('DSCP_TO_FC_MAP'),
+            mock.call.delete_table('EXP_TO_FC_MAP'),
+            mock.call.run_command(command, display_cmd=True),
+        ]
+
     def test_cbf_reload_rejects_empty_dry_run_path(self, get_cmd_module):
         config, _ = get_cmd_module
         with mock.patch.object(config, '_clear_cbf') as clear:
