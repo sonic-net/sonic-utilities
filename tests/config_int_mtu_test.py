@@ -63,6 +63,12 @@ class TestConfigInterfaceMtu(object):
         with mock.patch('config.main.subprocess.check_output', return_value=sample):
             assert config.get_interface_max_mtu("Ethernet0") == 9198
 
+    def test_get_interface_max_mtu_zero_is_unbounded(self):
+        sample = ("15: Ethernet0: <BROADCAST,MULTICAST,UP> mtu 9100 "
+                  "minmtu 0 maxmtu 0 addrgenmode eui64")
+        with mock.patch('config.main.subprocess.check_output', return_value=sample):
+            assert config.get_interface_max_mtu("Ethernet0") is None
+
     def test_get_interface_max_mtu_none_when_unreadable(self):
         with mock.patch('config.main.subprocess.check_output', side_effect=OSError):
             assert config.get_interface_max_mtu("Ethernet0") is None

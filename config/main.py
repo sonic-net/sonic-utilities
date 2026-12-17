@@ -5892,7 +5892,7 @@ def _get_all_mgmtinterface_keys():
 #
 
 def get_interface_max_mtu(interface_name, namespace=DEFAULT_NAMESPACE):
-    # Kernel netdev MTU ceiling (IFLA_MAX_MTU); None when it can't be read so callers fail open.
+    # Kernel netdev MTU ceiling (IFLA_MAX_MTU); None when unreadable or 0 (no limit) so callers fail open.
     cmd = ['ip']
     if namespace and namespace is not DEFAULT_NAMESPACE:
         cmd += ['-n', str(namespace)]
@@ -5902,7 +5902,7 @@ def get_interface_max_mtu(interface_name, namespace=DEFAULT_NAMESPACE):
     except (subprocess.CalledProcessError, OSError):
         return None
     match = re.search(r'\bmaxmtu\s+(\d+)', output)
-    return int(match.group(1)) if match else None
+    return int(match.group(1)) or None if match else None
 
 
 @interface.command()
