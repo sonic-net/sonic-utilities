@@ -4042,7 +4042,7 @@ def hwsflow_add(ctx, session_name, src_ip, dst_ip, dscp, ttl, sample_rate, trunc
     """
     namespaces = redis_all_namespaces()
     if not namespaces['front_ns']:
-        config_db = ValidatedConfigDBConnector(ConfigDBConnector())
+        config_db = ValidatedConfigDBConnector(ConfigDBConnector(use_unix_socket_path=True, authenticate=True))
         config_db.connect()
         if ADHOC_VALIDATION:
             if validate_mirror_session_config(config_db, session_name, None, None, None) is False:
@@ -4056,7 +4056,7 @@ def hwsflow_add(ctx, session_name, src_ip, dst_ip, dscp, ttl, sample_rate, trunc
         per_npu_configdb = {}
         for front_asic_namespaces in namespaces['front_ns']:
             per_npu_configdb[front_asic_namespaces] = ValidatedConfigDBConnector(
-                ConfigDBConnector(use_unix_socket_path=True, namespace=front_asic_namespaces)
+                ConfigDBConnector(use_unix_socket_path=True, namespace=front_asic_namespaces, authenticate=True)
             )
             per_npu_configdb[front_asic_namespaces].connect()
 
@@ -4398,14 +4398,17 @@ def clear():
 )
 def reload(ctx, dry_run, json_data):
     """Reload CBF configuration"""
-    log.log_info("'cbf reload' executing...")
-    _clear_cbf()
+    if dry_run == "":
+        raise click.BadParameter("Output file must not be empty", param_hint="--dry_run")
 
-    _, hwsku_path = device_info.get_paths_to_platform_and_hwsku_dirs()
+    log.log_info("'cbf reload' executing...")
+    hwsku_path = _get_qos_hwsku_path()
     sonic_version_file = device_info.get_sonic_version_file()
-    from_db = ['-d', '--redis-unix-socket', '--write-to-db']
     if dry_run:
         from_db = ['--additional-data'] + [str(json_data)] if json_data else []
+    else:
+        _clear_cbf()
+        from_db = ['-d', '--redis-unix-socket', '--write-to-db']
 
     namespace_list = [DEFAULT_NAMESPACE]
     if multi_asic.get_num_asics() > 1:

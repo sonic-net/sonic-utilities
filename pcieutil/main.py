@@ -49,7 +49,7 @@ def load_platform_pcieutil():
     global platform_path
 
     # Load platform module from source
-    platform_path, _ = device_info.get_paths_to_platform_and_hwsku_dirs()
+    platform_path = device_info.get_path_to_platform_dir()
     try:
         from sonic_platform.pcie import Pcie
         platform_pcieutil = Pcie(platform_path)

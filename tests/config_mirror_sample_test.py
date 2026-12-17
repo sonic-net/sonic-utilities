@@ -122,7 +122,7 @@ def test_invalid_references(database, session, port, expected):
 @pytest.fixture
 def hwsflow_database(database, monkeypatch):
     """Route the session writes of hwsflow add to the isolated ConfigDB."""
-    monkeypatch.setattr(config.multi_asic, 'get_all_namespaces', lambda: {'front_ns': []})
+    monkeypatch.setattr(config, 'redis_all_namespaces', lambda: {'front_ns': []})
     monkeypatch.setattr(config, 'ConfigDBConnector', lambda **kwargs: mock.Mock())
     monkeypatch.setattr(config, 'ValidatedConfigDBConnector', lambda connector: database)
     monkeypatch.setattr(config, 'validate_mirror_session_config', lambda *args, **kwargs: True)
@@ -131,6 +131,33 @@ def hwsflow_database(database, monkeypatch):
 
 
 HWSFLOW_ADD = ['hwsflow', 'add', 'hws1', '10.1.0.32', '10.0.0.3', '8', '64']
+
+
+@pytest.mark.parametrize('namespaces', [[], ['asic0', 'asic2']])
+def test_hwsflow_add_uses_authenticated_namespace_writers(database, monkeypatch, namespaces):
+    targets = namespaces or [config.DEFAULT_NAMESPACE]
+    writers = {namespace: mock.Mock() for namespace in targets}
+    connector = mock.Mock(side_effect=lambda **kwargs: writers[kwargs.get('namespace', config.DEFAULT_NAMESPACE)])
+    capability = mock.Mock()
+    discover = mock.Mock(return_value={'front_ns': namespaces, 'back_ns': ['asic1']})
+    monkeypatch.setattr(config, 'redis_all_namespaces', discover)
+    monkeypatch.setattr(config, 'ConfigDBConnector', connector)
+    monkeypatch.setattr(config, 'ValidatedConfigDBConnector', lambda db: db)
+    monkeypatch.setattr(config, 'validate_mirror_session_config', lambda *args: True)
+    monkeypatch.setattr(config, 'validate_hwsflow_session_capability', capability)
+
+    result = invoke(HWSFLOW_ADD + ['--sample_rate', '1024'])
+
+    assert result.exit_code == 0, result.output
+    discover.assert_called_once_with()
+    expected = [mock.call(use_unix_socket_path=True, namespace=ns, authenticate=True) for ns in namespaces]
+    assert connector.call_args_list == (expected or [mock.call(use_unix_socket_path=True, authenticate=True)])
+    assert [call.args[1] for call in capability.call_args_list] == targets
+    for writer in writers.values():
+        writer.connect.assert_called_once_with()
+        writer.set_entry.assert_called_once()
+        table, name, fields = writer.set_entry.call_args.args
+        assert (table, name, fields['type']) == ('MIRROR_SESSION', 'hws1', 'HWSFLOW')
 
 
 @pytest.mark.parametrize('options,fields', [

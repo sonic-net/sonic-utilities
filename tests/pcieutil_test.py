@@ -202,9 +202,22 @@ class TestPcieUtil(object):
         result = runner.invoke(pcieutil.cli.commands["pcie-aer"].commands["correctable"], ["-d", "0:1.0"])
         assert result.output == pcieutil_pcie_aer_correctable_dev_output
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs',
-                mock.MagicMock(return_value=("dummy_path", None)))
-    def test_load_pcie_module_warning(self):
+    def test_version_loads_platform_without_hwsku(self):
+        platform_module = mock.Mock()
+        with mock.patch.dict(sys.modules, {"sonic_platform.pcie": platform_module}), \
+             mock.patch.multiple(pcieutil, platform_path=None, platform_pcieutil=None), \
+             mock.patch.object(pcieutil.os, "geteuid", return_value=0), \
+             mock.patch.object(pcieutil.device_info, "get_path_to_platform_dir", return_value="/test/platform"), \
+             mock.patch.object(pcieutil.device_info, "get_hwsku", return_value=None) as get_hwsku:
+            result = CliRunner().invoke(pcieutil.cli, ["version"])
+
+        assert result.exit_code == 0, result.exception
+        assert "pcieutil version" in result.output
+        get_hwsku.assert_not_called()
+        platform_module.Pcie.assert_called_once_with("/test/platform")
+
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', return_value="dummy_path")
+    def test_load_pcie_module_warning(self, _get_platform_path):
         stdout = sys.stdout
         sys.stdout = result = StringIO()
         try:

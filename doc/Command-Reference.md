@@ -9528,6 +9528,12 @@ When user specifies the optional argument "-f" or "--force", this command ignore
   ```
 
 
+### Rendering CBF configuration
+
+`config cbf reload --dry_run <filename>` renders the CBF configuration to a file
+without clearing the live `DSCP_TO_FC_MAP` and `EXP_TO_FC_MAP` tables. On a
+multi-ASIC device, the command appends the ASIC ID to each output filename.
+
 ### Loading Management Configuration
 
 **config load_mgmt_config**

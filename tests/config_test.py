@@ -2017,19 +2017,72 @@ class TestConfigCbf(object):
             os.remove(output_file)
         except OSError:
             pass
-        result = runner.invoke(
-           config.config.commands["cbf"],
-             ["reload", "--dry_run", output_file]
-        )
+        with mock.patch.object(config, '_clear_cbf') as clear:
+            result = runner.invoke(
+                config.config.commands["cbf"],
+                ["reload", "--dry_run", output_file]
+            )
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
+        clear.assert_not_called()
+        setup_cbf_mock_apis.assert_called_once_with('hwsku', use_tcp=False)
 
         cwd = os.path.dirname(os.path.realpath(__file__))
         expected_result = os.path.join(
             cwd, "cbf_config_input", "config_cbf.json"
         )
         assert filecmp.cmp(output_file, expected_result, shallow=False)
+
+    def test_cbf_reload_clears_maps_before_writing(
+            self, get_cmd_module, setup_cbf_mock_apis, setup_single_broadcom_asic, monkeypatch):
+        config, _ = get_cmd_module
+        config_db = mock.Mock()
+        actions = mock.Mock()
+        actions.attach_mock(config_db.delete_table, 'delete_table')
+        monkeypatch.setattr(config, 'ConfigDBConnector', mock.Mock(return_value=config_db))
+        monkeypatch.setattr(config.clicommon, 'run_command', actions.run_command)
+
+        result = CliRunner().invoke(config.config.commands['cbf'], ['reload'])
+
+        assert result.exit_code == 0, result.exception
+        command, = actions.run_command.call_args.args
+        assert command[:4] == [config.SONIC_CFGGEN_PATH, '-d', '--redis-unix-socket', '--write-to-db']
+        assert actions.mock_calls == [
+            mock.call.delete_table('DSCP_TO_FC_MAP'),
+            mock.call.delete_table('EXP_TO_FC_MAP'),
+            mock.call.run_command(command, display_cmd=True),
+        ]
+
+    def test_cbf_reload_rejects_empty_dry_run_path(self, get_cmd_module):
+        config, _ = get_cmd_module
+        with mock.patch.object(config, '_clear_cbf') as clear:
+            result = CliRunner().invoke(config.config.commands['cbf'], ['reload', '--dry_run', ''])
+
+        assert result.exit_code == 2
+        assert 'Output file must not be empty' in result.output
+        clear.assert_not_called()
+
+    @pytest.mark.parametrize('hwsku', [None, 'missing-platform'])
+    def test_cbf_reload_preserves_maps_when_path_lookup_fails(self, get_cmd_module, monkeypatch, hwsku):
+        config, _ = get_cmd_module
+        lookup = mock.Mock(return_value=hwsku)
+        clear = mock.Mock()
+        platform_path = mock.Mock(side_effect=OSError('platform directory missing'))
+        monkeypatch.setattr(config.device_info, 'get_localhost_info', lookup)
+        monkeypatch.setattr(config.device_info, 'get_path_to_platform_dir', platform_path)
+        monkeypatch.setattr(config, '_clear_cbf', clear)
+
+        result = CliRunner().invoke(config.config.commands['cbf'], ['reload'])
+
+        assert result.exit_code != 0
+        lookup.assert_called_once_with('hwsku', use_tcp=False)
+        clear.assert_not_called()
+        if hwsku is None:
+            assert 'Could not read HwSKU from local CONFIG_DB' in result.output
+            platform_path.assert_not_called()
+        else:
+            assert str(result.exception) == 'platform directory missing'
 
     @classmethod
     def teardown_class(cls):
@@ -2067,13 +2120,16 @@ class TestConfigCbfMasic(object):
                 os.remove(file)
             except OSError:
                 pass
-        result = runner.invoke(
-            config.config.commands["cbf"],
-            ["reload", "--dry_run", output_file]
-        )
+        with mock.patch.object(config, '_clear_cbf') as clear:
+            result = runner.invoke(
+                config.config.commands["cbf"],
+                ["reload", "--dry_run", output_file]
+            )
         print(result.exit_code)
         print(result.output)
         assert result.exit_code == 0
+        clear.assert_not_called()
+        setup_cbf_mock_apis.assert_called_once_with('hwsku', use_tcp=False)
 
         cwd = os.path.dirname(os.path.realpath(__file__))
 
