@@ -17,6 +17,7 @@ from urllib.request import urlopen, urlretrieve
 
 import click
 from sonic_py_common import logger
+from utilities_common.helper import get_sonic_environment_keys, is_sonic_environment_safe
 from swsscommon.swsscommon import SonicV2Connector
 from sonic_py_common.general import getstatusoutput_noshell_pipe
 from .bootloader import get_bootloader
@@ -302,6 +303,21 @@ def update_sonic_environment(bootloader, binary_image_version):
                     "-t",
                     next_sonic_env_template_file,
             ])
+
+            # Keys come from the template of the image being installed, so a new
+            # image adding a variable still gets its environment written.
+            allowed_keys = get_sonic_environment_keys(next_sonic_env_template_file)
+            if not is_sonic_environment_safe(sonic_env, allowed_keys):
+                # Leave the new image without the file: its start scripts fall
+                # back to machine.conf and CONFIG_DB, and validate there too.
+                echo_and_log(
+                    "Warning: refusing to write SONiC environment for the new image: "
+                    "rendered content has an unsafe PLATFORM/HWSKU/DEVICE_TYPE or a line "
+                    "that is not an assignment. Check DEVICE_METADATA in CONFIG_DB.",
+                    LOG_ERR, fg="red"
+                )
+                return
+
             os.mkdir(env_dir, 0o755)
             with open(env_file, "w+") as ef:
                 print(sonic_env, file=ef)

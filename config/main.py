@@ -42,7 +42,8 @@ from utilities_common.intf_filter import expand_single_intf_filter
 from utilities_common import bgp_util
 import utilities_common.cli as clicommon
 import utilities_common.dhcp_relay_util as dhcp_relay_util
-from utilities_common.helper import get_port_pbh_binding, get_port_acl_binding, update_config
+from utilities_common.helper import get_port_pbh_binding, get_port_acl_binding, update_config, \
+                                    is_sonic_environment_safe, get_sonic_environment_keys
 from utilities_common.general import load_db_config, load_module_from_source
 from .validated_config_db_connector import ValidatedConfigDBConnector
 import utilities_common.multi_asic as multi_asic_util
@@ -1712,13 +1713,41 @@ def update_sonic_environment():
     SONIC_ENV_FILE = os.path.join('/', "etc", "sonic", "sonic-environment")
 
     if os.path.isfile(SONIC_ENV_TEMPLATE_FILE) and os.path.isfile(SONIC_VERSION_YML_FILE):
-        clicommon.run_command(
-            [
-                SONIC_CFGGEN_PATH, '-d', '--redis-unix-socket', '-y', SONIC_VERSION_YML_FILE,
-                '-t', '{},{}'.format(SONIC_ENV_TEMPLATE_FILE, SONIC_ENV_FILE),
-            ],
-            display_cmd=True,
-        )
+        # Render to a temporary file alongside the live one and validate what was
+        # actually rendered. Validating a separate read of CONFIG_DB would leave a
+        # window for the value to change before this render reads it again.
+        tmp_path = SONIC_ENV_FILE + ".tmp"
+        try:
+            clicommon.run_command(
+                [
+                    SONIC_CFGGEN_PATH, '-d', '--redis-unix-socket', '-y', SONIC_VERSION_YML_FILE,
+                    '-t', '{},{}'.format(SONIC_ENV_TEMPLATE_FILE, tmp_path),
+                ],
+                display_cmd=True,
+            )
+            if not os.path.isfile(tmp_path):
+                return
+            with open(tmp_path) as env_file:
+                rendered = env_file.read()
+            allowed_keys = get_sonic_environment_keys(SONIC_ENV_TEMPLATE_FILE)
+            if not is_sonic_environment_safe(rendered, allowed_keys):
+                # Keep the previous file rather than aborting: the caller has
+                # already rewritten CONFIG_DB and still needs to restart services.
+                log.log_error(
+                    "Refusing to update {}: rendered content has an unsafe "
+                    "PLATFORM/HWSKU/DEVICE_TYPE or a line that is not an assignment".format(SONIC_ENV_FILE)
+                )
+                click.secho(
+                    "Error: refusing to update {}; check DEVICE_METADATA for invalid "
+                    "platform/hwsku/type values".format(SONIC_ENV_FILE),
+                    fg='red', err=True
+                )
+                return
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, SONIC_ENV_FILE)
+        finally:
+            if os.path.isfile(tmp_path):
+                os.remove(tmp_path)
 
 def remove_router_interface_ip_address(config_db, interface_name, ipaddress_to_remove):
     table_name = get_interface_table_name(interface_name)
