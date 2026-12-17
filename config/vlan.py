@@ -9,6 +9,7 @@ from jsonpatch import JsonPatchConflict
 from time import sleep
 from .utils import log
 from .validated_config_db_connector import ValidatedConfigDBConnector
+from . import ipv6_nd
 from . import stp
 
 ADHOC_VALIDATION = True
@@ -199,6 +200,8 @@ def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
 
             if clicommon.check_if_vlanid_exist(db.cfgdb, vlan) is False:
                 ctx.fail("{} does not exist".format(vlan))
+
+            ipv6_nd.clear_interface_nd_config(db.cfgdb, vlan)
 
             intf_table = db.cfgdb.get_table('VLAN_INTERFACE')
             for intf_key in intf_table:
