@@ -89,7 +89,7 @@ def state(ctx, module, identifier, db, table, key_map, verbose, namespace):
         try:
             collected_info[arg] = obj.execute(params)
         except ValueError as err:
-            click.fail(f"Failed to execute plugin: {err}")
+            ctx.fail(f"Failed to execute plugin: {err}")
 
     if len(db) > 0:
         collected_info = filter_out_dbs(db, collected_info)
