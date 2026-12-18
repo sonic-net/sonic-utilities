@@ -455,7 +455,6 @@ This command lists all the possible configuration commands at the top level.
     interface_naming_mode  Modify interface naming mode for interacting...
     kubernetes             Kubernetes server related configuration
     load                   Import a previous saved config DB dump file.
-    load_golden_config     Load complete golden configuration without...
     load_mgmt_config       Reconfigure hostname and mgmt interface based...
     load_minigraph         Deprecated compatibility path using minigraph.
     loopback               Loopback-related configuration tasks.
@@ -9375,73 +9374,61 @@ If the argument is not specified, it prompts the user to confirm whether user re
 
 ### Loading complete golden configuration without minigraph
 
-**config load_golden_config**
+`config reload [<filename>]` loads startup or the file named by the operator. Even a file named
+`golden_config_db.json` is an ordinary input: its name does not request provisioning, validate its
+binding to a device, persist a startup file, or change the next boot. On an opted-in device the
+selected file must contain a recognized `VERSIONS.DATABASE.VERSION`.
 
-This command validates and loads a complete golden CONFIG_DB file without reading or parsing
-`/etc/sonic/minigraph.xml`, even when the legacy file is present. The default input is
-`/etc/sonic/golden_config_db.json`.
+On a marker-enabled operator reload without `--load-sysinfo`, missing `DEVICE_METADATA.localhost.platform` and `mac`
+are filled in a private copy of the selected configuration before services stop or CONFIG_DB
+is cleared. The platform is detected on the target; an explicitly different platform is rejected.
+A supplied MAC is kept. Only an omitted MAC requires looking up the target system MAC.
+This does not regenerate the port map or modify the selected file. Explicit `--load-sysinfo`
+continues to request the broader hardware defaults.
 
-The golden file must contain all persistent desired configuration, including the required
-`DEVICE_METADATA.localhost` fields and complete coverage of `/etc/sonic/init_cfg.json`.
-The current implementation supports single-ASIC devices only and rejects multi-ASIC devices.
-Before changing CONFIG_DB, the command snapshots both input files and verifies the candidate
-platform and system MAC against local hardware identity. The candidate HWSKU is the desired
-configuration, not an independently trusted hardware identity: it must be explicitly supported
-under the detected platform in the target image. A supported HWSKU change does not require the
-running CONFIG_DB to contain that HWSKU first.
+Native provisioning is selected by the boot workflow on supported single-ASIC images using
+`/etc/sonic/golden_config_native_enabled`. It requires complete device-specific gold, not the
+sparse override supported by legacy `load_minigraph --override_config`. It does not rename XML,
+use it to fill missing settings, or fall back to it after a validation or load failure.
+The file must specify a supported `hwsku`. `hostname` and `type` may be omitted unless the target
+YANG models or `init_cfg.json` require them. Supplied values are validated against the target models.
 
-Hardware completeness is checked against the candidate's requested `BREAKOUT_CFG`, using the
-platform and HWSKU definitions rather than the default breakout or running CONFIG_DB. Platforms
-without usable breakout definitions require the selected HWSKU's `port_config.ini` and cannot
-select a breakout through this command. Required port paths and lane/index/subport mappings must
-match the selected hardware layout. Validation, CONFIG_DB loading, and database migration use
-the same snapshots; this explicit golden load uses the golden snapshot as its only migration
-configuration source.
+On a fresh load, the target image supplies the port definitions; the golden file selects the
+HWSKU and layout. The port names and wiring must match that layout, and on breakout-capable
+targets each child speed must be supported by its selected mode. A mismatch rejects the whole
+file before reload; prepare reports the cause in the system log without including input values.
+A generated port alias or ASIC sensor polling setting is not, by itself, required for a fresh
+load. Target YANG and `init_cfg.json` requirements still apply; prepare does not fill the omission.
 
-**Golden-native lifecycle**
+| Event | Configuration used |
+|---|---|
+| Initialization or cold image replacement | Use the detected platform in the private copy. If the file names a different platform, log a warning and use the detected value for validation, reload and save; leave the original file unchanged. Keep a supplied MAC or fill it if omitted. Validate against target YANG, init-required fields and the selected HWSKU/port layout. A supplied `VERSIONS.DATABASE.VERSION` must equal the target image version; if the entire table is absent, stamp and revalidate the private copy before reload. On a target without the telemetry feature, reject `TELEMETRY` rows and `FEATURE.telemetry`. On cold upgrade carry only saved `tsa_enabled`, not old chassis capability. Reload the prepared file and require live and persisted startup to match it before acknowledging readiness. |
+| Warm image migration | Migrate the restored DB from its own recognized version, including telemetry-to-GNMI conversion if the target lacks the telemetry feature. Only if required entries or fields are **still absent** does boot stage and validate gold and fill those gaps. Present values win, including empty values. If no gaps remain, gold is neither opened nor required. Do not perform a full reload or compare restored state to fresh gold. |
+| Ordinary reboot or reload | Preserve the saved, restored or explicitly named configuration. Migration on an opted-in device does not import an unused golden file or minigraph. |
 
-The marker `/etc/sonic/golden_config_native_enabled` selects golden-native behavior for supported
-single-ASIC devices. It is a path selector, not proof that a golden file is complete or compatible.
+For a preflight **without applying** configuration, run `python3 -m config.golden validate <gold> <init>`
+in the target single-ASIC image environment. Off-device, use the target image's models and platform files
+and specify `--platform <target-platform>`; this platform takes precedence over a different label in
+the input, just as on fresh boot. If the input omits `mac`, supply `--mac <target-mac>`
+to validate the completed input, or omit it for a compatibility check that reports MAC resolution
+as deferred. A supplied MAC in the configuration is not compared with `--mac`. A check on an
+old image is not proof of target compatibility; the boot workflow validates again before applying.
+For replacement hardware, review the configuration, including any explicitly supplied MAC.
 
-- Initialization and image-upgrade migration require complete gold compatible with the target
-  image's init configuration, hardware definitions, and YANG models. Missing, invalid, or
-  incompatible gold fails the operation and leaves pending work available for retry; there is no
-  silent default filling or minigraph fallback.
-- Before activating an upgrade, validate the exact gold with `config load_golden_config
-  --check-only` using the target image's tools, models, and platform files. Validation by the
-  running image alone does not establish target-image compatibility. The installer or
-  orchestrator must enforce this pre-activation gate; this command and the boot selector do not
-  implement that enforcement or automatic rollback to the previous image.
-- Ordinary boots preserve saved configuration, or restored CONFIG_DB during warm boot. Ordinary
-  `config reload` preserves its selected input, defaulting to `/etc/sonic/config_db.json`.
-  Migration uses that loaded CONFIG_DB without reading minigraph or an unused default golden
-  file. The marker does not turn an ordinary boot or reload into a reset to gold.
-- Use `config load_golden_config` explicitly to reset configuration to complete gold.
-  With the marker present, `config load_minigraph` is rejected before changing configuration.
-  Remove the marker deliberately before using the legacy compatibility path.
-
-The filename `golden_config_db.json` alone does not identify its contract. The legacy
-`load_minigraph --override_config` path can consume a sparse override; `load_golden_config`
-requires a complete target-image-compatible configuration. Do not reuse a sparse override as
-golden-native input.
-
-Use `--check-only` to validate the file without changing CONFIG_DB. Use `--migrate-only` to
-validate and migrate CONFIG_DB from the same immutable gold and init snapshots without loading
-the gold into CONFIG_DB or restarting services. This is the golden-native warm image-migration
-path. The two options are mutually exclusive. The `-n` option avoids restarting dependent
-services, and `-f` bypasses normal system-readiness checks.
-
-- Usage:
-  ```
-  config load_golden_config [-y|--yes] [-n|--no_service_restart] [-f|--force] [-b|--bypass-lock] [--check-only | --migrate-only] [<filename>]
-  ```
+Failure retains pending work and withholds readiness. A warm reference failure can occur **after**
+the restored DB has been converted; retry uses the version of the DB actually restored, not a
+version from gold. The original warm dump is retained until successful completion.
+For a deliberate return to legacy, opt out of both the live selector and any selector that a
+pending migration would restore from `old_config`. Before reboot, verify the intended legacy
+startup or minigraph bundle, including any golden override the target would consume. Do not
+clear pending flags to simulate success or use `load_minigraph` while native selection is active.
 
 ### Loading configuration from minigraph (XML) file
 
 **config load_minigraph**
 
 This command is deprecated and retained only as a compatibility and rollback path while
-existing provisioning callers migrate to `config load_golden_config`. New provisioning
+existing provisioning callers migrate to the native boot workflow. New provisioning
 workflows should not use it.
 
 This command is used to load the configuration from /etc/sonic/minigraph.xml.
@@ -9475,6 +9462,9 @@ When user specifies the optional argument "-t" or "--traffic-shift-away", this c
 ### Reloading Configuration
 
 **config reload**
+
+For boot-time admission of complete, device-bound JSON, see
+[Loading complete golden configuration without minigraph](#loading-complete-golden-configuration-without-minigraph).
 
 This command is used to clear current configuration and import new configurationn from the input file or from /etc/sonic/config_db.json.
 This command shall stop all services before clearing the configuration and it then restarts those services.

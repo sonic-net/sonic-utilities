@@ -128,7 +128,8 @@ class SwssSyncClient(mockredis.MockRedis):
         namespace = kwargs.pop('namespace')
         db_name = kwargs.pop('db_name')
         self.decode_responses = kwargs.pop('decode_responses', False) == True
-        fname = db_name.lower() + ".json"
+        db_dir, db_basename = os.path.split(db_name)
+        fname = os.path.join(db_dir, db_basename.lower() + ".json")
         self.pubsub = MockPubSub(namespace)
 
         if namespace is not None and namespace is not multi_asic.DEFAULT_NAMESPACE:

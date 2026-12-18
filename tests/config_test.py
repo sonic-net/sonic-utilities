@@ -5,6 +5,7 @@ import pytest
 import filecmp
 import importlib
 import os
+import runpy
 import signal
 import subprocess
 import traceback
@@ -15,9 +16,10 @@ import unittest
 import ipaddress
 import types
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import timezone
 from functools import partial
+from pathlib import Path
 from unittest import mock
 from jsonpatch import JsonPatchConflict
 
@@ -26,6 +28,7 @@ from click.testing import CliRunner
 
 from sonic_py_common import device_info, multi_asic
 from utilities_common import flock
+from utilities_common.constants import CONFIG_DB_SCHEMA_VERSION
 from utilities_common.db import Db
 from utilities_common.general import load_module_from_source
 from mock import call, patch, mock_open, MagicMock
@@ -33,6 +36,7 @@ from mock import call, patch, mock_open, MagicMock
 from generic_config_updater.generic_updater import ConfigFormat
 
 import config.main as config
+from config import golden as native
 import config.validated_config_db_connector as validated_config_db_connector
 from config.main import config_file_yang_validation
 
@@ -1084,17 +1088,25 @@ class TestGoldenNativeReload(object):
         dbconnector.load_namespace_config()
 
     @pytest.fixture
-    def reload_env(self, tmp_path, monkeypatch, setup_single_broadcom_asic):
+    def reload_env(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("SONIC_CONFIG_SETUP_INIT", raising=False)
+        monkeypatch.setattr(config, "_native_boot_pending", lambda: False)
+        monkeypatch.setattr(config.multi_asic, "is_multi_asic", lambda: False)
+        monkeypatch.setattr(config.multi_asic, "get_num_asics", lambda: 1)
         env = types.SimpleNamespace(
             events=[], commands=[], snapshots=[], loaded=[],
-            fail_stage=None, initialized=True, valid=True,
+            fail_stage=None, initialized=True, ready=True, valid=True,
             on_stop=lambda: None, on_flush=lambda: None,
             init_data={"FEATURE": {"bgp": {"state": "enabled"}}},
-            saved_data={"DEVICE_METADATA": {"localhost": {"hwsku": "Force10-S6000"}},
+            saved_data={"VERSIONS": {"DATABASE": {"VERSION": "version_3_0_1"}},
+                        "DEVICE_METADATA": {"localhost": {"hwsku": "Force10-S6000"}},
                         "PORT": {"Ethernet0": {"admin_status": "up"}}},
         )
         env.explicit_data = copy.deepcopy(env.saved_data)
         env.explicit_data["PORT"]["Ethernet0"]["admin_status"] = "down"
+        env.target = {"platform": "x86_64-kvm_x86_64-r0", "mac": "02:00:00:00:00:01"}
+        monkeypatch.setattr(config.device_info, "get_platform", mock.Mock(return_value=env.target["platform"]))
+        monkeypatch.setattr(config.device_info, "get_system_mac", mock.Mock(return_value=env.target["mac"]))
         env.yang_data = {"sonic-port:sonic-port": {"PORT": {"PORT_LIST": []}}}
         for name, data in (("init", env.init_data), ("saved", env.saved_data),
                            ("explicit", env.explicit_data), ("yang", env.yang_data)):
@@ -1150,22 +1162,29 @@ class TestGoldenNativeReload(object):
         def set_initialized(key, value):
             assert (key, value) == ("CONFIG_DB_INITIALIZED", 1)
             env.events.append("initialized")
+            env.ready = env.initialized
             return env.initialized
 
         env.client = mock.Mock()
         env.client.set.side_effect = set_initialized
 
-        def flush(namespace):
-            assert namespace == config.DEFAULT_NAMESPACE
+        def connect(wait_for_init=True):
+            assert not wait_for_init or env.ready, "waited for CONFIG_DB_INITIALIZED during recovery"
+
+        def flush():
             env.events.append("flush")
+            env.ready = False
             env.on_flush()
-            return env.client, types.SimpleNamespace(INIT_INDICATOR="CONFIG_DB_INITIALIZED")
 
         def stop():
             env.events.append("stop")
             env.on_stop()
 
-        monkeypatch.setattr(config, "flush_configdb", flush)
+        env.client.flushdb.side_effect = flush
+        env.connector = mock.Mock(CONFIG_DB="CONFIG_DB", INIT_INDICATOR="CONFIG_DB_INITIALIZED")
+        env.connector.connect.side_effect = connect
+        env.connector.get_redis_client.return_value = env.client
+        monkeypatch.setattr(config, "ConfigDBConnector", lambda: env.connector)
         monkeypatch.setattr(config, "_stop_services", stop)
         for name in ("delete_transceiver_tables", "delete_bgp_peer_table",
                      "update_sonic_environment", "_reset_failed_services", "_restart_services"):
@@ -1173,6 +1192,10 @@ class TestGoldenNativeReload(object):
 
         def run_command(command, **kwargs):
             env.commands.append(command)
+            if command[:3] == [config.DB_MIGRATOR_PATH, "-o", "validate_version"]:
+                with mock.patch.object(sys, "argv", command):
+                    runpy.run_path(os.path.join(scripts_path, "db_migrator.py"), run_name="__main__")
+                return
             if command[0] == config.DB_MIGRATOR_PATH:
                 env.events.append("migrate")
                 assert all(os.path.isfile(path) for path in env.snapshots)
@@ -1194,11 +1217,12 @@ class TestGoldenNativeReload(object):
             if env.fail_stage == stage:
                 raise click.ClickException("injected {} failure".format(stage))
 
+        env.raw_runner = config.clicommon.run_command
         monkeypatch.setattr(config.clicommon, "run_command", run_command)
 
         def invoke(args=(), stdin=None, command="reload"):
             return CliRunner().invoke(
-                config.config.commands[command], ["-y", "-b"] + list(args), obj=Db(), input=stdin
+                config.config.commands[command], ["-y", "-b"] + list(args), obj=mock.Mock(spec=Db), input=stdin
             )
 
         env.invoke = invoke
@@ -1222,8 +1246,12 @@ class TestGoldenNativeReload(object):
             expected = env.explicit_data
         result = env.invoke(args, stdin)
         assert result.exit_code == 0, result.output
+        expected = copy.deepcopy(expected)
+        expected["DEVICE_METADATA"]["localhost"].update(env.target)
         assert env.loaded == [env.init_data, expected]
-        migration = next(cmd for cmd in env.commands if cmd[0] == str(env.migrator))
+        assert json.loads(env.saved.read_text()) == env.saved_data
+        assert json.loads(env.explicit.read_text()) == env.explicit_data
+        migration = next(cmd for cmd in env.commands if cmd[:3] == [str(env.migrator), "-o", "migrate"])
         assert migration[migration.index("--config-source") + 1] == "config-db"
         assert "--config-source-file" not in migration
         assert env.events.index("cfggen") < env.events.index("migrate") < env.events.index("initialized")
@@ -1253,7 +1281,9 @@ class TestGoldenNativeReload(object):
             env.on_stop = replace_sources
         result = env.invoke(args)
         assert result.exit_code == 0, result.output
-        assert env.loaded == [env.init_data, env.saved_data]
+        expected = copy.deepcopy(env.saved_data)
+        expected["DEVICE_METADATA"]["localhost"].update(env.target)
+        assert env.loaded == [env.init_data, expected]
         assert ("stop" in env.events) == ("-n" not in args)
         assert ("_restart_services" in env.events) == ("-n" not in args)
         assert all(not os.path.exists(path) for path in env.snapshots)
@@ -1264,6 +1294,20 @@ class TestGoldenNativeReload(object):
         assert "sysinfo" in reload_env.events
         reload_env.hwsku.communicate.assert_called_once()
         reload_env.infer_sysinfo.assert_not_called()
+        config.device_info.get_system_mac.assert_not_called()
+
+    @pytest.mark.parametrize("platform,error", [
+        (None, "Unable to determine target system MAC"), ("other-platform", "does not match the target platform"),
+    ])
+    def test_metadata_failure_precedes_reload_mutation(self, reload_env, platform, error):
+        if platform is not None:
+            reload_env.saved_data["DEVICE_METADATA"]["localhost"]["platform"] = platform
+            reload_env.saved.write_text(json.dumps(reload_env.saved_data))
+        config.device_info.get_system_mac.return_value = None
+        result = reload_env.invoke()
+        assert result.exit_code != 0 and error in result.output
+        assert reload_env.events == []
+        reload_env.client.flushdb.assert_not_called()
 
     @pytest.mark.parametrize("kind", ["missing", "nonexecutable", "directory"])
     def test_requires_executable_migrator_before_mutation(self, reload_env, kind):
@@ -1349,6 +1393,19 @@ class TestGoldenNativeReload(object):
         assert result.exit_code != 0
         assert env.events == []
 
+    @pytest.mark.parametrize("entry", [None, {}, {"VERSION": "version_unknown"}, {"VERSION": "version_999999_01"}])
+    def test_bad_saved_version_fails_before_stop_or_flush(self, reload_env, entry):
+        env = reload_env
+        if entry is None:
+            del env.saved_data["VERSIONS"]
+        else:
+            env.saved_data["VERSIONS"]["DATABASE"] = entry
+        env.saved.write_text(json.dumps(env.saved_data))
+        result = env.invoke(["-f"])
+        assert result.exit_code != 0 and "recognized VERSIONS.DATABASE.VERSION" in result.output
+        assert env.events == []
+        env.client.flushdb.assert_not_called()
+
     @pytest.mark.parametrize("stage", ["cfggen", "migrate", "initialized"])
     def test_failure_never_acknowledges_early_or_restarts_services(self, reload_env, stage):
         env = reload_env
@@ -1384,6 +1441,85 @@ class TestGoldenNativeReload(object):
                 if os.path.exists(filename):
                     os.remove(filename)
 
+    def test_pending_native_boot_defers_readiness_until_commit(self, reload_env, monkeypatch, tmp_path):
+        env = reload_env
+        work = tmp_path / "private"
+        work.mkdir(mode=0o700)
+        selected, init = work / "input.json", work / "init.json"
+        init_data = {"FEATURE": {"bgp": {"state": "disabled"}}}
+        init.write_text(json.dumps(init_data))
+        monkeypatch.setattr(config, "_native_boot_pending", lambda: True)
+        monkeypatch.setenv("SONIC_CONFIG_SETUP_INIT", str(init))
+        selected.write_text(json.dumps(env.explicit_data))
+        rejected = env.invoke(["-n", str(selected)])
+        assert rejected.exit_code != 0 and "target VERSIONS.DATABASE.VERSION" in rejected.output
+        env.client.flushdb.assert_not_called()
+        env.explicit_data["VERSIONS"]["DATABASE"]["VERSION"] = CONFIG_DB_SCHEMA_VERSION
+        selected.write_text(json.dumps(env.explicit_data))
+        env.fail_stage = "migrate"
+        failed = env.invoke(["-n", str(selected)])
+        assert failed.exit_code != 0 and "injected migrate failure" in failed.output
+        assert not env.ready and "update_sonic_environment" not in env.events
+        assert set(env.snapshots) == {str(init), str(selected)}
+        assert json.loads(selected.read_text()) == env.explicit_data
+        assert json.loads(init.read_text()) == init_data
+        env.init.unlink()
+        env.explicit.unlink()
+        env.snapshots.clear()
+        env.loaded.clear()
+        env.fail_stage = None
+        result = env.invoke(["-n", str(selected)])
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert env.loaded == [init_data, env.explicit_data]
+        assert env.events[-1] == "migrate"
+        migration = env.commands[-1]
+        assert migration[migration.index("--init-config-file") + 1] == str(init)
+        env.client.set.assert_not_called()
+        assert set(env.snapshots) == {str(init), str(selected)}
+        assert init.is_file() and selected.is_file()
+
+    @pytest.mark.parametrize("pending,boot_context,args", [
+        (True, False, ["-n"]), (False, True, ["-n"]), (True, True, ["-f", "-n"]),
+    ])
+    def test_invalid_boot_context_rejected_before_flush(self, reload_env, monkeypatch, pending, boot_context, args):
+        env = reload_env
+        monkeypatch.setattr(config, "_native_boot_pending", lambda: pending)
+        if boot_context:
+            monkeypatch.setenv("SONIC_CONFIG_SETUP_INIT", str(env.init))
+        result = env.invoke([*args, str(env.explicit)])
+        assert result.exit_code != 0, result.output
+        assert env.events == []
+        env.client.set.assert_not_called()
+
+    def test_fresh_cli_retries_after_failed_native_migration(self, reload_env, monkeypatch):
+        env = reload_env
+        monkeypatch.setattr(config.os, "geteuid", lambda: 0)
+        monkeypatch.setattr(config.Db, "__init__", lambda self: env.connector.connect())
+        monkeypatch.setattr(config.device_info, "get_sonic_version_info", lambda: {"asic_type": "broadcom"})
+        args = ["-y", "-b", "-n", str(env.saved)]
+        env.fail_stage = "migrate"
+        failed = CliRunner().invoke(config.config, ["reload", *args])
+        assert failed.exit_code != 0 and "injected migrate failure" in failed.output, failed.output
+        assert not env.ready
+        env.client.set.assert_not_called()
+        assert all(not os.path.exists(path) for path in env.snapshots)
+
+        env.fail_stage = None
+        env.snapshots.clear()
+        monkeypatch.setenv("SONIC_CLI_IFACE_MODE", "alias")
+        monkeypatch.setattr(config.device_info, "get_hostname", mock.Mock(side_effect=AssertionError("DB lookup")))
+        monkeypatch.setattr(config.clicommon, "run_command_in_alias_mode",
+                            mock.Mock(side_effect=AssertionError("looked up port aliases during recovery")))
+        env.hwsku.returncode = 0
+        env.on_flush = lambda: env.raw_runner(["systemctl", "is-system-running"], return_cmd=True)
+        retry = CliRunner().invoke(config.config, ["relo", *args])
+        assert retry.exit_code == 0, (retry.output, retry.exception)
+        assert env.ready
+        assert env.events.count("flush") == env.events.count("migrate") == 2
+        assert env.events[-3:] == ["migrate", "initialized", "update_sonic_environment"]
+        assert env.commands[-1][:3] == [str(env.migrator), "-o", "migrate"]
+        env.client.set.assert_called_once_with("CONFIG_DB_INITIALIZED", 1)
+
     def test_load_minigraph_rejects_before_override_validation(self, reload_env):
         env = reload_env
         result = env.invoke(["-o", "-p", str(env.saved.parent / "missing.json")], command="load_minigraph")
@@ -1392,26 +1528,40 @@ class TestGoldenNativeReload(object):
         assert env.events == []
         env.validate.assert_not_called()
 
-    def test_marker_off_preserves_optional_migrator_and_implicit_sysinfo(self, reload_env):
+    @pytest.mark.parametrize("filename", [None, "golden_config_db.json"])
+    def test_marker_off_preserves_optional_migrator_and_implicit_sysinfo(self, reload_env, monkeypatch, filename):
         env = reload_env
         env.marker.unlink()
         env.migrator.unlink()
-        result = env.invoke(["-n"])
+        monkeypatch.setattr(config.os, "geteuid", lambda: 0)
+        monkeypatch.setattr(config.device_info, "get_sonic_version_info", lambda: {"asic_type": "broadcom"})
+        monkeypatch.setattr(config.Db, "__init__", lambda self: env.events.append("group-db"))
+        args = ["reload", "-y", "-b", "-n"]
+        if filename is not None:
+            path = env.saved.parent / filename
+            path.write_text(json.dumps(env.saved_data))
+            args.append(str(path))
+        result = CliRunner().invoke(config.config, args)
         assert result.exit_code == 0, result.output
+        assert env.events[0] == "group-db"
         env.infer_sysinfo.assert_called_once_with(env.saved_data)
         assert "sysinfo" in env.events
         assert "initialized" in env.events
+        env.connector.connect.assert_called_once_with(True)
         assert "migrate" not in env.events
         assert env.loaded == [env.init_data, env.saved_data]
 
 
-class TestLoadGoldenConfig(object):
-    @classmethod
-    def setup_class(cls):
-        os.environ['UTILITIES_UNIT_TESTING'] = "1"
-        import config.main
-        importlib.reload(config.main)
+@contextmanager
+def admission_error(capsys, diagnostic):
+    """Check diagnostics from both Click exceptions and echo/abort validation paths."""
+    with pytest.raises((click.ClickException, click.Abort, ValueError, SystemExit)) as caught:
+        yield
+    captured = capsys.readouterr()
+    assert diagnostic in captured.out + captured.err + str(caught.value)
 
+
+class TestGoldenAdmission(object):
     @staticmethod
     def _write_json(filename, data):
         with open(filename, 'w') as config_file:
@@ -1457,7 +1607,7 @@ class TestLoadGoldenConfig(object):
                     "state": "enabled"
                 }
             },
-            **TestLoadGoldenConfig._valid_hardware_config()
+            **TestGoldenAdmission._valid_hardware_config()
         }
 
     @pytest.fixture(autouse=True)
@@ -1468,8 +1618,8 @@ class TestLoadGoldenConfig(object):
                 "_read_hardware_config",
                 return_value=self._valid_hardware_config()), \
                 mock.patch.object(
-                    config.device_info,
-                    "get_hostname",
+                    config.socket,
+                    "gethostname",
                     return_value="sonic"), \
                 mock.patch.object(
                     config.device_info,
@@ -1485,13 +1635,13 @@ class TestLoadGoldenConfig(object):
                     return_value="00:01:02:03:04:05"):
             yield
 
-    @pytest.fixture(params=["_snapshot_golden_native_config", "_snapshot_golden_native_init_config"])
-    def snapshot_case(self, request, get_cmd_module, tmp_path, monkeypatch):
+    @pytest.fixture
+    def snapshot_case(self, get_cmd_module, tmp_path, monkeypatch):
         config, _ = get_cmd_module
         source = tmp_path / "source.json"
         source.write_text('{"FEATURE": {}}')
         case = types.SimpleNamespace(
-            source=source, helper=getattr(config, request.param), descriptors=[], snapshots=[]
+            source=source, helper=config._snapshot_golden_native_init_config, descriptors=[], snapshots=[]
         )
         real_open = config.os.open
         real_mkstemp = config.tempfile.mkstemp
@@ -1586,291 +1736,20 @@ class TestLoadGoldenConfig(object):
                     use_snapshot()
         assert "Failed to clean up" in capsys.readouterr().err
 
-    def test_check_only_validates_without_reloading(self, get_cmd_module):
+    @pytest.mark.parametrize("option", ["--golden", "--check-only", "--migrate-only"])
+    def test_reload_has_no_public_golden_operation(self, get_cmd_module, option):
         (config, _) = get_cmd_module
-        runner = CliRunner()
+        assert config.config.get_command(click.Context(config.config), "load_golden_config") is None
+        with mock.patch.object(config, "_reload_config") as apply, \
+                mock.patch.object(config, "_validate_golden_native_config") as validate:
+            result = CliRunner().invoke(config.config.commands["reload"], [option])
+        assert result.exit_code == 2 and f"No such option: {option}" in result.output
+        apply.assert_not_called()
+        validate.assert_not_called()
 
-        with runner.isolated_filesystem():
-            self._write_json("init_cfg.json", self._valid_init_config())
-            self._write_json("golden_config.json", self._valid_golden_config())
-
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False), \
-                    mock.patch.object(config, "config_file_yang_validation", return_value=True), \
-                    mock.patch.object(config, "_invoke_golden_native_reload") as mock_reload:
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["--check-only", "-b", "golden_config.json"]
-                )
-
-            assert result.exit_code == 0
-            assert "Golden config validation succeeded." in result.output
-            mock_reload.assert_not_called()
-
-    def test_check_only_and_migrate_only_are_mutually_exclusive(self, get_cmd_module):
+    def test_db_migration_preserves_automatic_source_by_default(self, get_cmd_module, monkeypatch, tmp_path):
         (config, _) = get_cmd_module
-        runner = CliRunner()
-
-        with mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False):
-            result = runner.invoke(
-                config.config.commands["load_golden_config"],
-                ["--check-only", "--migrate-only", "-b", "golden_config.json"]
-            )
-
-        assert result.exit_code == 2
-        assert "--check-only and --migrate-only cannot be used together" in result.output
-
-    def test_migrate_only_uses_validated_snapshots_without_reloading(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
-        original_config = self._valid_golden_config()
-        original_init_config = self._valid_init_config()
-
-        with runner.isolated_filesystem():
-            self._write_json("golden_config.json", original_config)
-            self._write_json("init_cfg.json", original_init_config)
-
-            def validate_snapshot(
-                    snapshot_name, display_filename, init_snapshot_name,
-                    init_display_filename):
-                assert display_filename == "golden_config.json"
-                assert init_display_filename == "init_cfg.json"
-                with open(snapshot_name) as snapshot:
-                    assert json.load(snapshot) == original_config
-                with open(init_snapshot_name) as init_snapshot:
-                    assert json.load(init_snapshot) == original_init_config
-                self._write_json("golden_config.json", {"replaced": True})
-                self._write_json("init_cfg.json", {"replaced": True})
-
-            def migrate_snapshot(
-                    namespace, config_source, snapshot_name, init_snapshot_name):
-                assert namespace == config.DEFAULT_NAMESPACE
-                assert config_source == config.DB_MIGRATION_SOURCE_GOLDEN
-                with open(snapshot_name) as snapshot:
-                    assert json.load(snapshot) == original_config
-                with open(init_snapshot_name) as init_snapshot:
-                    assert json.load(init_snapshot) == original_init_config
-
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False), \
-                    mock.patch.object(
-                        config,
-                        "_validate_golden_native_config",
-                        side_effect=validate_snapshot), \
-                    mock.patch.object(
-                        config,
-                        "migrate_db_to_lastest",
-                        side_effect=migrate_snapshot) as mock_migrate, \
-                    mock.patch.object(config, "_invoke_golden_native_reload") as mock_reload:
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["-y", "--migrate-only", "-b", "golden_config.json"]
-                )
-
-            snapshot_name = mock_migrate.call_args.args[2]
-            init_snapshot_name = mock_migrate.call_args.args[3]
-            assert result.exit_code == 0
-            assert not os.path.exists(snapshot_name)
-            assert not os.path.exists(init_snapshot_name)
-            mock_reload.assert_not_called()
-
-    def test_reload_delegates_without_sysinfo_or_nested_lock(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
-
-        with runner.isolated_filesystem():
-            self._write_json("init_cfg.json", self._valid_init_config())
-            self._write_json("golden_config.json", self._valid_golden_config())
-
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False), \
-                    mock.patch.object(config, "config_file_yang_validation", return_value=True), \
-                    mock.patch.object(
-                        config,
-                        "_invoke_golden_native_reload",
-                        return_value=None) as mock_reload:
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["-y", "-n", "-f", "golden_config.json"]
-                )
-
-            assert result.exit_code == 0
-            assert "Acquired lock on" in result.output
-            assert "Released lock on" in result.output
-            context, filename, no_service_restart, force, init_filename = \
-                mock_reload.call_args.args
-            assert isinstance(context, click.Context)
-            assert os.path.basename(filename).startswith("golden_config.")
-            assert filename.endswith(".json")
-            assert not os.path.exists(filename)
-            assert os.path.basename(init_filename).startswith("init_cfg.")
-            assert init_filename.endswith(".json")
-            assert not os.path.exists(init_filename)
-            assert no_service_restart is True
-            assert force is True
-
-    def test_reload_helper_disables_sysinfo_and_bypasses_nested_lock(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        context = mock.Mock()
-
-        config._invoke_golden_native_reload(
-            context,
-            "golden_config.json",
-            no_service_restart=True,
-            force=True
-        )
-
-        context.invoke.assert_called_once_with(
-            config.config.commands["reload"],
-            filename="golden_config.json",
-            yes=True,
-            load_sysinfo=False,
-            no_service_restart=True,
-            force=True,
-            file_format="config_db",
-            bypass_lock=True,
-            migration_config_source=config.DB_MIGRATION_SOURCE_GOLDEN,
-            init_config_file=config.INIT_CFG_FILE
-        )
-
-    def test_reload_helper_forwards_source_through_click_context(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        reload_command = config.config.commands["reload"]
-        callback = mock.Mock()
-        context = click.Context(config.config.commands["load_golden_config"])
-
-        with mock.patch.object(reload_command, "callback", callback):
-            config._invoke_golden_native_reload(
-                context,
-                "golden_config.json",
-                no_service_restart=True,
-                force=True
-            )
-
-        assert callback.call_args.kwargs["migration_config_source"] == \
-            config.DB_MIGRATION_SOURCE_GOLDEN
-        assert callback.call_args.kwargs["init_config_file"] == config.INIT_CFG_FILE
-
-    def test_reload_migrates_from_the_exact_loaded_gold(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
-        db = Db()
-
-        with runner.isolated_filesystem():
-            self._write_json("init_cfg.json", self._valid_init_config())
-            self._write_json("golden_config.json", self._valid_golden_config())
-
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False), \
-                    mock.patch.object(config, "config_file_yang_validation", return_value=True), \
-                    mock.patch.object(config, "_require_db_migrator"), \
-                    mock.patch.object(config, "migrate_db_to_lastest") as mock_migrate, \
-                    mock.patch(
-                        "utilities_common.cli.run_command",
-                        mock.MagicMock(side_effect=mock_run_command_side_effect)
-                    ):
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["-y", "-n", "-f", "golden_config.json"],
-                    obj={"config_db": db.cfgdb}
-                )
-
-        assert result.exit_code == 0
-        migration_args = mock_migrate.call_args.args
-        assert migration_args[:2] == (
-            config.DEFAULT_NAMESPACE,
-            config.DB_MIGRATION_SOURCE_GOLDEN
-        )
-        assert os.path.basename(migration_args[2]).startswith("golden_config.")
-        assert migration_args[2].endswith(".json")
-        assert not os.path.exists(migration_args[2])
-        assert os.path.basename(migration_args[3]).startswith("init_cfg.")
-        assert migration_args[3].endswith(".json")
-        assert not os.path.exists(migration_args[3])
-
-    def test_reload_uses_snapshot_after_source_replacement(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
-        original_config = self._valid_golden_config()
-        original_init_config = self._valid_init_config()
-
-        with runner.isolated_filesystem():
-            self._write_json("golden_config.json", original_config)
-            self._write_json("init_cfg.json", original_init_config)
-
-            def validate_snapshot(
-                    snapshot_name, display_filename, init_snapshot_name,
-                    init_display_filename):
-                assert display_filename == "golden_config.json"
-                assert init_display_filename == "init_cfg.json"
-                with open(snapshot_name) as snapshot:
-                    assert json.load(snapshot) == original_config
-                with open(init_snapshot_name) as init_snapshot:
-                    assert json.load(init_snapshot) == original_init_config
-                self._write_json("golden_config.json", {"replaced": True})
-                self._write_json("init_cfg.json", {"replaced": True})
-
-            def invoke_snapshot(
-                    _ctx, snapshot_name, _no_restart, _force,
-                    init_snapshot_name):
-                with open(snapshot_name) as snapshot:
-                    assert json.load(snapshot) == original_config
-                with open(init_snapshot_name) as init_snapshot:
-                    assert json.load(init_snapshot) == original_init_config
-
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(
-                    config,
-                    "_validate_golden_native_config",
-                    side_effect=validate_snapshot), \
-                    mock.patch.object(
-                        config,
-                        "_invoke_golden_native_reload",
-                        side_effect=invoke_snapshot) as mock_reload:
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["-y", "-b", "golden_config.json"]
-                )
-
-            snapshot_name = mock_reload.call_args.args[1]
-            init_snapshot_name = mock_reload.call_args.args[4]
-            assert result.exit_code == 0
-            assert not os.path.exists(snapshot_name)
-            assert not os.path.exists(init_snapshot_name)
-            with open("golden_config.json") as replaced:
-                assert json.load(replaced) == {"replaced": True}
-            with open("init_cfg.json") as replaced:
-                assert json.load(replaced) == {"replaced": True}
-
-    def test_db_migration_uses_exact_golden_source_file(self, get_cmd_module):
-        (config, _) = get_cmd_module
-
-        with mock.patch.object(config.os.path, "isfile", return_value=True), \
-                mock.patch.object(config.os, "access", return_value=True), \
-                mock.patch.object(config.clicommon, "run_command") as mock_run_command:
-            config.migrate_db_to_lastest(
-                config_source=config.DB_MIGRATION_SOURCE_GOLDEN,
-                config_source_file="golden_config.json",
-                init_config_file="init_cfg.json"
-            )
-
-        mock_run_command.assert_called_once_with(
-            [
-                "/usr/local/bin/db_migrator.py",
-                "-o",
-                "migrate",
-                "--config-source",
-                "golden",
-                "--config-source-file",
-                "golden_config.json",
-                "--init-config-file",
-                "init_cfg.json"
-            ],
-            display_cmd=True
-        )
-
-    def test_db_migration_preserves_automatic_source_by_default(self, get_cmd_module):
-        (config, _) = get_cmd_module
+        monkeypatch.setattr(config, "GOLDEN_NATIVE_MARKER", str(tmp_path / "absent"))
 
         with mock.patch.object(config.os.path, "isfile", return_value=True), \
                 mock.patch.object(config.os, "access", return_value=True), \
@@ -1882,324 +1761,519 @@ class TestLoadGoldenConfig(object):
             display_cmd=True
         )
 
-    def test_missing_init_config_fails_closed(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
+    @pytest.fixture
+    def inputs(self, tmp_path, monkeypatch):
+        source, init, work = tmp_path / "source.json", tmp_path / "defaults.json", tmp_path / "private"
+        work.mkdir(mode=0o700)
+        self._write_json(source, self._valid_golden_config())
+        self._write_json(init, self._valid_init_config())
+        monkeypatch.setenv("UTILITIES_UNIT_TESTING", "1")
+        monkeypatch.setattr(config.multi_asic, "is_multi_asic", lambda: False)
+        monkeypatch.setattr(config, "config_file_yang_validation", lambda path: True)
+        monkeypatch.setattr(config, "_require_db_migrator", lambda: None)
 
-        with runner.isolated_filesystem():
-            self._write_json("golden_config.json", self._valid_golden_config())
-            with mock.patch.object(config, "INIT_CFG_FILE", "missing_init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False):
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["--check-only", "-b", "golden_config.json"]
-                )
+        def offline_version_check(command):
+            assert command[:4] == [config.DB_MIGRATOR_PATH, "-o", "validate_version", "--config-source-file"]
+            with mock.patch.object(sys, "argv", command):
+                runpy.run_path(os.path.join(scripts_path, "db_migrator.py"), run_name="__main__")
 
-        assert result.exit_code != 0
-        assert "Failed to snapshot init config 'missing_init_cfg.json'" in result.output
+        monkeypatch.setattr(config.clicommon, "run_command", offline_version_check)
+        return source, init, work
 
-    def test_malformed_init_config_fails_closed(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
+    @pytest.mark.parametrize("which,contents,diagnostic", [
+        ("init", "{", "Failed to read init config"),
+        ("init", "{}", "Init config must contain a nonempty JSON object"),
+        ("source", "{", "Failed to read golden config"),
+    ])
+    def test_rejects_malformed_input(self, inputs, capsys, which, contents, diagnostic):
+        source, init, work = inputs
+        (init if which == "init" else source).write_text(contents)
+        with admission_error(capsys, diagnostic):
+            native.prepare(source, init, work)
 
-        with runner.isolated_filesystem():
-            with open("init_cfg.json", 'w') as init_file:
-                init_file.write("{")
-            self._write_json("golden_config.json", self._valid_golden_config())
+    def test_rejects_missing_init(self, inputs):
+        source, init, work = inputs
+        init.unlink()
+        with pytest.raises(FileNotFoundError):
+            native.prepare(source, init, work)
 
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False):
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["--check-only", "-b", "golden_config.json"]
-                )
+    def test_yang_invalid_golden_config_fails_closed(self, inputs, monkeypatch, capsys):
+        monkeypatch.setattr(config, "config_file_yang_validation", lambda filename: False)
+        with admission_error(capsys, "Invalid golden config file"):
+            native.prepare(*inputs)
 
-        assert result.exit_code != 0
-        assert "Failed to read init config 'init_cfg.json'" in result.output
+    @pytest.mark.parametrize("field", ["hostname", "type"])
+    def test_hostname_and_type_follow_target_init(self, inputs, capsys, field):
+        source, init, work = inputs
+        gold = json.loads(source.read_text())
+        metadata = gold["DEVICE_METADATA"]["localhost"]
+        required_value = metadata[field]
+        del metadata["hostname"], metadata["type"]
+        self._write_json(source, gold)
+        native.prepare(source, init, work)
+        assert json.loads((work / "input.json").read_text())["DEVICE_METADATA"]["localhost"] == metadata
 
-    @pytest.mark.parametrize("options", [("--check-only",), ("-y",), ("--migrate-only", "-y")])
-    def test_empty_init_config_fails_before_golden_operation(self, get_cmd_module, options):
-        config, _ = get_cmd_module
-        runner = CliRunner()
-        with runner.isolated_filesystem():
-            self._write_json("init_cfg.json", {})
-            self._write_json("golden_config.json", self._valid_golden_config())
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False), \
-                    mock.patch.object(config, "_invoke_golden_native_reload") as reload, \
-                    mock.patch.object(config, "migrate_db_to_lastest") as migrate:
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    [*options, "-b", "golden_config.json"]
-                )
-        assert result.exit_code != 0
-        assert "Init config must contain a nonempty JSON object" in result.output
+        self._write_json(init, {"DEVICE_METADATA": {"localhost": {field: required_value}}})
+        with admission_error(capsys, f"init config: DEVICE_METADATA.localhost.{field}"):
+            native.validate(source, init)
+
+    @pytest.mark.parametrize("path,diagnostic", [
+        (("DEVICE_METADATA", "localhost", "hwsku"), "missing required metadata: DEVICE_METADATA.localhost.hwsku"),
+        (("FEATURE", "bgp", "state"), "FEATURE.bgp.state"),
+        (("PORT",), "HWSKU config: PORT"),
+    ])
+    def test_required_paths_fail_closed(self, inputs, capsys, path, diagnostic):
+        source, init, work = inputs
+        data = json.loads(source.read_text())
+        parent = data
+        for field in path[:-1]:
+            parent = parent[field]
+        del parent[path[-1]]
+        self._write_json(source, data)
+        with admission_error(capsys, diagnostic):
+            native.prepare(source, init, work)
+
+    def test_prepare_freezes_both_sources_before_admission(self, inputs, monkeypatch):
+        source, init, work = inputs
+        original, defaults = json.loads(source.read_text()), json.loads(init.read_text())
+        original["BGP_DEVICE_GLOBAL"] = {"STATE": {"tsa_enabled": "false", "wcmp_enabled": "true"}}
+        self._write_json(source, original)
+        defaults["VERSIONS"] = {"DATABASE": {"VERSION": CONFIG_DB_SCHEMA_VERSION}}
+        self._write_json(init, defaults)
+        previous = source.with_name("previous.json")
+        self._write_json(previous, {
+            "BGP_DEVICE_GLOBAL": {"STATE": {"tsa_enabled": "true", "wcmp_enabled": "false"}},
+            "DEVICE_METADATA": {"localhost": {"hostname": "old"}},
+        })
+        validated = []
+        validate = config._validate_golden_native_config
+
+        def replace_sources(gold_snapshot, *args, **kwargs):
+            protected = Path(gold_snapshot)
+            assert protected != source
+            validated.append(json.loads(protected.read_text()))
+            source.write_text("{")
+            init.unlink(missing_ok=True)
+            return validate(gold_snapshot, *args, **kwargs)
+
+        monkeypatch.setattr(config, "_validate_golden_native_config", replace_sources)
+        with mock.patch.object(config, "_reload_config") as reload, \
+                mock.patch.object(config, "migrate_db_to_lastest") as migrate:
+            native.prepare(source, init, work, previous)
+        reload.assert_not_called()
+        migrate.assert_not_called()
+        expected = copy.deepcopy(original)
+        expected["VERSIONS"] = {"DATABASE": {"VERSION": CONFIG_DB_SCHEMA_VERSION}}
+        expected["BGP_DEVICE_GLOBAL"]["STATE"]["tsa_enabled"] = "true"
+        assert validated[0] == original
+        assert validated[-1] == expected
+        assert json.loads((work / "input.json").read_text()) == expected
+        assert json.loads((work / "init.json").read_text()) == defaults
+
+    def test_overlay_cannot_repair_invalid_input(self, inputs, capsys):
+        source, init, work = inputs
+        tsa = {"BGP_DEVICE_GLOBAL": {"STATE": {"tsa_enabled": "true"}}}
+        self._write_json(init, tsa)
+        previous = source.with_name("previous.json")
+        self._write_json(previous, tsa)
+        with admission_error(capsys, "BGP_DEVICE_GLOBAL"):
+            native.prepare(source, init, work, previous)
+        assert json.loads(source.read_text()) == self._valid_golden_config()
+
+    @pytest.mark.parametrize("version,valid", [
+        (CONFIG_DB_SCHEMA_VERSION, True), ("version_1_0_6", False),
+        ("version_unknown", False), ("version_999999_01", False),
+        (None, False),
+    ])
+    def test_prepare_never_stamps_an_existing_version_table(self, inputs, capsys, version, valid):
+        source, init, work = inputs
+        data = json.loads(source.read_text())
+        data["VERSIONS"] = {"DATABASE": {"VERSION": version}} if version is not None else {}
+        self._write_json(source, data)
+        if valid:
+            native.prepare(source, init, work)
+            assert json.loads((work / "input.json").read_text()) == data
+        else:
+            with admission_error(capsys, "target VERSIONS.DATABASE.VERSION"):
+                native.prepare(source, init, work)
+
+    @pytest.mark.parametrize("stale", ["TELEMETRY", "FEATURE"])
+    def test_fresh_telemetry_requires_target_feature(self, inputs, capsys, stale):
+        source, init, work = inputs
+        data = json.loads(source.read_text())
+        if stale == "TELEMETRY":
+            data["TELEMETRY"] = {"gnmi": {"client_auth": "true"}}
+        else:
+            data["FEATURE"]["telemetry"] = {"state": "enabled"}
+        self._write_json(source, data)
+        with admission_error(capsys, "telemetry unsupported by the target"):
+            native.prepare(source, init, work)
+        data["FEATURE"]["telemetry"] = {"state": "enabled"}
+        self._write_json(source, data)
+        self._write_json(init, {"FEATURE": {"telemetry": {"state": "disabled"}}})
+        native.validate(source, init)
+
+    @pytest.mark.parametrize("outcome", ["invalid", "conflict", "success", "missing-mac"])
+    def test_warm_reference_uses_post_migration_gaps_and_frozen_init(self, inputs, monkeypatch, outcome):
+        from redis.exceptions import WatchError
+
+        source, init, work = inputs
+        required = {"FEATURE": {"bgp": {"state": "enabled", "auto_restart": "enabled"}},
+                    "INTERFACE": {"Ethernet0|192.0.2.1/31": {}}}
+        if outcome in ("success", "missing-mac"):
+            required["DEVICE_METADATA"] = {"localhost": {"mac": "02:00:00:00:00:01"}}
+        self._write_json(init, required)
+        live = copy.deepcopy(required)
+        if outcome == "missing-mac":
+            del live["DEVICE_METADATA"]["localhost"]["mac"]
+        live["FEATURE"]["bgp"]["state"] = ""
+        gold = json.loads(source.read_text())
+        del gold["DEVICE_METADATA"]["localhost"]["platform"]
+        del gold["DEVICE_METADATA"]["localhost"]["mac"]
+        local_mac = mock.Mock(return_value="02:00:00:00:00:02")
+        monkeypatch.setattr(config.device_info, "get_system_mac", local_mac)
+        gold["FEATURE"]["bgp"].update(auto_restart="disabled", extra="unused")
+        gold["INTERFACE"] = copy.deepcopy(required["INTERFACE"])
+        self._write_json(source, gold)
+
+        def historical_migration(command, **kwargs):
+            assert command == [config.DB_MIGRATOR_PATH, "-o", "migrate_restored", "--config-source", "config-db",
+                               "--init-config-file", str(work / "init.json")]
+            assert kwargs["check"]
+            del live["FEATURE"]["bgp"]["auto_restart"]
+            live["INTERFACE"].clear()
+            live["VERSIONS"] = {"DATABASE": {"VERSION": CONFIG_DB_SCHEMA_VERSION}}
+            init.write_text("{")
+
+        monkeypatch.setattr(native.subprocess, "run", historical_migration)
+        monkeypatch.setattr(native, "_live_config", lambda: copy.deepcopy(live))
+        native.restore(init, work)
+        assert (work / "reference-needed").exists()
+        assert not (work / "input.json").exists()
+        client = mock.MagicMock()
+        tx = client.return_value.__enter__.return_value.pipeline.return_value.__enter__.return_value
+        monkeypatch.setattr(native, "Redis", client)
+        db_config = mock.Mock()
+        db_config.getSeparator.return_value = "|"
+        monkeypatch.setattr(native, "SonicDBConfig", db_config)
+
+        def execute():
+            assert set(tx.watch.call_args.args) == {
+                f"{table}|{key}" for table, rows in required.items() for key in rows
+            }
+            if outcome == "conflict":
+                live["FEATURE"]["bgp"]["auto_restart"] = "operator"
+                raise WatchError()
+            for hset_call in tx.hset.call_args_list:
+                table, key = hset_call.args[0].split("|", 1)
+                fields = dict(hset_call.kwargs["mapping"])
+                fields.pop("NULL", None)
+                live[table].setdefault(key, {}).update(fields)
+        tx.execute.side_effect = execute
+        if outcome == "invalid":
+            del gold["FEATURE"]["bgp"]["auto_restart"]
+            self._write_json(source, gold)
+            with pytest.raises(click.Abort):
+                native.reference(source, work)
+            client.assert_not_called()
+        elif outcome == "conflict":
+            with pytest.raises(WatchError):
+                native.reference(source, work)
+            assert live["FEATURE"]["bgp"]["auto_restart"] == "operator"
+            assert not live["INTERFACE"]
+        else:
+            native.reference(source, work)
+            assert live["FEATURE"] == {"bgp": {"state": "", "auto_restart": "disabled"}}
+            assert live["INTERFACE"] == required["INTERFACE"]
+            assert mock.call("FEATURE|bgp", mapping={"auto_restart": "disabled"}) in tx.hset.call_args_list
+            expected_mac = local_mac.return_value if outcome == "missing-mac" else "02:00:00:00:00:01"
+            assert live["DEVICE_METADATA"]["localhost"]["mac"] == expected_mac
+        assert local_mac.call_count == int(outcome == "missing-mac")
+
+    def test_complete_restored_db_requests_no_reference(self, inputs, monkeypatch):
+        source, init, work = inputs
+        source.unlink()
+        monkeypatch.setattr(native.subprocess, "run", mock.Mock())
+        monkeypatch.setattr(native, "_live_config", lambda: {
+            "FEATURE": {"bgp": {"state": False}}, "VERSIONS": {"DATABASE": {"VERSION": CONFIG_DB_SCHEMA_VERSION}},
+        })
+        native.restore(init, work)
+        assert not (work / "reference-needed").exists()
+        assert not (work / "input.json").exists()
+
+    @pytest.mark.parametrize("which", ["source", "init"])
+    def test_prepare_rejects_symlink_inputs_before_admission(self, inputs, which):
+        source, init, work = inputs
+        path = source if which == "source" else init
+        real_file = path.with_suffix(".original")
+        path.rename(real_file)
+        path.symlink_to(real_file)
+        with mock.patch.object(config, "_validate_golden_native_config") as validate, \
+                pytest.raises(OSError):
+            native.prepare(source, init, work)
+        validate.assert_not_called()
+
+    def test_prepare_refuses_shared_workdir_before_copy(self, inputs):
+        source, init, work = inputs
+        work.chmod(0o755)
+        with pytest.raises(ValueError, match="private work directory"):
+            native.prepare(source, init, work)
+        assert not list(work.iterdir())
+
+    @pytest.mark.parametrize("configured,target_mac,label", [
+        (None, None, None), (None, "02:00:00:00:00:02", None),
+        ("02:00:00:00:00:01", "02:00:00:00:00:02", "different-platform"),
+    ])
+    def test_validate_cli_uses_only_target_facts(self, inputs, monkeypatch, capsys, configured, target_mac, label):
+        source, init, _ = inputs
+        data = json.loads(source.read_text())
+        metadata = data["DEVICE_METADATA"]["localhost"]
+        platform = metadata.pop("platform")
+        del metadata["mac"]
+        if label:
+            metadata["platform"] = label
+        if configured:
+            metadata["mac"] = configured
+        self._write_json(source, data)
+        originals = source.read_bytes(), init.read_bytes()
+        argv = ["golden", "validate", str(source), str(init), "--platform", platform]
+        if target_mac:
+            argv += ["--mac", target_mac]
+        monkeypatch.setattr(sys, "argv", argv)
+        checked = []
+
+        def check_yang(path):
+            assert Path(path) != source
+            checked.append(json.loads(Path(path).read_text())["DEVICE_METADATA"]["localhost"])
+            return True
+
+        with mock.patch.object(config, "config_file_yang_validation", side_effect=check_yang), \
+                mock.patch.object(config.device_info, "get_platform") as local_platform, \
+                mock.patch.object(config.device_info, "get_system_mac") as local_mac, \
+                mock.patch.object(config, "_reload_config") as reload, \
+                mock.patch.object(config, "migrate_db_to_lastest") as migrate:
+            status = native._main()
+        assert status == 0
+        expected = dict(metadata, platform=platform)
+        if configured or target_mac:
+            expected["mac"] = configured or target_mac
+        assert checked == [expected]
+        assert ("deferred" in capsys.readouterr().err) == ("mac" not in expected)
+        assert (source.read_bytes(), init.read_bytes()) == originals
+        local_platform.assert_not_called()
+        local_mac.assert_not_called()
         reload.assert_not_called()
         migrate.assert_not_called()
 
-    def test_malformed_golden_config_fails_closed(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
-
-        with runner.isolated_filesystem():
-            self._write_json("init_cfg.json", self._valid_init_config())
-            with open("golden_config.json", 'w') as golden_file:
-                golden_file.write("{")
-
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False):
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["--check-only", "-b", "golden_config.json"]
-                )
-
-        assert result.exit_code != 0
-        assert "Failed to read golden config 'golden_config.json'" in result.output
-
-    def test_yang_invalid_golden_config_fails_closed(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
-
-        with runner.isolated_filesystem():
-            self._write_json("init_cfg.json", self._valid_init_config())
-            self._write_json("golden_config.json", self._valid_golden_config())
-
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False), \
-                    mock.patch.object(config, "config_file_yang_validation", return_value=False):
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["--check-only", "-b", "golden_config.json"]
-                )
-
-        assert result.exit_code != 0
-        assert "Invalid golden config file 'golden_config.json'" in result.output
-
-    def test_missing_required_metadata_fails_closed(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
-        golden_config = self._valid_golden_config()
-        del golden_config["DEVICE_METADATA"]["localhost"]["mac"]
-
-        with runner.isolated_filesystem():
-            self._write_json("init_cfg.json", self._valid_init_config())
-            self._write_json("golden_config.json", golden_config)
-
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False), \
-                    mock.patch.object(config, "config_file_yang_validation", return_value=True):
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["--check-only", "-b", "golden_config.json"]
-                )
-
-        assert result.exit_code != 0
-        assert "DEVICE_METADATA.localhost.mac" in result.output
-
-    def test_missing_device_type_fails_closed(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
-        golden_config = self._valid_golden_config()
-        del golden_config["DEVICE_METADATA"]["localhost"]["type"]
-
-        with runner.isolated_filesystem():
-            self._write_json("init_cfg.json", self._valid_init_config())
-            self._write_json("golden_config.json", golden_config)
-
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False), \
-                    mock.patch.object(config, "config_file_yang_validation", return_value=True):
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["--check-only", "-b", "golden_config.json"]
-                )
-
-        assert result.exit_code != 0
-        assert "DEVICE_METADATA.localhost.type" in result.output
-
-    def test_trusted_identity_uses_local_sources(self, get_cmd_module):
-        (config, _) = get_cmd_module
-
-        with mock.patch.object(
-                config.device_info, "get_hostname", return_value="trusted-host"), \
-                mock.patch.object(
-                    config.device_info,
-                    "get_platform",
-                    return_value="x86_64-kvm_x86_64-r0") as mock_get_platform, \
-                mock.patch.object(
-                    config.device_info,
-                    "get_hwsku",
-                    return_value="Other-HWSKU") as mock_get_hwsku, \
-                mock.patch.object(
-                    config.device_info,
-                    "get_system_mac",
-                    return_value="00:01:02:03:04:05") as mock_get_system_mac:
-            identity = config._read_trusted_golden_native_identity()
-
-        assert identity == {
-            "platform": "x86_64-kvm_x86_64-r0",
-            "mac": "00:01:02:03:04:05",
-        }
-        mock_get_hwsku.assert_not_called()
-        mock_get_platform.assert_called_once_with(config_db=None)
-        mock_get_system_mac.assert_called_once_with(hostname="trusted-host")
-
-    @pytest.mark.parametrize("field,candidate_value,trusted_value", [
-        ("platform", "x86_64-other-r0", "x86_64-kvm_x86_64-r0"),
-        ("mac", "00:01:02:03:04:06", "00:01:02:03:04:05"),
+    @pytest.mark.parametrize("configured,label", [
+        (None, None), ("02:00:00:00:00:01", None), ("02:00:00:00:00:01", "different-platform"),
     ])
-    def test_mismatched_device_identity_fails_closed(
-            self, get_cmd_module, field, candidate_value, trusted_value):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
-        golden_config = self._valid_golden_config()
-        golden_config["DEVICE_METADATA"]["localhost"][field] = candidate_value
-        trusted_identity = {
-            "platform": "x86_64-kvm_x86_64-r0",
-            "mac": "00:01:02:03:04:05"
+    def test_prepare_and_commit_resolved_metadata(self, inputs, monkeypatch, configured, label):
+        source, init, work = inputs
+        data = json.loads(source.read_text())
+        metadata = data["DEVICE_METADATA"]["localhost"]
+        platform = metadata.pop("platform")
+        local_mac = metadata.pop("mac")
+        if label:
+            metadata["platform"] = label
+        if configured:
+            metadata["mac"] = configured
+        self._write_json(source, data)
+        original = source.read_bytes()
+        with mock.patch.object(config.log, "log_warning") as warning, \
+                mock.patch.object(config.device_info, "get_system_mac", return_value=local_mac) as lookup, \
+                mock.patch.object(config.device_info, "get_platform", return_value=platform) as detect:
+            native.prepare(source, init, work)
+        if label:
+            warning.assert_called_once_with(
+                "Golden configuration names a different platform; using the target platform.")
+        else:
+            warning.assert_not_called()
+        assert config._read_hardware_config.call_args.args[0] == platform
+        assert all(call == mock.call(config_db=None) for call in detect.call_args_list) and detect.called
+        if configured:
+            lookup.assert_not_called()
+        else:
+            lookup.assert_called_once_with(hostname="sonic")
+        selected = work / "input.json"
+        live = copy.deepcopy(data)
+        live["DEVICE_METADATA"]["localhost"].update(platform=platform, mac=configured or local_mac)
+        live["VERSIONS"] = {"DATABASE": {"VERSION": CONFIG_DB_SCHEMA_VERSION}}
+        monkeypatch.setattr(native, "_live_config", lambda: copy.deepcopy(live))
+        monkeypatch.setattr(config, "update_sonic_environment", mock.Mock())
+        startup = work / "startup.json"
+        native.commit(selected, startup)
+        assert json.loads(startup.read_text()) == live
+        assert source.read_bytes() == original
+
+    def test_missing_local_platform_does_not_enter_mac_db_fallback(self, inputs):
+        with mock.patch.object(config.device_info, "get_platform", return_value=None), \
+                mock.patch.object(config.device_info, "get_system_mac") as get_mac, \
+                pytest.raises(click.ClickException, match="Unable to determine target platform"):
+            native.prepare(*inputs)
+        get_mac.assert_not_called()
+
+    def test_prepare_cli_reports_unavailable_mac_without_hardware_output(self, inputs, monkeypatch, capsys):
+        source, init, work = inputs
+        data = json.loads(source.read_text())
+        del data["DEVICE_METADATA"]["localhost"]["mac"]
+        self._write_json(source, data)
+        monkeypatch.setattr(sys, "argv", ["golden", "prepare", str(source), str(init), str(work)])
+        with mock.patch.object(config.device_info, "get_system_mac", side_effect=OSError("hardware output")):
+            assert native._main() == 1
+        captured = capsys.readouterr()
+        assert not captured.out
+        assert captured.err.strip() == "Native configuration prepare failed (Unable to determine target system MAC)"
+
+    @pytest.mark.parametrize("label", ["", None, "../other", "x" * 256])
+    def test_prepare_does_not_replace_malformed_platform(self, inputs, label):
+        source, init, work = inputs
+        data = json.loads(source.read_text())
+        data["DEVICE_METADATA"]["localhost"]["platform"] = label
+        self._write_json(source, data)
+        with pytest.raises(click.ClickException, match="Invalid DEVICE_METADATA.localhost.platform label"):
+            native.prepare(source, init, work)
+
+    def test_warm_reference_rejects_mismatched_platform(self, inputs):
+        source, init, work = inputs
+        data = json.loads(source.read_text())
+        data["DEVICE_METADATA"]["localhost"]["platform"] = "x86_64-other-r0"
+        self._write_json(source, data)
+        (work / "init.json").write_bytes(init.read_bytes())
+        with pytest.raises(click.ClickException, match="does not match the target platform"):
+            native.reference(source, work)
+
+    def test_supplied_invalid_mac_is_not_replaced_before_yang(self, inputs, monkeypatch, capsys):
+        source, init, work = inputs
+        data = json.loads(source.read_text())
+        data["DEVICE_METADATA"]["localhost"]["mac"] = ""
+        self._write_json(source, data)
+
+        def reject(path):
+            assert json.loads(Path(path).read_text())["DEVICE_METADATA"]["localhost"]["mac"] == ""
+            return False
+
+        monkeypatch.setattr(config, "config_file_yang_validation", reject)
+        with mock.patch.object(config.device_info, "get_system_mac") as lookup, \
+                admission_error(capsys, "Invalid golden config file"):
+            native.prepare(source, init, work)
+        lookup.assert_not_called()
+
+    def test_hard_dependency_failure_is_propagated(self, inputs, capsys):
+        source, init, _ = inputs
+        data = json.loads(source.read_text())
+        data["AAA"] = {"authentication": {"login": "tacacs+"}}
+        data["TACPLUS"] = {"global": {}}
+        self._write_json(source, data)
+        with admission_error(capsys, "Authentication with 'tacacs+' is not allowed"):
+            native.validate(source, init)
+
+    def test_multi_asic_is_rejected(self, inputs, monkeypatch):
+        source, init, _ = inputs
+        monkeypatch.setattr(config.multi_asic, "is_multi_asic", lambda: True)
+        with pytest.raises(ValueError, match="single ASIC"):
+            native.validate(source, init)
+
+
+class TestGoldenCommit:
+    @pytest.fixture
+    def commit_case(self, tmp_path, monkeypatch):
+        selected, startup = tmp_path / "input.json", tmp_path / "config_db.json"
+        desired = {
+            "VERSIONS": {"DATABASE": {"VERSION": CONFIG_DB_SCHEMA_VERSION}},
+            "PORT": {"Ethernet0": {"speed": "100000"}},
+            "VLAN_MEMBER": {"Vlan100|Ethernet0": {}},
+            "ACL_TABLE": {"DATAACL": {"ports": ["Ethernet0", "Ethernet4"]}},
+            "VLAN_INTERFACE": {},
         }
-        trusted_identity[field] = trusted_value
+        selected.write_text(json.dumps(desired))
+        startup.write_text('{"previous": true}')
+        live = copy.deepcopy(desired)
+        del live["VLAN_INTERFACE"]
+        monkeypatch.setattr(config, "update_sonic_environment", mock.Mock())
+        return selected, startup, live
 
-        with runner.isolated_filesystem():
-            self._write_json("init_cfg.json", self._valid_init_config())
-            self._write_json("golden_config.json", golden_config)
+    def test_commits_canonical_live_export_without_waiting_for_readiness(self, commit_case, monkeypatch):
+        selected, startup, live = commit_case
+        desired = json.loads(selected.read_text())
+        desired["PORT"]["Ethernet0"]["speed"] = 100000
+        selected.write_text(json.dumps(desired))
+        raw = copy.deepcopy(live)
+        raw["VLAN_MEMBER"] = {("Vlan100", "Ethernet0"): {}}
+        connector = mock.Mock()
+        connector.return_value.get_config.side_effect = lambda: copy.deepcopy(raw)
 
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False), \
-                    mock.patch.object(config, "config_file_yang_validation", return_value=True), \
-                    mock.patch.object(
-                        config,
-                        "_read_trusted_golden_native_identity",
-                        return_value=trusted_identity):
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["--check-only", "-b", "golden_config.json"]
-                )
+        def connect(wait_for_init=True):
+            assert not wait_for_init, "CONFIG_DB_INITIALIZED has not been acknowledged"
 
-        assert result.exit_code != 0
-        assert "does not match trusted local device identity" in result.output
-        assert "DEVICE_METADATA.localhost.{}".format(field) in result.output
+        connector.return_value.connect.side_effect = connect
+        monkeypatch.setattr(config, "ConfigDBPipeConnector", connector)
+        native.commit(selected, startup)
+        assert json.loads(startup.read_text()) == live
+        assert connector.return_value.get_config.call_count >= 2
+        assert json.loads(selected.read_text()) == desired
 
-    def test_mac_identity_comparison_is_case_and_separator_insensitive(
-            self, get_cmd_module):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
+    @pytest.mark.parametrize("drift", ["version", "field", "extra", "empty-row", "list-member", "list-as-string"])
+    def test_mismatch_refuses_to_replace_startup(self, commit_case, monkeypatch, drift):
+        selected, startup, live = commit_case
+        if drift == "version":
+            live["VERSIONS"]["DATABASE"]["VERSION"] = "version_1_0_6"
+        elif drift == "field":
+            live["PORT"]["Ethernet0"]["speed"] = "10000"
+        elif drift == "extra":
+            live["PORT"]["Ethernet4"] = {}
+        elif drift == "empty-row":
+            del live["VLAN_MEMBER"]
+        elif drift == "list-member":
+            live["ACL_TABLE"]["DATAACL"]["ports"].pop()
+        else:
+            live["ACL_TABLE"]["DATAACL"]["ports"] = "Ethernet0,Ethernet4"
+        monkeypatch.setattr(native, "_live_config", lambda: live)
+        with pytest.raises(ValueError):
+            native.commit(selected, startup)
+        assert startup.read_text() == '{"previous": true}'
+        config.update_sonic_environment.assert_not_called()
 
-        with runner.isolated_filesystem():
-            self._write_json("init_cfg.json", self._valid_init_config())
-            self._write_json("golden_config.json", self._valid_golden_config())
+    @pytest.mark.parametrize("failure", ["replace", "disk-readback", "live-readback"])
+    def test_commit_fails_on_save_or_readback(self, commit_case, monkeypatch, failure):
+        selected, startup, live = commit_case
+        snapshots = [live, {} if failure == "live-readback" else live]
+        monkeypatch.setattr(native, "_live_config", mock.Mock(side_effect=snapshots))
+        replace = os.replace
 
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False), \
-                    mock.patch.object(config, "config_file_yang_validation", return_value=True), \
-                    mock.patch.object(
-                        config,
-                        "_read_trusted_golden_native_identity",
-                        return_value={
-                            "platform": "x86_64-kvm_x86_64-r0",
-                            "mac": "00-01-02-03-04-05"
-                        }):
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["--check-only", "-b", "golden_config.json"]
-                )
+        def replace_and_check(staged, destination):
+            assert Path(destination) == startup
+            assert Path(staged).parent == startup.parent and Path(staged) != startup
+            assert json.loads(Path(staged).read_text()) == live
+            assert startup.read_text() == '{"previous": true}'
+            if failure == "replace":
+                raise OSError("injected replace failure")
+            replace(staged, destination)
+            if failure == "disk-readback":
+                startup.write_text("{}")
 
-        assert result.exit_code == 0
-
-    def test_incomplete_golden_config_fails_closed(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
-        golden_config = self._valid_golden_config()
-        del golden_config["FEATURE"]["bgp"]["state"]
-
-        with runner.isolated_filesystem():
-            self._write_json("init_cfg.json", self._valid_init_config())
-            self._write_json("golden_config.json", golden_config)
-
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False), \
-                    mock.patch.object(config, "config_file_yang_validation", return_value=True):
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["--check-only", "-b", "golden_config.json"]
-                )
-
-        assert result.exit_code != 0
-        assert "FEATURE.bgp.state" in result.output
-
-    def test_missing_hwsku_config_fails_closed(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
-        golden_config = self._valid_golden_config()
-        del golden_config["PORT"]
-
-        with runner.isolated_filesystem():
-            self._write_json("init_cfg.json", self._valid_init_config())
-            self._write_json("golden_config.json", golden_config)
-
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False), \
-                    mock.patch.object(config, "config_file_yang_validation", return_value=True):
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["--check-only", "-b", "golden_config.json"]
-                )
-
-        assert result.exit_code != 0
-        assert "HWSKU config: PORT" in result.output
-
-    def test_hard_dependency_failure_is_propagated(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
-        golden_config = self._valid_golden_config()
-        golden_config["AAA"] = {"authentication": {"login": "tacacs+"}}
-        golden_config["TACPLUS"] = {"global": {}}
-
-        with runner.isolated_filesystem():
-            self._write_json("init_cfg.json", self._valid_init_config())
-            self._write_json("golden_config.json", golden_config)
-
-            with mock.patch.object(config, "INIT_CFG_FILE", "init_cfg.json"), \
-                    mock.patch.object(config.multi_asic, "is_multi_asic", return_value=False), \
-                    mock.patch.object(config, "config_file_yang_validation", return_value=True):
-                result = runner.invoke(
-                    config.config.commands["load_golden_config"],
-                    ["--check-only", "-b", "golden_config.json"]
-                )
-
-        assert result.exit_code != 0
-        assert "Authentication with 'tacacs+' is not allowed" in result.output
-
-    def test_multi_asic_is_rejected(self, get_cmd_module):
-        (config, _) = get_cmd_module
-        runner = CliRunner()
-
-        with mock.patch.object(config.multi_asic, "is_multi_asic", return_value=True):
-            result = runner.invoke(
-                config.config.commands["load_golden_config"],
-                ["--check-only", "-b", "golden_config.json"]
-            )
-
-        assert result.exit_code != 0
-        assert "not supported on multi-ASIC platforms" in result.output
-
-    @classmethod
-    def teardown_class(cls):
-        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+        staged_replace = mock.Mock(side_effect=replace_and_check)
+        monkeypatch.setattr(os, "replace", staged_replace)
+        with pytest.raises(OSError if failure == "replace" else ValueError):
+            native.commit(selected, startup)
+        staged_replace.assert_called_once()
+        if failure == "replace":
+            assert startup.read_text() == '{"previous": true}'
+        assert set(startup.parent.iterdir()) == {selected, startup}
 
 
 class TestGoldenNativeHardwareAdmission:
     @pytest.fixture
     def hardware_case(self, get_cmd_module, tmp_path, monkeypatch):
         config, _ = get_cmd_module
-        golden = TestLoadGoldenConfig._valid_golden_config()
+        golden = TestGoldenAdmission._valid_golden_config()
         metadata = golden["DEVICE_METADATA"]["localhost"]
         platform_dir = tmp_path / metadata["platform"]
         sku_dir = platform_dir / metadata["hwsku"]
         sku_dir.mkdir(parents=True)
         platform_file = platform_dir / "platform.json"
         hwsku_file = sku_dir / "hwsku.json"
-        TestLoadGoldenConfig._write_json(platform_file, {
+        TestGoldenAdmission._write_json(platform_file, {
             "interfaces": {
                 "Ethernet0": {
                     "lanes": "0,1,2,3",
@@ -2215,7 +2289,7 @@ class TestGoldenNativeHardwareAdmission:
             },
             "asic_sensors": {"poll_interval": 10, "poll_admin_status": "enable"}
         })
-        TestLoadGoldenConfig._write_json(hwsku_file, {
+        TestGoldenAdmission._write_json(hwsku_file, {
             "interfaces": {"Ethernet0": {"default_brkout_mode": "4x25G", "role": "Ext"}}
         })
         golden["BREAKOUT_CFG"] = {"Ethernet0": {"brkout_mode": "1x100G"}}
@@ -2225,34 +2299,29 @@ class TestGoldenNativeHardwareAdmission:
             "ASIC_SENSORS_POLLER_STATUS": {"admin_status": "enable"}
         }
         init_file = tmp_path / "init_cfg.json"
-        TestLoadGoldenConfig._write_json(init_file, TestLoadGoldenConfig._valid_init_config())
+        TestGoldenAdmission._write_json(init_file, TestGoldenAdmission._valid_init_config())
         monkeypatch.setattr(config.device_info, "HOST_DEVICE_PATH", str(tmp_path))
-        monkeypatch.setattr(config.device_info, "get_platform", lambda **kwargs: metadata["platform"])
-        monkeypatch.setattr(config.device_info, "get_hostname", lambda: "sonic")
-        monkeypatch.setattr(config.device_info, "get_system_mac", lambda **kwargs: metadata["mac"])
+        monkeypatch.setattr(config.device_info, "get_platform", mock.Mock(return_value=metadata["platform"]))
+        monkeypatch.setattr(config.socket, "gethostname", lambda: "sonic")
+        monkeypatch.setattr(config.device_info, "get_system_mac", mock.Mock(return_value=metadata["mac"]))
         monkeypatch.setattr(config.multi_asic, "is_multi_asic", lambda: False)
         monkeypatch.setattr(config, "config_file_yang_validation", lambda filename: True)
-        monkeypatch.setattr(config, "INIT_CFG_FILE", str(init_file))
-        return config, golden, platform_file, hwsku_file
+        return init_file, golden, platform_file, hwsku_file
 
     @staticmethod
-    def _invoke(hardware_case, options=("--check-only",)):
-        config, golden, platform_file, _ = hardware_case
+    def _validate(hardware_case):
+        init_file, golden, platform_file, _ = hardware_case
         golden_file = platform_file.parent / "golden.json"
-        TestLoadGoldenConfig._write_json(golden_file, golden)
-        return CliRunner().invoke(
-            config.config.commands["load_golden_config"], [*options, "-b", str(golden_file)]
-        )
+        TestGoldenAdmission._write_json(golden_file, golden)
+        return native.validate(golden_file, init_file)
 
     @pytest.mark.parametrize("running_hwsku", ["Other-HWSKU", None])
     def test_supported_desired_sku_and_nondefault_breakout(self, hardware_case, running_hwsku):
-        config, golden, _, _ = hardware_case
+        _, golden, _, _ = hardware_case
         with mock.patch.object(config.device_info, "get_hwsku", return_value=running_hwsku) as live_sku, \
                 mock.patch.object(config.subprocess, "run", side_effect=AssertionError("No generic cfggen fallback")), \
-                mock.patch.object(config, "_invoke_golden_native_reload") as reload:
-            result = self._invoke(hardware_case)
-
-        assert result.exit_code == 0, result.output
+                mock.patch.object(config, "_reload_config") as reload:
+            self._validate(hardware_case)
         assert set(golden["PORT"]) == {"Ethernet0"}
         live_sku.assert_not_called()
         reload.assert_not_called()
@@ -2268,8 +2337,7 @@ class TestGoldenNativeHardwareAdmission:
             "Ethernet3": {"alias": "Eth3", "lanes": "3", "index": "0", "subport": "4",
                           "speed": "25000", "role": "Ext"}
         }
-        result = self._invoke(hardware_case)
-        assert result.exit_code == 0, result.output
+        self._validate(hardware_case)
 
     @pytest.mark.parametrize("mode,speed", [
         ("1x100G[40G]", "40000"),
@@ -2281,13 +2349,11 @@ class TestGoldenNativeHardwareAdmission:
         _, golden, _, _ = hardware_case
         golden["BREAKOUT_CFG"]["Ethernet0"]["brkout_mode"] = mode
         golden["PORT"]["Ethernet0"].update(alias="custom-alias", speed=speed)
-        result = self._invoke(hardware_case)
-        assert result.exit_code == 0, result.output
+        self._validate(hardware_case)
 
-    @pytest.mark.parametrize("options", [("--check-only",), ("-y",), ("--migrate-only", "-y")])
     @pytest.mark.parametrize("defect", ["stale-child", "unsupported-speed"])
-    def test_invalid_port_layout_fails_before_every_golden_operation(self, hardware_case, options, defect):
-        config, golden, _, _ = hardware_case
+    def test_invalid_port_layout_fails_admission(self, hardware_case, capsys, defect):
+        _, golden, _, _ = hardware_case
         if defect == "stale-child":
             golden["PORT"]["Ethernet1"] = dict(golden["PORT"]["Ethernet0"], lanes="1", subport="2")
             diagnostic = "Ethernet1"
@@ -2295,18 +2361,12 @@ class TestGoldenNativeHardwareAdmission:
             golden["PORT"]["Ethernet0"]["speed"] = "800000"
             diagnostic = "Ethernet0.speed"
 
-        with mock.patch.object(config, "_invoke_golden_native_reload") as reload, \
-                mock.patch.object(config, "migrate_db_to_lastest") as migrate:
-            result = self._invoke(hardware_case, options)
-
-        assert result.exit_code != 0
-        assert diagnostic in result.output, repr(result.exception)
-        reload.assert_not_called()
-        migrate.assert_not_called()
+        with admission_error(capsys, diagnostic):
+            self._validate(hardware_case)
 
     @pytest.mark.parametrize("ini_layout", [False, True])
-    def test_unknown_nonoverlapping_port_is_rejected(self, hardware_case, ini_layout):
-        config, golden, platform_file, hwsku_file = hardware_case
+    def test_unknown_nonoverlapping_port_is_rejected(self, hardware_case, capsys, monkeypatch, ini_layout):
+        init, golden, platform_file, hwsku_file = hardware_case
         if ini_layout:
             platform_file.unlink()
             hwsku_file.unlink()
@@ -2315,34 +2375,42 @@ class TestGoldenNativeHardwareAdmission:
                 "# name lanes alias index speed\nEthernet0 0,1,2,3 Eth0 0 100000\n"
             )
         golden["PORT"]["Ethernet4"] = dict(golden["PORT"]["Ethernet0"], lanes="4,5,6,7", index="1")
-        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
-            result = self._invoke(hardware_case, ("-y",))
-        assert result.exit_code != 0
-        assert "Ethernet4" in result.output, repr(result.exception)
-        reload.assert_not_called()
+        golden["DEVICE_METADATA"]["localhost"]["platform"] = "different-platform"
+        self._assert_prepare_reports(init, golden, capsys, monkeypatch,
+                                     "Golden PORT contains ports outside the selected HWSKU/breakout")
+
+    @staticmethod
+    def _assert_prepare_reports(init, golden, capsys, monkeypatch, reason):
+        source, work = init.with_name("golden.json"), init.with_name("private")
+        TestGoldenAdmission._write_json(source, golden)
+        work.mkdir(mode=0o700)
+        monkeypatch.setattr(sys, "argv", ["golden", "prepare", str(source), str(init), str(work)])
+        with mock.patch.object(config.log, "log_error") as boot_log:
+            assert native._main() == 1
+        message = f"Native configuration prepare failed ({reason})"
+        boot_log.assert_called_once_with(message)
+        captured = capsys.readouterr()
+        assert not captured.out and captured.err.strip() == message
 
     @pytest.mark.parametrize("speed", ["25000", "100000.0", True, []])
-    def test_unadvertised_or_malformed_breakout_speed_is_rejected(self, hardware_case, speed):
-        config, golden, _, _ = hardware_case
+    def test_unadvertised_or_malformed_breakout_speed_is_rejected(self, hardware_case, capsys, speed):
+        _, golden, _, _ = hardware_case
         golden["BREAKOUT_CFG"]["Ethernet0"]["brkout_mode"] = "1x100G[40G]"
         golden["PORT"]["Ethernet0"]["speed"] = speed
-        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
-            result = self._invoke(hardware_case, ("-y",))
-        assert result.exit_code != 0
-        assert "Ethernet0.speed" in result.output, repr(result.exception)
-        reload.assert_not_called()
+        with admission_error(capsys, "Ethernet0.speed"):
+            self._validate(hardware_case)
 
     @pytest.mark.parametrize("speeds,valid", [
         (("25000", "10000", "25000"), True),
         (("10000", "25000", "25000"), False),
         (("50000", "50000", "25000"), False),
     ])
-    def test_mixed_breakout_speed_choices_are_segment_specific(self, hardware_case, speeds, valid):
-        config, golden, platform_file, _ = hardware_case
+    def test_mixed_breakout_speed_choices_are_segment_specific(self, hardware_case, capsys, speeds, valid):
+        _, golden, platform_file, _ = hardware_case
         mode = "1x50G[25G](2)+2x25G[10G](2)"
         platform = json.loads(platform_file.read_text())
         platform["interfaces"]["Ethernet0"]["breakout_modes"][mode] = ["Eth0", "Eth2", "Eth3"]
-        TestLoadGoldenConfig._write_json(platform_file, platform)
+        TestGoldenAdmission._write_json(platform_file, platform)
         golden["BREAKOUT_CFG"]["Ethernet0"]["brkout_mode"] = mode
         golden["PORT"] = {
             "Ethernet0": {"alias": "Eth0", "lanes": "0,1", "index": "0", "subport": "1",
@@ -2352,15 +2420,8 @@ class TestGoldenNativeHardwareAdmission:
             "Ethernet3": {"alias": "Eth3", "lanes": "3", "index": "0", "subport": "4",
                           "speed": speeds[2], "role": "Ext"},
         }
-        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
-            result = self._invoke(hardware_case, ("-y",))
-        if valid:
-            assert result.exit_code == 0, result.output
-            reload.assert_called_once()
-        else:
-            assert result.exit_code != 0
-            assert ".speed" in result.output, repr(result.exception)
-            reload.assert_not_called()
+        with nullcontext() if valid else admission_error(capsys, ".speed"):
+            self._validate(hardware_case)
 
     def test_explicit_supported_sku_directory_link(self, hardware_case):
         _, _, platform_file, hwsku_file = hardware_case
@@ -2368,75 +2429,82 @@ class TestGoldenNativeHardwareAdmission:
         shared_sku = platform_file.parent / "shared-sku"
         sku_dir.rename(shared_sku)
         sku_dir.symlink_to(shared_sku, target_is_directory=True)
-        result = self._invoke(hardware_case)
-        assert result.exit_code == 0, result.output
+        self._validate(hardware_case)
 
     @pytest.mark.parametrize("field,value", [("lanes", [0, 1, 2, 3]), ("index", 0)])
-    def test_malformed_platform_port_reports_admission_error(self, hardware_case, field, value):
-        config, _, platform_file, _ = hardware_case
+    def test_malformed_platform_port_reports_admission_error(self, hardware_case, capsys, field, value):
+        _, _, platform_file, _ = hardware_case
         platform = json.loads(platform_file.read_text())
         platform["interfaces"]["Ethernet0"][field] = value
-        TestLoadGoldenConfig._write_json(platform_file, platform)
-        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
-            result = self._invoke(hardware_case, ("-y",))
-        assert result.exit_code != 0
-        reload.assert_not_called()
-        assert "Failed to validate HWSKU" in result.output, repr(result.exception)
+        TestGoldenAdmission._write_json(platform_file, platform)
+        with admission_error(capsys, "Failed to validate HWSKU"):
+            self._validate(hardware_case)
 
-    @pytest.mark.parametrize("field,value", [
-        ("lanes", "4,5,6,7"), ("index", "1"), ("subport", "1")
+    @pytest.mark.parametrize("table,field,value,reason", [
+        *[("PORT", field, value, f"Golden PORT.{field} does not match the selected HWSKU/breakout; check the port map")
+          for field, value in (("lanes", "4,5,6,7"), ("index", "1"), ("subport", "1"))],
+        ("PORT", "speed", "800000",
+         "Golden PORT.speed is not supported by the selected breakout; check the requested port speed"),
+        ("BREAKOUT_CFG", "brkout_mode", "8x100G",
+         "Cannot derive the requested breakout mode from the target port map; check BREAKOUT_CFG"),
     ])
-    def test_inconsistent_port_structure_fails_before_reload(self, hardware_case, field, value):
-        config, golden, _, _ = hardware_case
-        golden["PORT"]["Ethernet0"][field] = value
-        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
-            result = self._invoke(hardware_case, ("-y",))
-        assert result.exit_code != 0
-        assert "PORT.Ethernet0.{}".format(field) in result.output
-        reload.assert_not_called()
+    def test_incompatible_layout_reports_safe_prepare_reason(self, hardware_case, capsys, monkeypatch,
+                                                             table, field, value, reason):
+        init, golden, _, _ = hardware_case
+        golden[table]["Ethernet0"][field] = value
+        self._assert_prepare_reports(init, golden, capsys, monkeypatch, reason)
 
     @pytest.mark.parametrize("table,key,field", [
         ("PORT", "Ethernet0", "role"),
         ("PORT", "Ethernet0", "lanes"),
-        ("ASIC_SENSORS", "ASIC_SENSORS_POLLER_INTERVAL", "interval")
     ])
-    def test_target_image_fields_remain_required(self, hardware_case, table, key, field):
-        config, golden, _, _ = hardware_case
+    def test_target_image_fields_remain_required(self, hardware_case, capsys, table, key, field):
+        _, golden, _, _ = hardware_case
         del golden[table][key][field]
-        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
-            result = self._invoke(hardware_case, ("-y",))
-        assert result.exit_code != 0
-        assert "{}.{}.{}".format(table, key, field) in result.output
-        reload.assert_not_called()
+        with admission_error(capsys, f"{table}.{key}.{field}"):
+            self._validate(hardware_case)
+
+    @pytest.mark.parametrize("table,key,field", [
+        ("PORT", "Ethernet0", "alias"),
+        ("ASIC_SENSORS", "ASIC_SENSORS_POLLER_INTERVAL", "interval"),
+    ])
+    def test_fresh_alias_and_sensor_presence_follow_target_init(self, hardware_case, capsys, table, key, field):
+        init, golden, platform_file, _ = hardware_case
+        value = golden[table][key].pop(field)
+        if table == "ASIC_SENSORS":
+            del golden[table]
+        admitted = self._validate(hardware_case)
+        assert field not in admitted.get(table, {}).get(key, {})
+
+        with admission_error(capsys, f"HWSKU config: {table}"):
+            native._admit_snapshot(platform_file.parent / "golden.json", init, fresh=False, fill_mac=False)
+
+        TestGoldenAdmission._write_json(init, {table: {key: {field: value}}})
+        with admission_error(capsys, f"init config: {table}"):
+            self._validate(hardware_case)
 
     @pytest.mark.parametrize("breakout,diagnostic", [
         ({}, "missing: Ethernet0"),
         ({"Ethernet0": {}}, "brkout_mode"),
-        ({"Ethernet0": {"brkout_mode": "8x100G"}}, "Failed to validate HWSKU"),
-        ({"Ethernet0": {"brkout_mode": "1x100Ggarbage"}}, "Failed to validate HWSKU"),
-        ({"Ethernet0": {"brkout_mode": "1x100G[40G]garbage"}}, "Failed to validate HWSKU"),
-        ({"Ethernet0": {"brkout_mode": "1x50G(2)+2x25G(2)garbage"}}, "Failed to validate HWSKU"),
+        ({"Ethernet0": {"brkout_mode": "8x100G"}}, "Cannot derive the requested breakout mode"),
+        ({"Ethernet0": {"brkout_mode": "1x100Ggarbage"}}, "Invalid golden BREAKOUT_CFG brkout_mode"),
+        ({"Ethernet0": {"brkout_mode": "1x100G[40G]garbage"}}, "Invalid golden BREAKOUT_CFG brkout_mode"),
+        ({"Ethernet0": {"brkout_mode": "1x50G(2)+2x25G(2)garbage"}}, "Invalid golden BREAKOUT_CFG brkout_mode"),
         ({"Ethernet0": {"brkout_mode": "1x100G"}, "Ethernet4": {"brkout_mode": "1x100G"}},
          "unknown: Ethernet4")
     ])
-    def test_invalid_breakout_fails_before_reload(self, hardware_case, breakout, diagnostic):
-        config, golden, _, _ = hardware_case
+    def test_invalid_breakout_fails_before_reload(self, hardware_case, capsys, breakout, diagnostic):
+        _, golden, _, _ = hardware_case
         golden["BREAKOUT_CFG"] = breakout
-        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
-            result = self._invoke(hardware_case, ("-y",))
-        assert result.exit_code != 0
-        assert diagnostic in result.output
-        reload.assert_not_called()
+        with admission_error(capsys, diagnostic):
+            self._validate(hardware_case)
 
     @pytest.mark.parametrize("hwsku", ["Unavailable-SKU", "../Force10-S6000", "other/sku", "other\\sku", " sku "])
-    def test_unsupported_or_unsafe_sku_fails_before_reload(self, hardware_case, hwsku):
-        config, golden, _, _ = hardware_case
+    def test_unsupported_or_unsafe_sku_fails_before_reload(self, hardware_case, capsys, hwsku):
+        _, golden, _, _ = hardware_case
         golden["DEVICE_METADATA"]["localhost"]["hwsku"] = hwsku
-        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
-            result = self._invoke(hardware_case, ("-y",))
-        assert result.exit_code != 0
-        assert "HWSKU" in result.output or "hwsku path component" in result.output
-        reload.assert_not_called()
+        with admission_error(capsys, "HWSKU" if hwsku == "Unavailable-SKU" else "hwsku path component"):
+            self._validate(hardware_case)
 
     @pytest.mark.parametrize("source,contents", [
         ("platform", "{"),
@@ -2446,32 +2514,27 @@ class TestGoldenNativeHardwareAdmission:
         ("platform", '{"asic_sensors": {}}')
     ])
     def test_invalid_authoritative_json_does_not_fall_back_to_ini(self, hardware_case, source, contents):
-        config, golden, platform_file, hwsku_file = hardware_case
+        _, golden, platform_file, hwsku_file = hardware_case
         (hwsku_file.parent / "port_config.ini").write_text(
             "# name lanes alias index speed\nEthernet0 0,1,2,3 Eth0 0 100000\n"
         )
         golden.pop("BREAKOUT_CFG")
         (platform_file if source == "platform" else hwsku_file).write_text(contents)
-        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
-            result = self._invoke(hardware_case, ("-y",))
-        assert result.exit_code != 0
-        reload.assert_not_called()
+        with pytest.raises((click.ClickException, click.Abort)):
+            self._validate(hardware_case)
 
-    def test_broken_platform_link_does_not_fall_back_to_ini(self, hardware_case):
-        config, _, platform_file, hwsku_file = hardware_case
+    def test_broken_platform_link_does_not_fall_back_to_ini(self, hardware_case, capsys):
+        _, _, platform_file, hwsku_file = hardware_case
         platform_file.unlink()
         platform_file.symlink_to(platform_file.parent / "absent.json")
         (hwsku_file.parent / "port_config.ini").write_text("Ethernet0 0,1,2,3 Eth0 0\n")
-        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
-            result = self._invoke(hardware_case, ("-y",))
-        assert result.exit_code != 0
-        assert "platform config" in result.output
-        reload.assert_not_called()
+        with admission_error(capsys, "platform config"):
+            self._validate(hardware_case)
 
     @pytest.mark.parametrize("request_breakout", [False, True])
-    def test_explicit_ini_support_with_sensor_only_platform(self, hardware_case, request_breakout):
+    def test_explicit_ini_support_with_sensor_only_platform(self, hardware_case, capsys, request_breakout):
         _, golden, platform_file, hwsku_file = hardware_case
-        TestLoadGoldenConfig._write_json(platform_file, {
+        TestGoldenAdmission._write_json(platform_file, {
             "asic_sensors": {"poll_interval": 10, "poll_admin_status": "enable"}
         })
         hwsku_file.unlink()
@@ -2480,26 +2543,21 @@ class TestGoldenNativeHardwareAdmission:
         )
         if not request_breakout:
             golden.pop("BREAKOUT_CFG")
-        result = self._invoke(hardware_case)
-        if request_breakout:
-            assert result.exit_code != 0
-            assert "requires platform.json and hwsku.json" in result.output
+            self._validate(hardware_case)
         else:
-            assert result.exit_code == 0, result.output
+            with admission_error(capsys, "requires platform.json and hwsku.json"):
+                self._validate(hardware_case)
 
     @pytest.mark.parametrize("contents", [None, ""])
-    def test_missing_or_empty_explicit_ini_fails_before_reload(self, hardware_case, contents):
-        config, golden, platform_file, hwsku_file = hardware_case
+    def test_missing_or_empty_explicit_ini_fails_before_reload(self, hardware_case, capsys, contents):
+        _, golden, platform_file, hwsku_file = hardware_case
         platform_file.unlink()
         hwsku_file.unlink()
         golden.pop("BREAKOUT_CFG")
         if contents is not None:
             (hwsku_file.parent / "port_config.ini").write_text(contents)
-        with mock.patch.object(config, "_invoke_golden_native_reload") as reload:
-            result = self._invoke(hardware_case, ("-y",))
-        assert result.exit_code != 0
-        assert "Failed to validate HWSKU" in result.output
-        reload.assert_not_called()
+        with admission_error(capsys, "Failed to validate HWSKU"):
+            self._validate(hardware_case)
 
 
 class TestBMPConfig(object):
@@ -2896,7 +2954,9 @@ class TestLoadMinigraph(object):
     @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs', mock.MagicMock(return_value=("dummy_path", None)))
     @mock.patch('config.main.subprocess.check_call')
     def test_load_minigraph(self, mock_check_call, get_cmd_module, setup_single_broadcom_asic):
-        with mock.patch("utilities_common.cli.run_command", mock.MagicMock(side_effect=mock_run_command_side_effect)) as mock_run_command:
+        with mock.patch("utilities_common.cli.run_command",
+                        side_effect=mock_run_command_side_effect) as mock_run_command, \
+                mock.patch("config.main.log.log_warning") as warning:
             (config, show) = get_cmd_module
             runner = CliRunner()
             result = runner.invoke(config.config.commands["load_minigraph"], ["-y"])
@@ -2906,6 +2966,9 @@ class TestLoadMinigraph(object):
             assert result.exit_code == 0
             assert "\n".join([line.rstrip() for line in result.output.split('\n')]) == \
                 (load_minigraph_command_output.format(config.SYSTEM_RELOAD_LOCK))
+            warning.assert_any_call(
+                "'load_minigraph' is deprecated; use native provisioning for complete golden configuration"
+            )
             # Verify "systemctl reset-failed" is called for services under sonic.target
             mock_run_command.assert_any_call(['systemctl', 'reset-failed', 'swss'])
             mock_run_command.assert_any_call(['systemctl', 'reset-failed', 'pmon'])

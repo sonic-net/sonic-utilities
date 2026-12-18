@@ -772,8 +772,10 @@ def run_command(command, display_cmd=False, ignore_error=False, return_cmd=False
     # both SONiC interface name and alias name for all interfaces.
     # IP route table cannot be handled in function run_command_in_alias_mode since it is in JSON format
     # with a list for next hops
-    if (get_interface_naming_mode() == "alias" and not command_str.startswith("intfutil") and not re.search(
-            "show ip|ipv6 route", command_str)):
+    ctx = click.get_current_context(silent=True)
+    # Alias formatting reads PORT from CONFIG_DB, which may be uninitialized during recovery.
+    if (get_interface_naming_mode() == "alias" and not (ctx and ctx.meta.get('raw_command_output'))
+            and not command_str.startswith("intfutil") and not re.search("show ip|ipv6 route", command_str)):
         return run_command_in_alias_mode(command, shell=shell)
 
     proc = subprocess.Popen(command, shell=shell, text=True, stdout=subprocess.PIPE)
