@@ -2,7 +2,7 @@
 #
 # Generate Sysdump
 # creates a snapshot of system state for debugging later.
-#
+# 
 
 set -u
 
