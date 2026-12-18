@@ -169,7 +169,9 @@ class PatchApplier:
             if not is_valid:
                 raise ValueError(f"Given patch will produce invalid config. Error: {error}")
             self.logger.log_notice(f"{scope}: converting patch to JsonChange.")
-            changes = [JsonChange(jsonpatch.JsonPatch([element])) for element in patch]
+            # One change: ChangeApplier drops empty tables from the config it returns, so a later
+            # change could not add a key to a table created by an earlier "add /TABLE {}".
+            changes = [JsonChange(jsonpatch.JsonPatch(list(patch)))]
 
         changes_len = len(changes)
         self.logger.log_notice(f"The {scope} patch was converted into {changes_len} " \

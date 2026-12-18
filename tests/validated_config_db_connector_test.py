@@ -190,3 +190,11 @@ class TestValidatedConfigDBConnectorYangValidation(TestCase):
         assert result.exit_code != 0, result.output
         assert 'Given patch will produce invalid config' in result.output
         assert 'MCLAG_DOMAIN' not in config_db.data
+
+    def test_cli_new_entry_in_new_table_is_applied(self):
+        # The patch is add /MCLAG_DOMAIN {}, add /MCLAG_DOMAIN/100 {}, add /MCLAG_DOMAIN/100 {...}.
+        result, config_db = self.run_mclag_add(['100', '12.1.1.1', '12.1.1.2', 'PortChannel0001'],
+                                               with_domain=False)
+
+        assert result.exit_code == 0, result.output
+        assert config_db.data['MCLAG_DOMAIN'] == {'100': MCLAG_DOMAIN_1}
