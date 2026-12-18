@@ -2,19 +2,22 @@
 
 import os
 import argparse
+import copy
 import json
 import sys
 import traceback
 import re
 
-from sonic_py_common import device_info, logger
+from sonic_py_common import device_info, logger, multi_asic
 from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector, SonicDBConfig
 from minigraph import parse_xml
+from utilities_common.constants import CONFIG_DB_SCHEMA_VERSION, MigrationSource
 from utilities_common.helper import update_config
 
 INIT_CFG_FILE = '/etc/sonic/init_cfg.json'
 MINIGRAPH_FILE = '/etc/sonic/minigraph.xml'
 GOLDEN_CFG_FILE = '/etc/sonic/golden_config_db.json'
+GOLDEN_NATIVE_MARKER = '/etc/sonic/golden_config_native_enabled'
 
 # mock the redis for unit test purposes #
 try:
@@ -39,7 +42,8 @@ log = logger.Logger(SYSLOG_IDENTIFIER)
 
 
 class DBMigrator():
-    def __init__(self, namespace, socket=None):
+    def __init__(self, namespace, socket=None, config_source=MigrationSource.AUTO,
+                 config_source_file=None, init_config_file=None):
         """
         Version string format (202305 and above):
             version_<branch>_<build>
@@ -58,16 +62,37 @@ class DBMigrator():
                      none-zero values.
               build: sequentially increase within a minor version domain.
         """
-        self.CURRENT_VERSION = 'version_202605_01'
+        self.CURRENT_VERSION = CONFIG_DB_SCHEMA_VERSION
 
         self.TABLE_NAME      = 'VERSIONS'
         self.TABLE_KEY       = 'DATABASE'
         self.TABLE_FIELD     = 'VERSION'
 
-        self.platform = device_info.get_platform_info().get('platform')
+        try:
+            config_source = MigrationSource(config_source)
+        except ValueError as exc:
+            raise ValueError("Unsupported config source '{}'".format(config_source)) from exc
 
-        # Generate config_src_data from minigraph and golden config
-        self.generate_config_src(namespace)
+        golden_native = os.path.exists(GOLDEN_NATIVE_MARKER)
+        if golden_native and config_source == MigrationSource.AUTO:
+            config_source = MigrationSource.CONFIG_DB
+        if golden_native or config_source in (MigrationSource.GOLDEN, MigrationSource.CONFIG_DB):
+            if namespace not in (None, DEFAULT_NAMESPACE) or multi_asic.is_multi_asic():
+                raise RuntimeError("Golden-native migration is supported only on single-ASIC devices")
+        if config_source == MigrationSource.CONFIG_DB and config_source_file is not None:
+            raise ValueError("The config-db source uses loaded CONFIG_DB, not a source file")
+
+        self.config_source = config_source
+        self.config_source_file = config_source_file or GOLDEN_CFG_FILE
+        self.init_config_file = init_config_file or INIT_CFG_FILE
+        if self.config_source in (MigrationSource.GOLDEN, MigrationSource.CONFIG_DB):
+            self.platform = device_info.get_platform(config_db=None)
+        else:
+            self.platform = device_info.get_platform_info().get('platform')
+
+        # File-based admission must still fail before connecting to CONFIG_DB.
+        if self.config_source != MigrationSource.CONFIG_DB:
+            self.generate_config_src(namespace)
 
         db_kwargs = {'use_unix_socket_path': True, 'authenticate': True}
         if socket:
@@ -78,6 +103,9 @@ class DBMigrator():
         else:
             self.configDB = ConfigDBConnector(namespace=namespace, **db_kwargs)
         self.configDB.db_connect('CONFIG_DB')
+
+        if self.config_source == MigrationSource.CONFIG_DB:
+            self.generate_config_src(namespace)
 
         if namespace is None:
             self.appDB = ConfigDBConnector(**db_kwargs)
@@ -106,53 +134,91 @@ class DBMigrator():
             from mellanox_buffer_migrator import MellanoxBufferMigrator
             self.mellanox_buffer_migrator = MellanoxBufferMigrator(self.configDB, self.appDB, self.stateDB)
 
-    def generate_config_src(self, ns):
-        '''
-        Generate config_src_data from minigraph and golden config
-        This method uses golden_config_data and minigraph_data as local variables,
-        which means they are not accessible or modifiable from outside this method.
-        This way, this method ensures that these variables are not changed unintentionally.
-        Args:
-            ns: namespace
-        Returns:
-        '''
-        # load config data from golden_config_db.json
-        golden_config_data = None
+    def _load_golden_config(self, ns, required):
+        """Read gold for the selected namespace; reject missing or malformed required input."""
+        if not os.path.isfile(self.config_source_file):
+            if required:
+                raise RuntimeError(
+                    "Required golden config file '{}' does not exist".format(
+                        self.config_source_file
+                    )
+                )
+            return None
+
         try:
-            if os.path.isfile(GOLDEN_CFG_FILE):
-                with open(GOLDEN_CFG_FILE) as f:
-                    golden_data = json.load(f)
-                    if ns is None:
-                        golden_config_data = golden_data
-                    else:
-                        if ns == DEFAULT_NAMESPACE:
-                            config_namespace = "localhost"
-                        else:
-                            config_namespace = ns
-                        golden_config_data = golden_data.get(config_namespace, None)
+            with open(self.config_source_file) as f:
+                golden_data = json.load(f)
+
+            if not isinstance(golden_data, dict):
+                raise ValueError("top-level value must be a JSON object")
+
+            if required:
+                if not golden_data:
+                    raise ValueError("golden configuration must be a non-empty JSON object")
+                for table, entries in golden_data.items():
+                    if not isinstance(entries, dict):
+                        raise ValueError("table '{}' must contain a JSON object".format(table))
+                    for key, fields in entries.items():
+                        if not isinstance(fields, dict):
+                            raise ValueError("entry '{}.{}' must contain a JSON object".format(table, key))
+
+            if ns is None or (required and ns == DEFAULT_NAMESPACE):
+                return golden_data
+
+            config_namespace = "localhost" if ns == DEFAULT_NAMESPACE else ns
+            golden_config_data = golden_data.get(config_namespace)
+            if golden_config_data is not None and not isinstance(golden_config_data, dict):
+                raise ValueError(
+                    "namespace '{}' must contain a JSON object".format(config_namespace)
+                )
+            if required and golden_config_data is None:
+                raise ValueError(
+                    "namespace '{}' is missing".format(config_namespace)
+                )
+            return golden_config_data
         except Exception as e:
-            log.log_error('Caught exception while trying to load golden config: ' + str(e))
-            pass
-        # load config data from minigraph to get the default/hardcoded values from minigraph.py
+            message = "Failed to load golden config '{}': {}".format(
+                self.config_source_file, str(e)
+            )
+            if required:
+                raise RuntimeError(message) from e
+            log.log_error(message)
+            return None
+
+    def generate_config_src(self, ns):
+        """Select migration data for namespace ns without modifying the input.
+
+        Native modes use the selected golden snapshot or a copy of the loaded DB.
+        Only legacy auto overlays gold on minigraph, reusing the parser's defaults.
+        """
+        if self.config_source == MigrationSource.CONFIG_DB:
+            # Keep tuple keys and detach nested values before migration writes.
+            self.config_src_data = copy.deepcopy(self.configDB.get_config())
+            return
+
+        golden_config_data = self._load_golden_config(
+            ns, required=self.config_source == MigrationSource.GOLDEN
+        )
+
+        if self.config_source == MigrationSource.GOLDEN:
+            self.config_src_data = golden_config_data
+            return
+
+        # Load minigraph defaults only for the legacy automatic source mode.
         minigraph_data = None
         try:
             if os.path.isfile(MINIGRAPH_FILE):
                 minigraph_data = parse_xml(MINIGRAPH_FILE, platform=self.platform)
         except Exception as e:
             log.log_error('Caught exception while trying to parse minigraph: ' + str(e))
-            pass
-        # When both golden config and minigraph exists, override minigraph config with golden config
-        # config_src_data is the source of truth for config data
-        # this is to avoid duplicating the hardcoded these values in db_migrator
+
+        # In automatic mode, golden configuration overrides minigraph defaults.
         self.config_src_data = None
         if minigraph_data:
-            # Shallow copy for better performance
             self.config_src_data = minigraph_data
             if golden_config_data:
-                # Shallow copy for better performance
                 self.config_src_data = update_config(minigraph_data, golden_config_data, False)
         elif golden_config_data:
-            # Shallow copy for better performance
             self.config_src_data = golden_config_data
 
     def migrate_pfc_wd_table(self):
@@ -651,7 +717,8 @@ class DBMigrator():
             log.log_notice('Migrate TELEMETRY|certs to GNMI|certs')
             self.configDB.set_entry('GNMI', 'certs', telemetry['certs'])
         self.configDB.delete_table('TELEMETRY')
-        if self.configDB.get_entry('FEATURE', 'telemetry'):
+        if (self.configDB.get_entry('FEATURE', 'telemetry') or
+                (self.config_source != MigrationSource.AUTO and 'telemetry' in self.configDB.get_keys('FEATURE'))):
             log.log_notice('Remove FEATURE|telemetry')
             self.configDB.set_entry('FEATURE', 'telemetry', None)
 
@@ -673,8 +740,9 @@ class DBMigrator():
         log.log_notice('Migrate DEVICE_METADATA missing configuration')
         metadata = self.configDB.get_entry('DEVICE_METADATA', 'localhost')
         device_metadata_data = self.config_src_data["DEVICE_METADATA"]["localhost"]
-        if 'synchronous_mode' not in metadata:
-            metadata['synchronous_mode'] = device_metadata_data.get("synchronous_mode")
+        synchronous_mode = device_metadata_data.get("synchronous_mode")
+        if 'synchronous_mode' not in metadata and synchronous_mode is not None:
+            metadata['synchronous_mode'] = synchronous_mode
             self.configDB.set_entry('DEVICE_METADATA', 'localhost', metadata)
 
     def migrate_ipinip_tunnel(self):
@@ -730,7 +798,7 @@ class DBMigrator():
     def migrate_dns_nameserver(self):
         """
         Handle DNS_NAMESERVER table migration. Migrations handled:
-        If there's no DNS_NAMESERVER in config_DB, load DNS_NAMESERVER from minigraph
+        If CONFIG_DB has no DNS_NAMESERVER, load it from the selected config source.
         """
         if not self.config_src_data or 'DNS_NAMESERVER' not in self.config_src_data:
             return
@@ -745,7 +813,7 @@ class DBMigrator():
             return
         device_metadata_old = self.configDB.get_entry('DEVICE_METADATA', 'localhost')
         device_metadata_new = self.config_src_data['DEVICE_METADATA']['localhost']
-        # overwrite the routing-config-mode as per minigraph parser
+        # Overwrite routing-config-mode using the selected config source.
         # Criteria for update:
         # if config mode is missing in base OS or if base and target modes are not same
         #  Eg. in 201811 mode is "unified", and in newer branches mode is "separated"
@@ -864,7 +932,7 @@ class DBMigrator():
         if not global_old:
             global_new = tacplus_new.get("global")
             self.configDB.set_entry("TACPLUS", "global", global_new)
-            log.log_info('Migrate TACPLUS global: {}'.format(global_new))
+            log.log_info('Migrate TACPLUS global configuration')
 
     def migrate_aaa(self):
         if not self.config_src_data or 'AAA' not in self.config_src_data:
@@ -1446,6 +1514,15 @@ class DBMigrator():
 
         return 'version_unknown'
 
+    @classmethod
+    def require_native_version(cls, entry):
+        """Return the source version only if this image has its historical migration handler."""
+        version = entry.get('VERSION') if isinstance(entry, dict) else None
+        if (not isinstance(version, str) or not version.startswith('version_') or version == 'version_unknown'
+                or not callable(getattr(cls, version, None))):
+            raise ValueError("Native migration requires a recognized VERSIONS.DATABASE.VERSION")
+        return version
+
     def set_version(self, version=None):
         if not version:
             version = self.CURRENT_VERSION
@@ -1453,27 +1530,99 @@ class DBMigrator():
         entry = { self.TABLE_FIELD : version }
         self.configDB.set_entry(self.TABLE_NAME, self.TABLE_KEY, entry)
 
-    def common_migration_ops(self):
+    def _load_init_config(self):
+        """Read and validate the init table and entry shapes before migration writes."""
         try:
-            with open(INIT_CFG_FILE) as f:
+            with open(self.init_config_file) as f:
                 init_db = json.load(f)
         except Exception as e:
             raise Exception(str(e))
 
+        if not isinstance(init_db, dict):
+            raise ValueError("Init configuration must be a JSON object")
+        if not init_db and self.config_source != MigrationSource.AUTO:
+            raise ValueError("Init configuration must be a non-empty JSON object")
+        for table, entries in init_db.items():
+            if not isinstance(entries, dict):
+                raise ValueError("Init configuration table '{}' must be a JSON object".format(table))
+            for key, fields in entries.items():
+                if not isinstance(fields, dict):
+                    raise ValueError("Init configuration entry '{}.{}' must be a JSON object".format(table, key))
+        return init_db
+
+    def _load_migration_defaults(self):
+        """Use init's required paths but gold's values when migrating from gold."""
+        init_db = self._load_init_config()
+        if self.config_source != MigrationSource.GOLDEN:
+            return init_db
+
+        if not isinstance(self.config_src_data, dict) or not self.config_src_data:
+            raise ValueError("Golden configuration must be a non-empty object")
+
+        defaults = {}
+        for table, entries in init_db.items():
+            if table == self.TABLE_NAME:
+                # Only the restored DB can establish the source version. The
+                # historical chain, not init or reference defaults, advances it.
+                continue
+            golden_table = self.config_src_data.get(table)
+            if not isinstance(golden_table, dict):
+                raise ValueError("Golden configuration must cover required init table '{}'".format(table))
+            defaults[table] = {}
+            for key, fields in entries.items():
+                golden_fields = golden_table.get(key)
+                if not isinstance(golden_fields, dict):
+                    raise ValueError("Golden configuration must cover required init entry '{}.{}'".format(table, key))
+                missing_fields = set(fields) - set(golden_fields)
+                if missing_fields:
+                    raise ValueError("Golden configuration is missing required init fields: {}".format(
+                        ', '.join('{}.{}.{}'.format(table, key, field) for field in sorted(missing_fields))
+                    ))
+                defaults[table][key] = {
+                    field: copy.deepcopy(golden_fields[field]) for field in fields
+                }
+        return defaults
+
+    def _merge_required_defaults(self, init_db):
+        """Fill missing CONFIG_DB fields from the supplied defaults, keeping existing values."""
+        defaults_source = 'golden config' if self.config_source == MigrationSource.GOLDEN else 'INIT_CFG'
         for init_cfg_table, table_val in init_db.items():
-            log.log_info("Migrating table {} from INIT_CFG to config_db".format(init_cfg_table))
+            log.log_info("Migrating table {} from {} to config_db".format(init_cfg_table, defaults_source))
+            existing_keys = None
             for key in table_val:
                 curr_cfg = self.configDB.get_entry(init_cfg_table, key)
                 init_cfg = table_val[key]
 
-                # Override init config with current config.
-                # This will leave new fields from init_config
-                # in new_config, but not override existing configuration.
+                # Existing CONFIG_DB fields take precedence over required defaults.
                 new_cfg = {**init_cfg, **curr_cfg}
-                self.configDB.set_entry(init_cfg_table, key, new_cfg)
+                if new_cfg != curr_cfg or self.config_source == MigrationSource.AUTO:
+                    self.configDB.set_entry(init_cfg_table, key, new_cfg)
+                elif not new_cfg:
+                    # get_entry returns {} for both an empty row and an absent row.
+                    if existing_keys is None:
+                        existing_keys = set(self.configDB.get_keys(init_cfg_table))
+                    if ConfigDBConnector.deserialize_key(key) not in existing_keys:
+                        self.configDB.mod_entry(init_cfg_table, key, {})
 
+    def common_migration_ops(self, init_db=None, *, defer_defaults=False):
+        if init_db is None:
+            init_db = self._load_migration_defaults()
+        has_telemetry = 'telemetry' in init_db.get('FEATURE', {})
+        if self.config_source != MigrationSource.AUTO:
+            # Convert operator state before defaults could mask TLS/auth fields.
+            # Fresh admission excludes both stale inputs on a GNMI-only image.
+            if not has_telemetry and (self.configDB.get_table('TELEMETRY') or
+                                      'telemetry' in self.configDB.get_keys('FEATURE')):
+                self.migrate_telemetry_to_gnmi()
+            if not defer_defaults:
+                self._merge_required_defaults(init_db)
+            if self.asic_type != "mellanox":
+                self.migrate_copp_table()
+            return
+
+        self._merge_required_defaults(init_db)
         # init_cfg.json lists FEATURE|telemetry only on images that still ship the telemetry container
-        if 'telemetry' not in init_db.get('FEATURE', {}):
+        if not has_telemetry:
             self.migrate_telemetry_to_gnmi()
 
         # Avoiding copp table migration is platform specific at the moment as I understood this might cause issues for some
@@ -1489,14 +1638,31 @@ class DBMigrator():
 
         # Updating edgezone aggregator cable length config for T0 devices
         self.update_edgezone_aggregator_config()
-        # update FRR config mode based on minigraph parser on target image
+        # Update FRR config mode based on the selected source on the target image.
         self.migrate_routing_config_mode()
 
         self.migrate_tacplus()
         self.migrate_aaa()
 
-    def migrate(self):
-        version = self.get_version()
+    def migrate_restored(self):
+        """Migrate restored CONFIG_DB in place without filling gaps from init defaults."""
+        if self.config_source != MigrationSource.CONFIG_DB:
+            raise ValueError("Restored migration requires the loaded CONFIG_DB")
+        self.migrate(defer_defaults=True)
+
+    def migrate(self, *, defer_defaults=False):
+        if self.config_source == MigrationSource.CONFIG_DB and (
+                not isinstance(self.config_src_data, dict) or not self.config_src_data):
+            raise ValueError("Selected CONFIG_DB must be a non-empty object")
+        init_db = self._load_migration_defaults()
+        if self.config_source == MigrationSource.AUTO:
+            version = self.get_version()
+        else:
+            version = self.require_native_version(self.configDB.get_entry(self.TABLE_NAME, self.TABLE_KEY))
+            if self.config_source == MigrationSource.GOLDEN:
+                # The reference supplies only required missing target fields. Run
+                # historical schema transitions against the restored state itself.
+                self.config_src_data = copy.deepcopy(self.configDB.get_config())
         log.log_info('Upgrading from version ' + version)
         while version:
             next_version = getattr(self, version)()
@@ -1504,7 +1670,7 @@ class DBMigrator():
                 raise Exception('Version migrate from %s stuck in same version' % version)
             version = next_version
         # Perform common migration ops
-        self.common_migration_ops()
+        self.common_migration_ops(init_db, defer_defaults=defer_defaults)
 
 def main():
     try:
@@ -1512,10 +1678,10 @@ def main():
 
         parser.add_argument('-o',
                             dest='operation',
-                            metavar='operation (migrate, set_version, get_version)',
+                            metavar='operation',
                             type = str,
                             required = False,
-                            choices=['migrate', 'set_version', 'get_version'],
+                            choices=['migrate', 'migrate_restored', 'set_version', 'get_version', 'validate_version'],
                             help = 'operation to perform [default: get_version]',
                             default='get_version')
         parser.add_argument('-s',
@@ -1532,10 +1698,42 @@ def main():
                         required = False,
                         help = 'The asic namespace whose DB instance we need to connect',
                         default = None )
+        parser.add_argument('--config-source',
+                            dest='config_source',
+                            type=str,
+                            required=False,
+                            choices=tuple(MigrationSource),
+                            help='configuration source used by migrations [default: auto]',
+                            default=MigrationSource.AUTO)
+        parser.add_argument('--config-source-file',
+                            dest='config_source_file',
+                            type=str,
+                            required=False,
+                            help='golden config source, or selected CONFIG_DB snapshot for validate_version',
+                            default=None)
+        parser.add_argument('--init-config-file',
+                            dest='init_config_file',
+                            type=str,
+                            required=False,
+                            help='init config file used by common migration operations',
+                            default=None)
         args = parser.parse_args()
         operation = args.operation
         socket_path = args.socket
         namespace = args.namespace
+        config_source = getattr(args, 'config_source', MigrationSource.AUTO)
+        config_source_file = getattr(args, 'config_source_file', None)
+        init_config_file = getattr(args, 'init_config_file', None)
+
+        if operation == 'validate_version':
+            if not config_source_file:
+                parser.error('validate_version requires --config-source-file')
+            # File admission must not connect to, or get the version from, the database being replaced.
+            with open(config_source_file) as snapshot:
+                config = json.load(snapshot)
+            versions = config.get('VERSIONS') if isinstance(config, dict) else None
+            DBMigrator.require_native_version(versions.get('DATABASE') if isinstance(versions, dict) else None)
+            return
 
         # Can't load global config base on the result of is_multi_asic(), because on multi-asic device, when db_migrate.py
         # run on the local database, ASIC instance will have not created the /var/run/redis0/sonic-db/database-config.json
@@ -1547,9 +1745,20 @@ def main():
                 SonicDBConfig.initialize()
 
         if socket_path:
-            dbmgtr = DBMigrator(namespace, socket=socket_path)
+            dbmgtr = DBMigrator(
+                namespace,
+                socket=socket_path,
+                config_source=config_source,
+                config_source_file=config_source_file,
+                init_config_file=init_config_file
+            )
         else:
-            dbmgtr = DBMigrator(namespace)
+            dbmgtr = DBMigrator(
+                namespace,
+                config_source=config_source,
+                config_source_file=config_source_file,
+                init_config_file=init_config_file
+            )
 
         result = getattr(dbmgtr, operation)()
         if result:
