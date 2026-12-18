@@ -161,9 +161,37 @@ class TestPatchApplier(unittest.TestCase):
                             rewrite_emptying_tables=True)
 
         patch_applier.patchsorter.sort.assert_not_called()
+        patch_applier.config_wrapper.validate_config_db_config.assert_called_once_with({})
         applied = [c[0][1] for c in patch_applier.changeapplier.apply.call_args_list]
         self.assertEqual(1, len(applied))
         self.assertEqual([{"op": "remove", "path": "/VLAN"}], [dict(op) for op in applied[0].patch])
+
+    def test_apply__without_sort__invalid_target_config__fails_before_write(self):
+        # Without sorting, StrictPatchSorter does not run, so PatchApplier must validate the target itself.
+        old_config = {"PORT": {"Ethernet0": {"speed": "100000"}}}
+        ops = [{"op": "replace", "path": "/PORT/Ethernet0/speed", "value": "bad"}]
+        target = {"PORT": {"Ethernet0": {"speed": "bad"}}}
+        patch_applier, _ = self.__create_emptying_patch_applier(old_config, ops, target, target)
+        patch_applier.config_wrapper.validate_config_db_config.return_value = (False, "invalid speed")
+
+        with self.assertRaisesRegex(ValueError, "Given patch will produce invalid config. Error: invalid speed"):
+            patch_applier.apply(jsonpatch.JsonPatch(ops), sort=False)
+
+        patch_applier.config_wrapper.validate_config_db_config.assert_called_once_with(target)
+        patch_applier.patchsorter.sort.assert_not_called()
+        patch_applier.changeapplier.apply.assert_not_called()
+
+    def test_apply__without_sort__table_without_yang__fails_before_write(self):
+        old_config = {}
+        ops = [{"op": "add", "path": "/NO_YANG_TABLE", "value": {"key": {"field": "value"}}}]
+        target = {"NO_YANG_TABLE": {"key": {"field": "value"}}}
+        patch_applier, _ = self.__create_emptying_patch_applier(old_config, ops, target, target)
+        patch_applier.patch_wrapper.validate_config_db_patch_has_yang_models.return_value = False
+
+        with self.assertRaisesRegex(ValueError, "changes to tables without YANG models"):
+            patch_applier.apply(jsonpatch.JsonPatch(ops), sort=False)
+
+        patch_applier.changeapplier.apply.assert_not_called()
 
     def test_apply__emptying_rewrite_sort_rejects_invalid_target__fails_before_write(self):
         old_config = {
@@ -272,6 +300,7 @@ class TestPatchApplier(unittest.TestCase):
                                         target_after_rewrite, sorted_ops=None):
         config_wrapper = Mock()
         config_wrapper.get_config_db_as_json.side_effect = [old_config, target_after_rewrite]
+        config_wrapper.validate_config_db_config.return_value = (True, None)
         config_wrapper.get_empty_tables.side_effect = lambda cfg: [
             table for table, value in cfg.items() if value == {}]
 

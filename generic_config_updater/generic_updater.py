@@ -159,6 +159,15 @@ class PatchApplier:
             self.logger.log_notice(f"{scope}: sorting patch updates.")
             changes = self.patchsorter.sort(patch, trace_io=trace_io)
         else:
+            # StrictPatchSorter.sort() is the only YANG check of the target config,
+            # so run the same checks here when sorting is skipped.
+            self.logger.log_notice(f"{scope}: validating patch is not making changes to tables without YANG models.")
+            if not self.patch_wrapper.validate_config_db_patch_has_yang_models(patch):
+                raise ValueError("Given patch is not valid because it has changes to tables without YANG models")
+            self.logger.log_notice(f"{scope}: validating target config according to YANG models.")
+            is_valid, error = self.config_wrapper.validate_config_db_config(target_config)
+            if not is_valid:
+                raise ValueError(f"Given patch will produce invalid config. Error: {error}")
             self.logger.log_notice(f"{scope}: converting patch to JsonChange.")
             changes = [JsonChange(jsonpatch.JsonPatch([element])) for element in patch]
 
