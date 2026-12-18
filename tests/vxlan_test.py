@@ -147,6 +147,62 @@ Total count : 1
 
 """
 
+vxlan_input_path = os.path.join(test_path, "vxlan_input")
+
+show_vxlan_remotevni_ipv4_exact_output = """\
++---------+--------------+-------+
+| VLAN    | RemoteVTEP   |   VNI |
++=========+==============+=======+
+| Vlan100 | 10.0.0.1     |   100 |
++---------+--------------+-------+
+Total count : 1
+
+"""
+
+show_vxlan_remotevni_ipv6_output = """\
++---------+--------------+-------+
+| VLAN    | RemoteVTEP   |   VNI |
++=========+==============+=======+
+| Vlan200 | 2001:db8::1  |   200 |
++---------+--------------+-------+
+Total count : 1
+
+"""
+
+show_vxlan_remotevni_all_ipv6_output = """\
++---------+--------------+-------+
+| VLAN    | RemoteVTEP   |   VNI |
++=========+==============+=======+
+| Vlan100 | 10.0.0.1     |   100 |
++---------+--------------+-------+
+| Vlan100 | 10.0.0.10    |   100 |
++---------+--------------+-------+
+| Vlan100 | 10.0.0.100   |   100 |
++---------+--------------+-------+
+| Vlan200 | 2001:db8::1  |   200 |
++---------+--------------+-------+
+| Vlan200 | 2001:db8::10 |   200 |
++---------+--------------+-------+
+Total count : 5
+
+"""
+
+show_vxlan_interface_ipv6_output = """\
+VTEP Information:
+
+\tVTEP Name : vtep1, SIP  : 2001:db8::100
+\tNVO Name  : nvo1,  VTEP : vtep1
+\tSource interface  : Loopback1
+"""
+
+show_vxlan_interface_no_src_ip_output = """\
+VTEP Information:
+
+\tVTEP Name : vtep1, SIP  : 1.1.1.1
+\tVTEP Name : vtep2
+\tNVO Name  : nvo1,  VTEP : vtep1
+"""
+
 class TestVxlan(object):
     @classmethod
     def setup_class(cls):
@@ -433,6 +489,58 @@ class TestVxlan(object):
         print(result.output)
         assert result.exit_code == 0
         assert result.output == show_vxlan_remotevni_specific_cnt_output
+
+    def _invoke_remotevni(self, args):
+        dbconnector.dedicated_dbs['APPL_DB'] = os.path.join(vxlan_input_path, 'appl_db')
+        try:
+            return CliRunner().invoke(show.cli.commands["vxlan"].commands["remotevni"], args)
+        finally:
+            dbconnector.dedicated_dbs = {}
+
+    def test_show_vxlan_remotevni_exact_vtep_match(self):
+        result = self._invoke_remotevni(["10.0.0.1"])
+        print(result.output)
+        assert result.exit_code == 0
+        assert result.output == show_vxlan_remotevni_ipv4_exact_output
+
+        result = self._invoke_remotevni(["10.0.0.1", "count"])
+        assert result.exit_code == 0
+        assert result.output == "Total count : 1\n\n"
+
+    def test_show_vxlan_remotevni_ipv6_vtep(self):
+        result = self._invoke_remotevni(["2001:db8::1"])
+        print(result.output)
+        assert result.exit_code == 0
+        assert result.output == show_vxlan_remotevni_ipv6_output
+
+        result = self._invoke_remotevni(["2001:db8::1", "count"])
+        assert result.exit_code == 0
+        assert result.output == "Total count : 1\n\n"
+
+        result = self._invoke_remotevni(["all"])
+        print(result.output)
+        assert result.exit_code == 0
+        assert result.output == show_vxlan_remotevni_all_ipv6_output
+
+    def test_show_vxlan_interface_ipv6_source_interface(self):
+        db = Db()
+        db.cfgdb.set_entry('VXLAN_TUNNEL', 'vtep1', {'src_ip': '2001:db8::100'})
+        db.cfgdb.set_entry('LOOPBACK_INTERFACE', 'Loopback0|10.1.0.32/32', {'NULL': 'NULL'})
+        db.cfgdb.set_entry('LOOPBACK_INTERFACE', 'Loopback1|2001:db8::100/128', {'NULL': 'NULL'})
+        with patch('show.vxlan.ConfigDBConnector', return_value=db.cfgdb):
+            result = CliRunner().invoke(show.cli.commands["vxlan"].commands["interface"], [])
+        print(result.output)
+        assert result.exit_code == 0
+        assert result.output == show_vxlan_interface_ipv6_output
+
+    def test_show_vxlan_interface_tunnel_without_src_ip(self):
+        db = Db()
+        db.cfgdb.set_entry('VXLAN_TUNNEL', 'vtep2', {'dst_ip': '2.2.2.2'})
+        with patch('show.vxlan.ConfigDBConnector', return_value=db.cfgdb):
+            result = CliRunner().invoke(show.cli.commands["vxlan"].commands["interface"], [])
+        print(result.output)
+        assert result.exit_code == 0, traceback.format_exception(*result.exc_info)
+        assert result.output == show_vxlan_interface_no_src_ip_output
 
     @patch("config.validated_config_db_connector.device_info.is_yang_config_validation_enabled",
            mock.Mock(return_value=True))
