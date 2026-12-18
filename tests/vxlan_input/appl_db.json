@@ -1,0 +1,17 @@
+{
+    "VXLAN_REMOTE_VNI_TABLE:Vlan100:10.0.0.1": {
+        "vni": "100"
+    },
+    "VXLAN_REMOTE_VNI_TABLE:Vlan100:10.0.0.10": {
+        "vni": "100"
+    },
+    "VXLAN_REMOTE_VNI_TABLE:Vlan100:10.0.0.100": {
+        "vni": "100"
+    },
+    "VXLAN_REMOTE_VNI_TABLE:Vlan200:2001:db8::1": {
+        "vni": "200"
+    },
+    "VXLAN_REMOTE_VNI_TABLE:Vlan200:2001:db8::10": {
+        "vni": "200"
+    }
+}
