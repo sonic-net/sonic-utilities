@@ -15,7 +15,6 @@ import subprocess
 import sys
 import time
 import traceback
-import warnings
 
 from sonic_py_common import logger
 from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector
@@ -350,23 +349,16 @@ def construct_neighbor_advertiser_slice():
 
 
 def wrapped_ferret_request(request_slice, https_endpoint):
-    response = None
+    response = requests.post(https_endpoint,
+                             json=request_slice,
+                             timeout=DEFAULT_REQUEST_TIMEOUT)
 
-    # NOTE: While we transition to HTTPS we're disabling the verify field. We
-    # need to add a way to fetch certificates in this script ASAP.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        response = requests.post(https_endpoint,
-                                 json=request_slice,
-                                 timeout=DEFAULT_REQUEST_TIMEOUT,
-                                 verify=False)
+    if not response:
+        raise RuntimeError("No response obtained from HTTPS endpoint")
 
-        if not response:
-            raise RuntimeError("No response obtained from HTTPS endpoint")
-
-        # If the request is unsuccessful (e.g. has a non 2xx response code),
-        # we'll consider it failed
-        response.raise_for_status()
+    # If the request is unsuccessful (e.g. has a non 2xx response code),
+    # we'll consider it failed
+    response.raise_for_status()
 
     return response
 
