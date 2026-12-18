@@ -3122,19 +3122,18 @@ def _validate_golden_native_config(
     if _resolve_native_metadata(golden_config, target=trusted_identity, fill_mac=fill_mac, use_target_platform=fresh):
         with open(filename, 'w') as snapshot:
             json.dump(golden_config, snapshot)
-    if not config_file_yang_validation(filename):
-        click.secho(
-            "Invalid golden config file '{}'!".format(display_filename),
-            fg='magenta'
-        )
-        raise click.Abort()
+    try:
+        yang_valid = config_file_yang_validation(filename)
+    except click.Abort:
+        yang_valid = False
+    if not yang_valid:
+        raise NativeConfigError("Golden config failed target YANG validation")
 
     table_hard_dependency_check(golden_config)
 
     metadata = golden_config['DEVICE_METADATA']['localhost']
     if not metadata.get('hwsku'):
-        click.secho("Golden config is missing required metadata: DEVICE_METADATA.localhost.hwsku", fg='magenta')
-        raise click.Abort()
+        raise NativeConfigError("Golden config is missing required metadata: DEVICE_METADATA.localhost.hwsku")
 
     hardware_config = _read_hardware_config(metadata['platform'], metadata['hwsku'], golden_config, fresh=fresh)
     missing_hardware_paths = _find_missing_config_paths(
@@ -3165,11 +3164,10 @@ def _validate_golden_native_config(
         displayed_paths = missing_init_paths[:10]
         if len(missing_init_paths) > len(displayed_paths):
             displayed_paths.append('... and {} more'.format(len(missing_init_paths) - len(displayed_paths)))
-        click.secho(
-            "Golden config does not completely cover init config: {}".format(', '.join(displayed_paths)),
-            fg='magenta'
+        raise NativeConfigError(
+            "Golden config is missing init-required entries or fields",
+            "init config: {}".format(', '.join(displayed_paths)),
         )
-        raise click.Abort()
 
     if 'VERSIONS' in golden_config:
         _validate_native_version(filename)

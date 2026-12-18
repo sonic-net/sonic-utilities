@@ -150,23 +150,29 @@ def reference(gold, workdir):
             for key in entries}
     if not rows:
         return
+    # Only the warm writer needs this target-image dependency, not offline validation.
+    from swsscommon.redis import connection_pool
+
     encode = main.ConfigDBConnector(use_unix_socket_path=True).typed_to_raw
     # The boot lock excludes reload, not independent CONFIG_DB writers.
     # WATCH aborts the whole fill if a required row changes after inspection.
-    with Redis(unix_socket_path=SonicDBConfig.getDbSock(name),
-               db=SonicDBConfig.getDbId(name)) as client, \
-            client.pipeline() as tx:
-        tx.watch(*rows.values())
-        gaps = list(_missing_rows(required, _live_config()))
-        if 'mac' not in admitted['DEVICE_METADATA']['localhost'] and any(
-                t == 'DEVICE_METADATA' and k == 'localhost' and 'mac' in fields for t, k, fields in gaps):
-            admitted = _admit_snapshot(selected, defaults, fresh=False)
-        updates = [(t, k, {f: admitted[t][k][f] for f in missing})
-                   for t, k, missing in gaps]
-        tx.multi()
-        for table, key, fields in updates:
-            tx.hset(rows[table, key], mapping=encode(fields))
-        tx.execute()
+    pool = connection_pool(unix_socket_path=SonicDBConfig.getDbSock(name),
+                           db=SonicDBConfig.getDbId(name), authenticate=True)
+    try:
+        with Redis(connection_pool=pool) as client, client.pipeline() as tx:
+            tx.watch(*rows.values())
+            gaps = list(_missing_rows(required, _live_config()))
+            if 'mac' not in admitted['DEVICE_METADATA']['localhost'] and any(
+                    t == 'DEVICE_METADATA' and k == 'localhost' and 'mac' in fields for t, k, fields in gaps):
+                admitted = _admit_snapshot(selected, defaults, fresh=False)
+            updates = [(t, k, {f: admitted[t][k][f] for f in missing})
+                       for t, k, missing in gaps]
+            tx.multi()
+            for table, key, fields in updates:
+                tx.hset(rows[table, key], mapping=encode(fields))
+            tx.execute()
+    finally:
+        pool.disconnect()
     actual = _live_config()
     if any(_missing_rows(required, actual)):
         raise ValueError("Restored configuration is missing required paths")

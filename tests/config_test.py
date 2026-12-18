@@ -1809,8 +1809,42 @@ class TestGoldenAdmission(object):
 
     def test_yang_invalid_golden_config_fails_closed(self, inputs, monkeypatch, capsys):
         monkeypatch.setattr(config, "config_file_yang_validation", lambda filename: False)
-        with admission_error(capsys, "Invalid golden config file"):
+        with admission_error(capsys, "Golden config failed target YANG validation"):
             native.prepare(*inputs)
+
+    @pytest.mark.parametrize("operation", ["validate", "prepare"])
+    @pytest.mark.parametrize("failure,reason", [
+        ("yang", "Golden config failed target YANG validation"),
+        ("hwsku", "Golden config is missing required metadata: DEVICE_METADATA.localhost.hwsku"),
+        ("init", "Golden config is missing init-required entries or fields"),
+    ])
+    def test_cli_reports_safe_admission_reason(self, inputs, monkeypatch, capsys, operation, failure, reason):
+        source, init, work = inputs
+        if failure == "yang":
+            monkeypatch.setattr(config, "config_file_yang_validation", config_file_yang_validation)
+            model = mock.Mock()
+            model.validate_data_tree.side_effect = config.sonic_yang.SonicYangException("private model detail")
+            monkeypatch.setattr(config.sonic_yang, "SonicYang", mock.Mock(return_value=model))
+        elif failure == "hwsku":
+            gold = json.loads(source.read_text())
+            del gold["DEVICE_METADATA"]["localhost"]["hwsku"]
+            self._write_json(source, gold)
+        else:
+            self._write_json(init, {"FEATURE": {"private-row-name": {}}})
+
+        argv = ["golden", operation, str(source), str(init)]
+        if operation == "prepare":
+            argv.append(str(work))
+        monkeypatch.setattr(sys, "argv", argv)
+        with mock.patch.object(config.log, "log_error") as boot_log:
+            assert native._main() == 1
+        message = f"Native configuration {operation} failed ({reason})"
+        captured = capsys.readouterr()
+        assert captured.out == "" and captured.err == message + "\n"
+        if operation == "prepare":
+            boot_log.assert_called_once_with(message)
+        else:
+            boot_log.assert_not_called()
 
     @pytest.mark.parametrize("field", ["hostname", "type"])
     def test_hostname_and_type_follow_target_init(self, inputs, capsys, field):
@@ -1926,6 +1960,7 @@ class TestGoldenAdmission(object):
     @pytest.mark.parametrize("outcome", ["invalid", "conflict", "success", "missing-mac"])
     def test_warm_reference_uses_post_migration_gaps_and_frozen_init(self, inputs, monkeypatch, outcome):
         from redis.exceptions import WatchError
+        from swsscommon.redis import UnixConnection
 
         source, init, work = inputs
         required = {"FEATURE": {"bgp": {"state": "enabled", "auto_restart": "enabled"}},
@@ -1965,6 +2000,8 @@ class TestGoldenAdmission(object):
         monkeypatch.setattr(native, "Redis", client)
         db_config = mock.Mock()
         db_config.getSeparator.return_value = "|"
+        db_config.getDbSock.return_value = str(work / "redis.sock")
+        db_config.getDbId.return_value = 7
         monkeypatch.setattr(native, "SonicDBConfig", db_config)
 
         def execute():
@@ -1983,7 +2020,7 @@ class TestGoldenAdmission(object):
         if outcome == "invalid":
             del gold["FEATURE"]["bgp"]["auto_restart"]
             self._write_json(source, gold)
-            with pytest.raises(click.Abort):
+            with pytest.raises(config.NativeConfigError, match="missing init-required entries or fields"):
                 native.reference(source, work)
             client.assert_not_called()
         elif outcome == "conflict":
@@ -1998,6 +2035,11 @@ class TestGoldenAdmission(object):
             assert mock.call("FEATURE|bgp", mapping={"auto_restart": "disabled"}) in tx.hset.call_args_list
             expected_mac = local_mac.return_value if outcome == "missing-mac" else "02:00:00:00:00:01"
             assert live["DEVICE_METADATA"]["localhost"]["mac"] == expected_mac
+        if outcome != "invalid":
+            pool = client.call_args.kwargs.get("connection_pool")
+            assert pool is not None and pool.connection_class is UnixConnection
+            assert pool.connection_kwargs["path"] == str(work / "redis.sock")
+            assert pool.connection_kwargs["db"] == 7
         assert local_mac.call_count == int(outcome == "missing-mac")
 
     def test_complete_restored_db_requests_no_reference(self, inputs, monkeypatch):
@@ -2165,7 +2207,7 @@ class TestGoldenAdmission(object):
 
         monkeypatch.setattr(config, "config_file_yang_validation", reject)
         with mock.patch.object(config.device_info, "get_system_mac") as lookup, \
-                admission_error(capsys, "Invalid golden config file"):
+                admission_error(capsys, "Golden config failed target YANG validation"):
             native.prepare(source, init, work)
         lookup.assert_not_called()
 
