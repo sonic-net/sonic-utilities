@@ -1154,6 +1154,36 @@ class TestMigrationAdmission(object):
             migrator.configDB.set_entry.assert_not_called()
         assert json.dumps(reference, sort_keys=True) == source_before
 
+    @pytest.mark.parametrize("source", ["config-db", "golden"])
+    def test_native_materializes_missing_empty_rows_without_rewriting_existing_rows(self, migrator, source):
+        """Create only missing required rows; a second migration must perform no writes."""
+        import db_migrator
+
+        db = db_migrator.ConfigDBConnector()
+        db.db_connect("CONFIG_DB")
+        table = "TEST_REQUIRED_ROWS"
+        required = {table: {"Ethernet0": {}, "Ethernet0|192.0.2.1/31": {},
+                            "Ethernet4|192.0.2.3/31": {}, "Ethernet8": {}}}
+        db.set_entry(table, "Ethernet4|192.0.2.3/31", {})
+        db.set_entry(table, "Ethernet8", {"field": "keep"})
+        migrator.configDB = db
+        migrator.config_source = source
+        migrator.config_src_data = required
+        with open(migrator.init_config_file, 'w') as init:
+            json.dump(required, init)
+        defaults = migrator._load_migration_defaults()
+        with mock.patch.object(db, 'mod_entry', wraps=db.mod_entry) as write, \
+             mock.patch.object(db, 'set_entry', wraps=db.set_entry) as replace:
+            migrator._merge_required_defaults(defaults)
+            assert write.call_args_list == [mock.call(table, "Ethernet0", {}),
+                                            mock.call(table, "Ethernet0|192.0.2.1/31", {})]
+            write.reset_mock()
+            migrator._merge_required_defaults(defaults)
+            write.assert_not_called()
+            replace.assert_not_called()
+        assert db.get_table(table) == {"Ethernet0": {}, ("Ethernet0", "192.0.2.1/31"): {},
+                                       ("Ethernet4", "192.0.2.3/31"): {}, "Ethernet8": {"field": "keep"}}
+
     @pytest.mark.parametrize("gold", [
         {"DEVICE_METADATA": {"localhost": {"hostname": "gold"}}},
         {"FEATURE": []},

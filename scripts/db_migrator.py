@@ -1588,6 +1588,7 @@ class DBMigrator():
         defaults_source = 'golden config' if self.config_source == MigrationSource.GOLDEN else 'INIT_CFG'
         for init_cfg_table, table_val in init_db.items():
             log.log_info("Migrating table {} from {} to config_db".format(init_cfg_table, defaults_source))
+            existing_keys = None
             for key in table_val:
                 curr_cfg = self.configDB.get_entry(init_cfg_table, key)
                 init_cfg = table_val[key]
@@ -1596,6 +1597,12 @@ class DBMigrator():
                 new_cfg = {**init_cfg, **curr_cfg}
                 if new_cfg != curr_cfg or self.config_source == MigrationSource.AUTO:
                     self.configDB.set_entry(init_cfg_table, key, new_cfg)
+                elif not new_cfg:
+                    # get_entry returns {} for both an empty row and an absent row.
+                    if existing_keys is None:
+                        existing_keys = set(self.configDB.get_keys(init_cfg_table))
+                    if ConfigDBConnector.deserialize_key(key) not in existing_keys:
+                        self.configDB.mod_entry(init_cfg_table, key, {})
 
     def common_migration_ops(self, init_db=None, *, defer_defaults=False):
         if init_db is None:
