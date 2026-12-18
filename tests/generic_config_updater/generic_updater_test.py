@@ -1,4 +1,5 @@
 import json
+import jsonpatch
 import os
 import shutil
 import unittest
@@ -10,12 +11,50 @@ from .gutest_helpers import create_side_effect_dict, create_side_effect_skipfirs
 import generic_config_updater.generic_updater as gu
 import generic_config_updater.patch_sorter as ps
 import generic_config_updater.change_applier as ca
+from generic_config_updater.gu_common import EmptyTableError, IllegalPatchOperationError, JsonChange, PatchWrapper
 
 # import sys
 # sys.path.insert(0,'../../generic_config_updater')
 # import generic_updater as gu
 
 class TestPatchApplier(unittest.TestCase):
+    def test_atomic_sampling_mode_switch_validates_final_target(self):
+        old_config = {'SFLOW': {'global': {'admin_state': 'down'}}}
+        new_config = {'PORT_MIRROR_SAMPLE': {'Ethernet0|rx': {'admin_state': 'up'}}}
+        sampling_patch = gu.jsonpatch.JsonPatch([
+            {'op': 'remove', 'path': '/SFLOW'},
+            {'op': 'add', 'path': '/PORT_MIRROR_SAMPLE', 'value': new_config['PORT_MIRROR_SAMPLE']},
+        ])
+        config_wrapper = Mock()
+        config_wrapper.get_config_db_as_json.side_effect = [old_config, new_config]
+        config_wrapper.get_empty_tables.return_value = []
+        sorter = Mock()
+        sorter.sort.return_value = []
+        patch_applier = gu.PatchApplier(
+            patchsorter=sorter, changeapplier=Mock(), config_wrapper=config_wrapper,
+            patch_wrapper=gu.PatchWrapper(config_wrapper)
+        )
+
+        with patch.object(gu.port_mirror, 'validate_sampling_config',
+                          wraps=gu.port_mirror.validate_sampling_config) as validate:
+            patch_applier.apply(sampling_patch)
+
+        validate.assert_called_once_with(new_config)
+
+    def test_sampling_conflict_rejected_before_sorting_or_writing(self):
+        patch_applier = self.__create_patch_applier()
+        patch_applier.patch_wrapper.simulate_config_db_patch.side_effect = None
+        patch_applier.patch_wrapper.simulate_config_db_patch.return_value = {
+            'SFLOW': {'global': {'admin_state': 'down'}},
+            'PORT_MIRROR_SAMPLE': {'Ethernet0|rx': {'admin_state': 'down'}},
+        }
+
+        with self.assertRaisesRegex(ValueError, 'cannot coexist'):
+            patch_applier.apply(Files.MULTI_OPERATION_CONFIG_DB_PATCH)
+
+        patch_applier.patchsorter.sort.assert_not_called()
+        patch_applier.changeapplier.apply.assert_not_called()
+
     def test_apply__invalid_patch_producing_empty_tables__failure(self):
         # Arrange
         patch_applier = self.__create_patch_applier(valid_patch_does_not_produce_empty_tables=False)
@@ -46,6 +85,212 @@ class TestPatchApplier(unittest.TestCase):
         patch_applier.changeapplier.apply.assert_called()
         patch_applier.patch_wrapper.verify_same_json.assert_has_calls(
             [call(Files.CONFIG_DB_AFTER_MULTI_PATCH, Files.CONFIG_DB_AFTER_MULTI_PATCH)])
+
+    def test_apply__key_removes_emptying_table__rewrites_to_table_remove(self):
+        # Per-key VLAN deletes that empty the table must be rewritten to a
+        # table-level remove so an automation script does not have to inspect running config.
+        old_config = {
+            "VLAN": {
+                "Vlan10": {"vlanid": "10"},
+                "Vlan20": {"vlanid": "20"},
+            },
+            "PORT": {"Ethernet0": {"speed": "100000"}},
+        }
+        emptying_ops = [
+            {"op": "remove", "path": "/VLAN/Vlan10"},
+            {"op": "remove", "path": "/VLAN/Vlan20"},
+        ]
+        rewritten_ops = [{"op": "remove", "path": "/VLAN"}]
+        target_with_empty_vlan = {
+            "VLAN": {},
+            "PORT": {"Ethernet0": {"speed": "100000"}},
+        }
+        target_without_vlan = {
+            "PORT": {"Ethernet0": {"speed": "100000"}},
+        }
+        patch_applier, changes = self.__create_emptying_patch_applier(
+            old_config, emptying_ops, target_with_empty_vlan, target_without_vlan)
+
+        patch_applier.apply(jsonpatch.JsonPatch(emptying_ops), rewrite_emptying_tables=True)
+
+        sorted_patch = patch_applier.patchsorter.sort.call_args[0][0]
+        self.assertEqual(rewritten_ops, [dict(op) for op in sorted_patch])
+        patch_applier.config_wrapper.validate_field_operation.assert_called_once_with(
+            old_config, target_with_empty_vlan)
+        self.assertEqual(
+            [call(old_config, changes[0]), call(changes[0].config, changes[1])],
+            patch_applier.changeapplier.apply.call_args_list)
+        patch_applier.patch_wrapper.verify_same_json.assert_called_once_with(
+            target_without_vlan, target_without_vlan)
+
+    def test_apply__emptying_rewrite__keeps_sorter_prerequisites_in_order(self):
+        # Emptying PORT and BUFFER_PG: the sorter sets admin-down, removes the
+        # BUFFER_PG leafrefs, then removes PORT. Every sorted change is applied as is.
+        old_config = {
+            "PORT": {"Ethernet0": {"admin_status": "up"}},
+            "BUFFER_PG": {"Ethernet0|3-4": {"profile": "pg_lossless"}},
+        }
+        emptying_ops = [
+            {"op": "remove", "path": "/PORT/Ethernet0"},
+            {"op": "remove", "path": "/BUFFER_PG/Ethernet0|3-4"},
+        ]
+        patch_applier, changes = self.__create_emptying_patch_applier(
+            old_config, emptying_ops, {"PORT": {}, "BUFFER_PG": {}}, {}, sorted_ops=[
+                [{"op": "replace", "path": "/PORT/Ethernet0/admin_status", "value": "down"}],
+                [{"op": "remove", "path": "/BUFFER_PG"}],
+                [{"op": "remove", "path": "/PORT"}],
+            ])
+
+        patch_applier.apply(jsonpatch.JsonPatch(emptying_ops), rewrite_emptying_tables=True)
+
+        sorted_patch = patch_applier.patchsorter.sort.call_args[0][0]
+        self.assertEqual(
+            [{"op": "remove", "path": "/PORT"}, {"op": "remove", "path": "/BUFFER_PG"}],
+            [dict(op) for op in sorted_patch])
+        applied = [c[0][1] for c in patch_applier.changeapplier.apply.call_args_list]
+        self.assertEqual(changes, applied)
+
+    def test_apply__emptying_rewrite_without_sort__applies_table_remove(self):
+        # ValidatedConfigDBConnector calls apply-patch with sort=False.
+        old_config = {"VLAN": {"Vlan10": {"vlanid": "10"}}}
+        emptying_ops = [{"op": "remove", "path": "/VLAN/Vlan10"}]
+        patch_applier, _ = self.__create_emptying_patch_applier(
+            old_config, emptying_ops, {"VLAN": {}}, {})
+
+        patch_applier.apply(jsonpatch.JsonPatch(emptying_ops), sort=False,
+                            rewrite_emptying_tables=True)
+
+        patch_applier.patchsorter.sort.assert_not_called()
+        applied = [c[0][1] for c in patch_applier.changeapplier.apply.call_args_list]
+        self.assertEqual(1, len(applied))
+        self.assertEqual([{"op": "remove", "path": "/VLAN"}], [dict(op) for op in applied[0].patch])
+
+    def test_apply__emptying_rewrite_sort_rejects_invalid_target__fails_before_write(self):
+        old_config = {
+            "VLAN": {
+                "Vlan10": {"vlanid": "10"},
+                "Vlan20": {"vlanid": "20"},
+            },
+            "PORT": {"Ethernet0": {"speed": "100000"}},
+        }
+        emptying_ops = [
+            {"op": "remove", "path": "/VLAN/Vlan10"},
+            {"op": "remove", "path": "/VLAN/Vlan20"},
+            {"op": "replace", "path": "/PORT/Ethernet0/speed", "value": "bad"},
+        ]
+        patch_applier, _ = self.__create_emptying_patch_applier(
+            old_config, emptying_ops,
+            {"VLAN": {}, "PORT": {"Ethernet0": {"speed": "bad"}}},
+            {"PORT": {"Ethernet0": {"speed": "bad"}}})
+        patch_applier.patchsorter.sort.side_effect = ValueError(
+            "Given patch will produce invalid config. Error: invalid speed")
+
+        self.assertRaises(
+            ValueError,
+            patch_applier.apply,
+            jsonpatch.JsonPatch(emptying_ops),
+            rewrite_emptying_tables=True,
+        )
+        patch_applier.patchsorter.sort.assert_called_once()
+        patch_applier.changeapplier.apply.assert_not_called()
+
+    def test_apply__emptying_protected_loopback0__validates_original_transition(self):
+        # Field-operation checks must run on the original simulated target.
+        # A table-level rewrite of /LOOPBACK_INTERFACE would hide
+        # /LOOPBACK_INTERFACE/Loopback0 from from_diff and bypass the illegal remove.
+        old_config = {
+            "LOOPBACK_INTERFACE": {
+                "Loopback0": {},
+                "Loopback0|10.1.0.32/32": {},
+            }
+        }
+        emptying_ops = [
+            {"op": "remove", "path": "/LOOPBACK_INTERFACE/Loopback0"},
+            {"op": "remove", "path": "/LOOPBACK_INTERFACE/Loopback0|10.1.0.32~132"},
+        ]
+        emptying_patch = jsonpatch.JsonPatch(emptying_ops)
+        target_with_empty_table = {"LOOPBACK_INTERFACE": {}}
+
+        config_wrapper = Mock()
+        config_wrapper.get_config_db_as_json.return_value = old_config
+        config_wrapper.get_empty_tables.side_effect = lambda cfg: (
+            ["LOOPBACK_INTERFACE"] if cfg.get("LOOPBACK_INTERFACE") == {} else []
+        )
+        config_wrapper.validate_field_operation.side_effect = IllegalPatchOperationError(
+            "Operation: remove is illegal on field: /LOOPBACK_INTERFACE/Loopback0")
+
+        patch_wrapper = Mock()
+        patch_wrapper.simulate_config_db_patch.return_value = target_with_empty_table
+
+        patch_applier = gu.PatchApplier(Mock(), Mock(), config_wrapper, patch_wrapper)
+
+        self.assertRaises(
+            IllegalPatchOperationError,
+            patch_applier.apply,
+            emptying_patch,
+            rewrite_emptying_tables=True,
+        )
+        config_wrapper.validate_field_operation.assert_called_once_with(
+            old_config, target_with_empty_table)
+        patch_applier.changeapplier.apply.assert_not_called()
+
+    def test_apply__rewrite_disabled_emptying_keys__fails_before_writes(self):
+        # Default is rewrite off (config replace / rollback). A target that
+        # still contains "TABLE": {} fails with EmptyTableError first.
+        old_config = {
+            "VLAN": {
+                "Vlan10": {"vlanid": "10"},
+                "Vlan20": {"vlanid": "20"},
+            },
+            "PORT": {"Ethernet0": {"speed": "100000"}},
+        }
+        emptying_patch = jsonpatch.JsonPatch([
+            {"op": "remove", "path": "/VLAN/Vlan10"},
+            {"op": "remove", "path": "/VLAN/Vlan20"},
+        ])
+        target_with_empty_vlan = {
+            "VLAN": {},
+            "PORT": {"Ethernet0": {"speed": "100000"}},
+        }
+
+        config_wrapper = Mock()
+        config_wrapper.get_config_db_as_json.return_value = old_config
+        config_wrapper.get_empty_tables.side_effect = lambda cfg: (
+            ["VLAN"] if cfg.get("VLAN") == {} else []
+        )
+
+        patch_wrapper = Mock()
+        patch_wrapper.simulate_config_db_patch.return_value = target_with_empty_vlan
+
+        patch_applier = gu.PatchApplier(Mock(), Mock(), config_wrapper, patch_wrapper)
+
+        self.assertRaises(EmptyTableError, patch_applier.apply, emptying_patch)
+        patch_applier.changeapplier.apply.assert_not_called()
+        patch_applier.patchsorter.sort.assert_not_called()
+
+    def __create_emptying_patch_applier(self, old_config, emptying_ops, target_with_empty,
+                                        target_after_rewrite, sorted_ops=None):
+        config_wrapper = Mock()
+        config_wrapper.get_config_db_as_json.side_effect = [old_config, target_after_rewrite]
+        config_wrapper.get_empty_tables.side_effect = lambda cfg: [
+            table for table, value in cfg.items() if value == {}]
+
+        patch_wrapper = Mock()
+        patch_wrapper.simulate_config_db_patch.side_effect = lambda p, cfg: (
+            target_with_empty if [dict(op) for op in p] == emptying_ops else target_after_rewrite)
+        patch_wrapper.verify_same_json.return_value = True
+
+        if sorted_ops is None:
+            sorted_ops = [[{"op": "remove", "path": "/VLAN/Vlan10"}], [{"op": "remove", "path": "/VLAN"}]]
+        changes = [JsonChange(jsonpatch.JsonPatch(ops)) for ops in sorted_ops]
+        for change in changes:
+            change.config = Mock()
+        patchsorter = Mock()
+        patchsorter.sort.return_value = changes
+        changeapplier = Mock()
+        changeapplier.apply.side_effect = lambda current, change: getattr(change, "config", current)
+
+        return gu.PatchApplier(patchsorter, changeapplier, config_wrapper, patch_wrapper), changes
 
     def __create_patch_applier(self,
                                changes=None,
@@ -81,6 +326,17 @@ class TestPatchApplier(unittest.TestCase):
         return gu.PatchApplier(patchsorter, changeapplier, config_wrapper, patch_wrapper)
 
 class TestConfigReplacer(unittest.TestCase):
+    def test_sampling_conflict_rejected_before_generating_patch(self):
+        config_replacer = self.__create_config_replacer()
+        with self.assertRaisesRegex(ValueError, 'cannot coexist'):
+            config_replacer.replace({
+                'SFLOW': {'global': {}},
+                'PORT_MIRROR_SAMPLE': {'Ethernet0|rx': {'admin_state': 'down'}},
+            })
+
+        config_replacer.config_wrapper.get_config_db_as_json.assert_not_called()
+        config_replacer.patch_applier.apply.assert_not_called()
+
     def test_replace__json_not_fully_updated__failure(self):
         # Arrange
         config_replacer = self.__create_config_replacer(verified_same_config=False)
@@ -104,6 +360,36 @@ class TestConfigReplacer(unittest.TestCase):
         )
         config_replacer.patch_wrapper.verify_same_json.assert_has_calls(
             [call(Files.CONFIG_DB_AFTER_MULTI_PATCH, Files.CONFIG_DB_AFTER_MULTI_PATCH)])
+
+    def test_replace__empty_table_in_target__fails_before_writes(self):
+        # generate_patch() of a replacement target that still contains
+        # "VLAN": {} emits per-key removes. Rewrite must stay off so this
+        # fails with EmptyTableError before any ConfigDB write.
+        old_config = {
+            "VLAN": {
+                "Vlan10": {"vlanid": "10"},
+                "Vlan20": {"vlanid": "20"},
+            },
+            "PORT": {"Ethernet0": {"speed": "100000"}},
+        }
+        target_config = {
+            "VLAN": {},
+            "PORT": {"Ethernet0": {"speed": "100000"}},
+        }
+
+        config_wrapper = Mock()
+        config_wrapper.get_config_db_as_json.return_value = old_config
+        config_wrapper.get_empty_tables.side_effect = lambda cfg: (
+            ["VLAN"] if cfg.get("VLAN") == {} else []
+        )
+
+        patch_wrapper = PatchWrapper(config_wrapper)
+        changeapplier = Mock()
+        patch_applier = gu.PatchApplier(Mock(), changeapplier, config_wrapper, patch_wrapper)
+        config_replacer = gu.ConfigReplacer(patch_applier, config_wrapper, patch_wrapper)
+
+        self.assertRaises(EmptyTableError, config_replacer.replace, target_config)
+        changeapplier.apply.assert_not_called()
 
     def __create_config_replacer(self, changes=None, verified_same_config=True):
         config_wrapper = Mock()
@@ -398,6 +684,35 @@ class TestFileSystemConfigRollbacker(unittest.TestCase):
                                              config_replacer=replacer,
                                              config_wrapper=config_wrapper)
 
+
+class TestMultiASICConfigRollbacker(unittest.TestCase):
+    def test_default_rollback_replaces_each_namespace_independently(self):
+        host_config = {'SFLOW': {'global': {'admin_state': 'up'}}}
+        asic_config = {'PORT_MIRROR_SAMPLE': {'Ethernet0|rx': {'mirror_session': 'export1'}}}
+        target_config = {
+            gu.HOST_NAMESPACE: host_config,
+            "asic0": asic_config,
+        }
+
+        with patch.object(gu.multi_asic, 'get_namespace_list',
+                          return_value=['asic0']):
+            with patch.object(gu, 'ConfigReplacer') as replacer:
+                rollbacker = gu.MultiASICConfigRollbacker(config_wrapper=Mock())
+                replacer.reset_mock()
+                rollbacker.util = Mock()
+                rollbacker.util.check_checkpoint_exists.return_value = True
+                rollbacker.util.get_checkpoint_content.return_value = target_config
+
+                rollbacker.rollback('checkpoint')
+
+        self.assertEqual(replacer.call_args_list, [
+            call(scope=gu.multi_asic.DEFAULT_NAMESPACE), call(scope='asic0')
+        ])
+        self.assertEqual(replacer.return_value.replace.call_args_list, [
+            call(host_config), call(asic_config)
+        ])
+
+
 class TestGenericUpdateFactory(unittest.TestCase):
     def setUp(self):
         self.any_verbose=True
@@ -488,10 +803,10 @@ class TestGenericUpdateFactory(unittest.TestCase):
         for key in options[cur_option][param]:
             params[param] = key
             decorator = options[cur_option][param][key]
-            if decorator != None:
+            if decorator is not None:
                 expected_decorators.append(decorator)
             self.recursively_test_create_func(options, cur_option+1, params, expected_decorators, create_func)
-            if decorator != None:
+            if decorator is not None:
                 expected_decorators.pop()
 
     def validate_create_patch_applier(self, params, expected_decorators):
@@ -572,33 +887,36 @@ class TestGenericUpdateFactory(unittest.TestCase):
             config_rollbacker = config_rollbacker.decorated_config_rollbacker
 
         self.assertIsInstance(config_rollbacker, gu.FileSystemConfigRollbacker)
+        config_replacer = config_rollbacker.config_replacer
         if params["dry_run"]:
             self.assertIsInstance(config_rollbacker.config_wrapper, gu.DryRunConfigWrapper)
-            self.assertIsInstance(config_rollbacker.config_replacer.config_wrapper, gu.DryRunConfigWrapper)
+            self.assertIsInstance(config_replacer.config_wrapper, gu.DryRunConfigWrapper)
             self.assertIsInstance(
-                config_rollbacker.config_replacer.patch_applier.config_wrapper, gu.DryRunConfigWrapper)
-            self.assertIsInstance(config_rollbacker.config_replacer.patch_applier.changeapplier, ca.DryRunChangeApplier)
+                config_replacer.patch_applier.config_wrapper, gu.DryRunConfigWrapper)
+            self.assertIsInstance(config_replacer.patch_applier.changeapplier, ca.DryRunChangeApplier)
             self.assertIsInstance(
-                config_rollbacker.config_replacer.patch_applier.changeapplier.config_wrapper, gu.DryRunConfigWrapper)
+                config_replacer.patch_applier.changeapplier.config_wrapper, gu.DryRunConfigWrapper)
         else:
             self.assertIsInstance(config_rollbacker.config_wrapper, gu.ConfigWrapper)
-            self.assertIsInstance(config_rollbacker.config_replacer.config_wrapper, gu.ConfigWrapper)
+            self.assertIsInstance(config_replacer.config_wrapper, gu.ConfigWrapper)
             self.assertIsInstance(
-                config_rollbacker.config_replacer.patch_applier.config_wrapper, gu.ConfigWrapper)
-            self.assertIsInstance(config_rollbacker.config_replacer.patch_applier.changeapplier, ca.ChangeApplier)
+                config_replacer.patch_applier.config_wrapper, gu.ConfigWrapper)
+            self.assertIsInstance(config_replacer.patch_applier.changeapplier, ca.ChangeApplier)
 
         if params["ignore_non_yang_tables"] or params["ignore_paths"]:
-            self.assertIsInstance(config_rollbacker.config_replacer.patch_applier.patchsorter, ps.NonStrictPatchSorter)
+            self.assertIsInstance(config_replacer.patch_applier.patchsorter, ps.NonStrictPatchSorter)
             expected_config_splitters = []
             if params["ignore_non_yang_tables"]:
                 expected_config_splitters.append(ps.TablesWithoutYangConfigSplitter.__name__)
             if params["ignore_paths"]:
                 expected_config_splitters.append(ps.IgnorePathsFromYangConfigSplitter.__name__)
-            actual_config_splitters = [type(splitter).__name__ for splitter in
-                    config_rollbacker.config_replacer.patch_applier.patchsorter.config_splitter.inner_config_splitters]
+            actual_config_splitters = [
+                type(splitter).__name__
+                for splitter in config_replacer.patch_applier.patchsorter.config_splitter.inner_config_splitters
+            ]
             self.assertCountEqual(expected_config_splitters, actual_config_splitters)
         else:
-            self.assertIsInstance(config_rollbacker.config_replacer.patch_applier.patchsorter, ps.StrictPatchSorter)
+            self.assertIsInstance(config_replacer.patch_applier.patchsorter, ps.StrictPatchSorter)
 
 class TestGenericUpdater(unittest.TestCase):
     def setUp(self):
@@ -642,7 +960,10 @@ class TestGenericUpdater(unittest.TestCase):
                                     self.any_ignore_paths)
 
         # Assert
-        patch_applier.apply.assert_has_calls([call(Files.SINGLE_OPERATION_SONIC_YANG_PATCH, True, trace_io=None)])
+        patch_applier.apply.assert_has_calls(
+            [call(Files.SINGLE_OPERATION_SONIC_YANG_PATCH, True, trace_io=None,
+                  rewrite_emptying_tables=True)]
+        )
 
     def test_replace__creates_replacer_and_replace(self):
         # Arrange
@@ -787,7 +1108,8 @@ class TestDecorator(unittest.TestCase):
 
         # Assert
         self.decorated_patch_applier.apply.assert_has_calls(
-            [call(Files.SINGLE_OPERATION_SONIC_YANG_PATCH, True, trace_io=None)]
+            [call(Files.SINGLE_OPERATION_SONIC_YANG_PATCH, True, trace_io=None,
+                  rewrite_emptying_tables=False)]
         )
 
     def test_replace__calls_decorated_replacer(self):
@@ -842,7 +1164,8 @@ class TestSonicYangDecorator(unittest.TestCase):
             [call(Files.SINGLE_OPERATION_SONIC_YANG_PATCH)]
         )
         sonic_yang_decorator.decorated_patch_applier.apply.assert_has_calls(
-            [call(Files.SINGLE_OPERATION_CONFIG_DB_PATCH, True, trace_io=None)]
+            [call(Files.SINGLE_OPERATION_CONFIG_DB_PATCH, True, trace_io=None,
+                  rewrite_emptying_tables=False)]
         )
 
     def test_replace__converts_to_config_db_and_calls_decorated_class(self):
@@ -882,6 +1205,7 @@ class TestSonicYangDecorator(unittest.TestCase):
                                     patch_wrapper=patch_wrapper,
                                     config_wrapper=config_wrapper)
 
+
 class TestConfigLockDecorator(unittest.TestCase):
     def setUp(self):
         self.any_checkpoint_name = "anycheckpoint"
@@ -896,7 +1220,8 @@ class TestConfigLockDecorator(unittest.TestCase):
         # Assert
         config_lock_decorator.config_lock.acquire_lock.assert_called_once()
         config_lock_decorator.decorated_patch_applier.apply.assert_has_calls(
-            [call(Files.SINGLE_OPERATION_SONIC_YANG_PATCH, True, trace_io=None)]
+            [call(Files.SINGLE_OPERATION_SONIC_YANG_PATCH, True, trace_io=None,
+                  rewrite_emptying_tables=False)]
         )
         config_lock_decorator.config_lock.release_lock.assert_called_once()
 
@@ -936,6 +1261,15 @@ class TestConfigLockDecorator(unittest.TestCase):
         # Assert
         config_lock_decorator.config_lock.acquire_lock.assert_called_once()
         config_lock_decorator.decorated_config_rollbacker.checkpoint.assert_has_calls([call(self.any_checkpoint_name)])
+        config_lock_decorator.config_lock.release_lock.assert_called_once()
+
+    def test_replace__failure_releases_config_lock(self):
+        config_lock_decorator = self.__create_config_lock_decorator()
+        config_lock_decorator.decorated_config_replacer.replace.side_effect = ValueError
+
+        with self.assertRaises(ValueError):
+            config_lock_decorator.replace(Files.SONIC_YANG_AS_JSON)
+
         config_lock_decorator.config_lock.release_lock.assert_called_once()
 
     def __create_config_lock_decorator(self):

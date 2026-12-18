@@ -12,6 +12,7 @@ import utilities_common.multi_asic as multi_asic_util
 from importlib import reload
 from natsort import natsorted
 from sonic_py_common import device_info
+from utilities_common.redis_transport import RedisPolicyGroup, cli_uses_unix_socket
 from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector
 from tabulate import tabulate
 from utilities_common import util_base
@@ -41,7 +42,7 @@ try:
 except KeyError:
     pass
 
-from . import acl
+from . import acl as show_acl
 from . import bgp_common
 from .vtysh_helper import vtysh_command
 from . import chassis_modules
@@ -79,6 +80,7 @@ from . import switch
 from . import icmp
 from . import copp
 from . import orchagent
+from . import bridge_port_protection
 
 # Global Variables
 PLATFORM_JSON = 'platform.json'
@@ -138,7 +140,7 @@ def get_cmd_output(cmd):
     return proc.communicate()[0], proc.returncode
 
 def get_config_json_by_namespace(namespace):
-    cmd = ['sonic-cfggen', '-d', '--print-data']
+    cmd = ['sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []), '--print-data']
     if namespace is not None and namespace != multi_asic.DEFAULT_NAMESPACE:
         cmd += ['-n', namespace]
 
@@ -166,7 +168,7 @@ def display_storm_all():
     header = ['Interface Name', 'Storm Type', 'Rate (kbps)']
     body = []
 
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket())
     config_db.connect()
 
     table = config_db.get_table('PORT_STORM_CONTROL')
@@ -200,10 +202,10 @@ def display_storm_all():
 #
 def connect_storm_control_config_db(namespace=None):
     if namespace is None:
-        config_db = ConfigDBConnector()
+        config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket())
         config_db.connect()
     else:
-        config_db = multi_asic.connect_config_db_for_ns(namespace)
+        config_db = multi_asic.connect_config_db_for_ns(namespace, use_tcp=not cli_uses_unix_socket())
     return config_db
 
 
@@ -255,27 +257,28 @@ def connect_config_db():
     """
     Connects to config_db
     """
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket())
     config_db.connect()
     return config_db
 
 def is_gearbox_configured():
-    """
-    Checks whether Gearbox is configured or not
-    """
-    app_db = SonicV2Connector()
+    """Check whether gearbox is configured in any ASIC namespace."""
     try:
-        app_db.connect(app_db.APPL_DB)
-
-        keys = app_db.keys(app_db.APPL_DB, '*')
-
-        # If any _GEARBOX_TABLE:phy:* records present in APPL_DB, then the gearbox is configured
-        if any(re.match(GEARBOX_TABLE_PHY_PATTERN, key) for key in keys):
-            return True
-        else:
-            return False
+        # This check runs during module import, before cli() initializes DB config.
+        load_db_config()
     except RuntimeError:
         return False
+
+    for namespace in multi_asic.get_namespace_list():
+        try:
+            app_db = SonicV2Connector(namespace=namespace, use_unix_socket_path=cli_uses_unix_socket())
+            app_db.connect(app_db.APPL_DB)
+            if app_db.keys(app_db.APPL_DB, GEARBOX_TABLE_PHY_PATTERN):
+                return True
+        except RuntimeError:
+            continue
+
+    return False
 
 CONTEXT_SETTINGS = dict(help_option_names=['-h', '--help', '-?'])
 
@@ -283,19 +286,30 @@ CONTEXT_SETTINGS = dict(help_option_names=['-h', '--help', '-?'])
 # 'cli' group (root group)
 #
 
+
+class ShowGroup(clicommon.AliasedGroup, RedisPolicyGroup):
+    pass
+
+
 # This is our entrypoint - the main "show" command
 # TODO: Consider changing function name to 'show' for better understandability
-@click.group(cls=clicommon.AliasedGroup, context_settings=CONTEXT_SETTINGS)
+@click.group(cls=ShowGroup, context_settings=CONTEXT_SETTINGS)
 @click.pass_context
 def cli(ctx):
     """SONiC command line - 'show' command"""
 
     # Load database config files
     load_db_config()
-    ctx.obj = Db()
+    if ctx.invoked_subcommand:
+        command = ctx.command.get_command(ctx, ctx.invoked_subcommand)
+        # These groups open their own connections after selecting the endpoint.
+        if command in (show_acl.acl, muxcable.muxcable, orchagent.orchagent):
+            return
+    ctx.obj = Db(use_tcp=not cli_uses_unix_socket())
+
 
 # Add groups from other modules
-cli.add_command(acl.acl)
+cli.add_command(show_acl.acl)
 cli.add_command(chassis_modules.chassis)
 cli.add_command(dropcounters.dropcounters)
 cli.add_command(evpn.evpn)
@@ -330,6 +344,7 @@ cli.add_command(switch.switch)
 cli.add_command(icmp.icmp)
 cli.add_command(copp.copp)
 cli.add_command(orchagent.orchagent)
+cli.add_command(bridge_port_protection.bridge_port_protection)
 
 # syslog module
 cli.add_command(syslog.syslog)
@@ -363,7 +378,7 @@ def get_interface_bind_to_vrf(config_db, vrf_name):
 @click.pass_context
 def vrf(ctx, vrf_name):
     """Show vrf config"""
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket())
     config_db.connect()
     header = ['VRF', 'Interfaces']
     body = []
@@ -395,7 +410,7 @@ def vrf(ctx, vrf_name):
 def event_counters():
     """Show events counter"""
     # dump keys as formatted
-    counters_db = SonicV2Connector(host='127.0.0.1')
+    counters_db = SonicV2Connector(use_unix_socket_path=cli_uses_unix_socket(), host='127.0.0.1')
     counters_db.connect(counters_db.COUNTERS_DB, retry_on=False)
 
     header = ['name', 'count']
@@ -473,7 +488,10 @@ def ndp(ip6address, iface, namespace, display, verbose):
 def is_mgmt_vrf_enabled(ctx):
     """Check if management VRF is enabled"""
     if ctx.invoked_subcommand is None:
-        cmd = ['sonic-cfggen', '-d', '--var-json', "MGMT_VRF_CONFIG"]
+        cmd = [
+            'sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []),
+            '--var-json', 'MGMT_VRF_CONFIG',
+        ]
 
         p = subprocess.Popen(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try :
@@ -575,7 +593,7 @@ def management_interface():
 def address ():
     """Show IP address configured for management interface"""
 
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket())
     config_db.connect()
 
     # Fetching data from config_db for MGMT_INTERFACE
@@ -592,7 +610,7 @@ def address ():
 @click.pass_context
 def snmpagentaddress (ctx):
     """Show SNMP agent listening IP address configuration"""
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket())
     config_db.connect()
     agenttable = config_db.get_table('SNMP_AGENT_ADDRESS_CONFIG')
 
@@ -610,7 +628,7 @@ def snmpagentaddress (ctx):
 @click.pass_context
 def snmptrap (ctx):
     """Show SNMP agent Trap server configuration"""
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket())
     config_db.connect()
     traptable = config_db.get_table('SNMP_TRAP_CONFIG')
 
@@ -1269,7 +1287,7 @@ def mac(ctx, vlan, port, address, type, count, local, verbose, namespace):
 @mac.command('aging-time')
 @click.pass_context
 def aging_time(ctx):
-    app_db = SonicV2Connector()
+    app_db = SonicV2Connector(use_unix_socket_path=cli_uses_unix_socket())
     app_db.connect(app_db.APPL_DB)
     table = "SWITCH_TABLE*"
     keys = app_db.keys(app_db.APPL_DB, table)
@@ -1485,7 +1503,7 @@ def interfaces(ctx, namespace, display):
 @interfaces.command()
 def loopback_action():
     """show ip interfaces loopback-action"""
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket())
     config_db.connect()
     header = ['Interface', 'Action']
     body = []
@@ -1653,7 +1671,7 @@ def link_local_mode(namespace, verbose):
     ns_list = masic.get_ns_list_based_on_options()
 
     for ns in ns_list:
-        config_db = ConfigDBConnector(namespace=ns)
+        config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket(), namespace=ns)
         config_db.connect()
         interface = ""
 
@@ -1803,7 +1821,7 @@ def logging(process, lines, follow, verbose):
 def version(brief):
     """Show version information"""
     version_info = device_info.get_sonic_version_info()
-    platform_info = device_info.get_platform_info()
+    platform_info = device_info.get_platform_info(use_tcp=not cli_uses_unix_socket())
     chassis_info = platform.get_chassis_info()
 
     sys_uptime_cmd = ["uptime"]
@@ -1947,7 +1965,7 @@ def all(verbose):
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def acl(verbose):
     """Show acl running configuration"""
-    cmd = ['sonic-cfggen', '-d', '--var-json', 'ACL_RULE']
+    cmd = ['sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []), '--var-json', 'ACL_RULE']
     run_command(cmd, display_cmd=verbose)
 
 
@@ -1957,7 +1975,7 @@ def acl(verbose):
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def ports(portname, verbose):
     """Show ports running configuration"""
-    cmd = ['sonic-cfggen', '-d', '--var-json', 'PORT']
+    cmd = ['sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []), '--var-json', 'PORT']
 
     if portname is not None:
         cmd += ["--key", str(portname)]
@@ -2010,7 +2028,10 @@ def bgp(namespace, verbose):
 @click.option('--verbose', is_flag=True, help="Enable verbose output")
 def interfaces(interfacename, verbose):
     """Show interfaces running configuration"""
-    cmd = ['sonic-cfggen', '-d', '--var-json', 'INTERFACE']
+    cmd = [
+        'sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []),
+        '--var-json', 'INTERFACE',
+    ]
 
     if interfacename is not None:
         cmd += ["--key", str(interfacename)]
@@ -2231,7 +2252,10 @@ def spanning_tree(verbose):
     """Show spanning_tree running configuration"""
     stp_list = ["STP", "STP_PORT", "STP_VLAN", "STP_VLAN_PORT"]
     for key in stp_list:
-        cmd = ['sudo', 'sonic-cfggen', '-d', '--var-json', key]
+        cmd = [
+            'sudo', 'sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []),
+            '--var-json', key,
+        ]
         run_command(cmd, display_cmd=verbose)
 
 
@@ -2242,7 +2266,10 @@ def copp(verbose):
     """Show copp running configuration"""
     copp_list = ["COPP_GROUP", "COPP_TRAP"]
     for key in copp_list:
-        cmd = ['sudo', 'sonic-cfggen', '-d', '--var-json', key]
+        cmd = [
+            'sudo', 'sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []),
+            '--var-json', key,
+        ]
         run_command(cmd, display_cmd=verbose)
 
 #
@@ -2436,7 +2463,7 @@ def radius(db):
             for key in entry:
                 output += ('               %s %s\n' % (key, str(entry[key])))
 
-    counters_db = SonicV2Connector(host='127.0.0.1')
+    counters_db = SonicV2Connector(use_unix_socket_path=cli_uses_unix_socket(), host='127.0.0.1')
     counters_db.connect(counters_db.COUNTERS_DB, retry_on=False)
 
     if radius['global'].get('statistics', False) and (data != {}):
@@ -2475,13 +2502,21 @@ def mirror_session(session_name, verbose, explicit_session_name):
         return
     if session_name == 'sample':
         rows = []
+        state_db = SonicV2Connector(host='127.0.0.1')
+        state_db.connect(state_db.STATE_DB)
+        hwsflow_truncate = 'Disabled' if state_db.get(state_db.STATE_DB, 'SWITCH_CAPABILITY|switch',
+                                                      'MIRROR_SESSION_TRUNCATION_CAPABLE') == 'false' else '128'
         databases = port_mirror.config_databases()
         for namespace, database in databases.items():
             for key, value in database.get_table(port_mirror.SAMPLE_TABLE).items():
                 source, direction = port_mirror.binding_key(key)
+                # An HWSFLOW binding shows the sample rate and truncate size of its session.
+                session = database.get_entry('MIRROR_SESSION', value.get('mirror_session', ''))
+                hwsflow = session.get('type') == 'HWSFLOW'
+                policy = session if hwsflow else value
                 row = [source, direction, value.get('mirror_session', ''),
-                       value.get('admin_state', 'down'), value.get('sample_rate', ''),
-                       value.get('truncate_size', 'Disabled')]
+                       value.get('admin_state', 'down'), policy.get('sample_rate', ''),
+                       policy.get('truncate_size', hwsflow_truncate if hwsflow else 'Disabled')]
                 if len(databases) > 1:
                     row.insert(0, namespace or 'host')
                 rows.append(row)
@@ -2489,7 +2524,7 @@ def mirror_session(session_name, verbose, explicit_session_name):
                    'Sample Rate', 'Truncate Size']
         if len(databases) > 1:
             headers.insert(0, 'Namespace')
-        click.echo('Sampled ERSPAN Bindings')
+        click.echo('Sampled Mirror Bindings')
         click.echo(tabulate(natsorted(rows), headers=headers))
         return
     cmd = ['acl-loader', 'show', 'session']

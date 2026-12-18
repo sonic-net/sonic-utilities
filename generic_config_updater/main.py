@@ -201,8 +201,6 @@ def validate_patch(patch_ops, all_running_config):
     try:
         from sonic_yang_cfg_generator import SonicYangCfgDbGenerator
     except ImportError:
-        # In environments without sonic_yang_cfg_generator (e.g. minimal
-        # standalone venv), skip YANG validation.
         logger.warning(
             "sonic_yang_cfg_generator not available; skipping YANG validation"
         )
@@ -218,12 +216,12 @@ def validate_patch(patch_ops, all_running_config):
             [copy.deepcopy(op) for op in patch_ops]
         )
         all_target_config = patch_copy.apply(config)
-
         target_config = (
-            all_target_config.pop(HOST_NAMESPACE)
+            all_target_config[HOST_NAMESPACE]
             if multi_asic.is_multi_asic()
             else all_target_config
         )
+        target_config = copy.deepcopy(target_config)
         target_config.pop("bgpraw", None)
         if not SonicYangCfgDbGenerator().validate_config_db_json(
             target_config
@@ -232,7 +230,7 @@ def validate_patch(patch_ops, all_running_config):
 
         if multi_asic.is_multi_asic():
             for asic in multi_asic.get_namespace_list():
-                target_config = all_target_config.pop(asic)
+                target_config = copy.deepcopy(all_target_config[asic])
                 target_config.pop("bgpraw", None)
                 if not SonicYangCfgDbGenerator().validate_config_db_json(
                     target_config
@@ -297,7 +295,7 @@ def apply_patch_from_file(patch_file_path, config_format_name, verbose,
                           dry_run, parallel, ignore_non_yang_tables,
                           ignore_path, preprocess=True, trace_io=None):
     """Read a JSON-Patch file and apply it — the single implementation
-    used by all entry points.
+    used by all entry points. Requires exclusive access to sampling configuration.
 
     Parameters
     ----------
@@ -410,14 +408,14 @@ def multiasic_save_to_singlefile(filename):
     all_configs = {}
 
     # Get host configuration
-    cmd = ["sonic-cfggen", "-d", "--print-data"]
+    cmd = ["sonic-cfggen", "-d", "--redis-unix-socket", "--print-data"]
     result = subprocess.run(cmd, capture_output=True, text=True, check=True)
     host_config = json.loads(result.stdout)
     all_configs['localhost'] = host_config
 
     # Get each ASIC configuration
     for namespace in multi_asic.get_namespace_list():
-        cmd = ["sonic-cfggen", "-d", "--print-data", "-n", namespace]
+        cmd = ["sonic-cfggen", "-d", "--redis-unix-socket", "--print-data", "-n", namespace]
         result = subprocess.run(
             cmd, capture_output=True, text=True, check=True
         )
@@ -575,7 +573,7 @@ def save_config(args):
         if multi_asic.is_multi_asic():
             multiasic_save_to_singlefile(filename)
         else:
-            cmd = ["sonic-cfggen", "-d", "--print-data"]
+            cmd = ["sonic-cfggen", "-d", "--redis-unix-socket", "--print-data"]
             result = subprocess.run(
                 cmd, capture_output=True, text=True, check=True
             )

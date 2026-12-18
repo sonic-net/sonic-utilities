@@ -53,6 +53,65 @@ session15  active     Ethernet2   Ethernet3   tx
         assert result_output == expected_output
 
 
+# Valid names that tabulate would otherwise parse as floats and reprint ("2e3" -> "2000")
+NAMES_LIKE_NUMBERS = ["2e3", "1E3", "1e-3", "1e10", "1_0e3", "0e0", "NaN", "INF"]
+
+
+def acl_loader_with_sessions(sessions):
+    """Return an AclLoader whose CONFIG_DB holds only the given mirror sessions, all of them active."""
+    aclloader = AclLoader()
+    for name in aclloader.configdb.get_keys("MIRROR_SESSION"):
+        aclloader.configdb.set_entry("MIRROR_SESSION", name, None)
+    for name, session in sessions.items():
+        aclloader.configdb.set_entry("MIRROR_SESSION", name, session)
+        aclloader.statedb.set(aclloader.statedb.STATE_DB, "MIRROR_SESSION_TABLE|" + name, "status", "active")
+    aclloader.read_sessions_info()
+    return aclloader
+
+
+@pytest.mark.parametrize("name", NAMES_LIKE_NUMBERS)
+def test_mirror_show_name_like_number(name):
+    aclloader = acl_loader_with_sessions({name: {"type": "SPAN", "dst_port": "Ethernet8", "policer": name}})
+    result = CliRunner().invoke(acl_loader_show.cli.commands['show'].commands['session'], [name],
+                                obj={"acl_loader": aclloader})
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    # The ERSPAN table has no rows: its header is followed by the blank line before "SPAN Sessions"
+    assert lines[3:5] == ["", "SPAN Sessions"]
+    assert lines[7].split() == [name, "active", "Ethernet8", name]
+    assert len(lines) == 8
+
+
+def test_mirror_show_names_and_numbers():
+    # Names, labels and policers print as stored and left-aligned; numeric columns stay right-aligned
+    aclloader = acl_loader_with_sessions({
+        "2e3": {"type": "SPAN", "dst_port": "Ethernet8", "queue": "3", "label": "2", "policer": "INF"},
+        "1E3": {"type": "SPAN", "dst_port": "Ethernet4", "src_port": "Ethernet12", "direction": "RX",
+                "queue": "15", "label": "1e3", "policer": "1e-3"},
+        "1e10": {"type": "ERSPAN", "src_ip": "10.1.0.32", "dst_ip": "10.0.0.1", "gre_type": "25944",
+                 "dscp": "8", "ttl": "64", "queue": "0", "label": "7", "policer": "1e-3"},
+        "0e0": {"type": "ERSPAN", "src_ip": "10.1.0.32", "dst_ip": "10.0.0.2", "gre_type": "35006",
+                "dscp": "16", "ttl": "255", "queue": "7", "label": "1_0e3", "policer": "NaN"},
+    })
+    expected_output = """\
+ERSPAN Sessions
+Name    Status    SRC IP     DST IP      GRE    DSCP    TTL    Queue  Monitor Port    SRC Port    Direction    Label    Policer
+------  --------  ---------  --------  -----  ------  -----  -------  --------------  ----------  -----------  -------  ---------
+0e0     active    10.1.0.32  10.0.0.2  35006      16    255        7                                           1_0e3    NaN
+1e10    active    10.1.0.32  10.0.0.1  25944       8     64        0                                           7        1e-3
+
+SPAN Sessions
+Name    Status    DST Port    SRC Port    Direction      Queue  Label    Policer
+------  --------  ----------  ----------  -----------  -------  -------  ---------
+1E3     active    Ethernet4   Ethernet12  rx                15  1e3      1e-3
+2e3     active    Ethernet8                                  3  2        INF
+"""
+    result = CliRunner().invoke(acl_loader_show.cli.commands['show'].commands['session'], [],
+                                obj={"acl_loader": aclloader})
+    assert result.exit_code == 0, result.output
+    assert result.output == expected_output
+
+
 @pytest.fixture
 def sampled_show_db(monkeypatch, tmp_path):
     """Use the existing mock Redis connector with a private, empty CONFIG_DB."""
@@ -73,7 +132,7 @@ def sampled_show_db(monkeypatch, tmp_path):
 def assert_sampled_show_output(output, headers, rows):
     """Check every displayed column and row without depending on padding widths."""
     lines = output.strip().splitlines()
-    assert lines[0] == 'Sampled ERSPAN Bindings'
+    assert lines[0] == 'Sampled Mirror Bindings'
     assert re.split(r'\s{2,}', lines[1].strip()) == headers
     assert re.fullmatch(r'[- ]+', lines[2])
     assert [re.split(r'\s{2,}', line.strip()) for line in lines[3:]] == rows
@@ -99,6 +158,33 @@ def test_show_sample_bindings(sampled_show_db, monkeypatch):
                                   ['PortChannel10', 'rx', 'export3', 'down', '5000', '256'],
                               ])
     assert database.get_table('PORT_MIRROR_SAMPLE') == before
+
+
+def test_show_hwsflow_session_and_binding(sampled_show_db, monkeypatch):
+    session = {'type': 'HWSFLOW', 'src_ip': '10.1.0.32', 'dst_ip': '10.0.0.3', 'dscp': '8', 'ttl': '64',
+               'udp_src_port': '6400', 'sample_rate': '1024'}
+    database = sampled_show_db({('Ethernet4', 'rx'): {'mirror_session': 'hws1', 'admin_state': 'up'}})
+    database.set_entry('MIRROR_SESSION', 'hws1', session)
+    monkeypatch.setattr(port_mirror, 'config_databases', lambda: {'': database})
+    result = CliRunner().invoke(show_cli.cli.commands['mirror_session'], ['sample'])
+    assert result.exit_code == 0, result.output
+    assert_sampled_show_output(result.output,
+                              ['Source Port', 'Direction', 'Mirror Session', 'Admin State',
+                               'Sample Rate', 'Truncate Size'],
+                              [['Ethernet4', 'rx', 'hws1', 'up', '1024', '128']])
+
+    aclloader = AclLoader()
+    aclloader.sessions_db_info = {'hws1': dict(session, status='active', monitor_port='Ethernet8')}
+    result = CliRunner().invoke(acl_loader_show.cli.commands['show'].commands['session'], [],
+                                obj={'acl_loader': aclloader})
+    assert result.exit_code == 0, result.output
+    lines = result.output.strip().splitlines()
+    start = lines.index('HWSFLOW Sessions')
+    assert re.split(r'\s{2,}', lines[start + 1].strip()) == [
+        'Name', 'Status', 'SRC IP', 'DST IP', 'DSCP', 'TTL', 'UDP SRC Port', 'UDP DST Port',
+        'Sample Rate', 'Truncate Size', 'Monitor Port']
+    assert re.split(r'\s{2,}', lines[start + 3].strip()) == [
+        'hws1', 'active', '10.1.0.32', '10.0.0.3', '8', '64', '6400', '6343', '1024', '128', 'Ethernet8']
 
 
 def test_show_empty_sample_bindings(sampled_show_db, monkeypatch):

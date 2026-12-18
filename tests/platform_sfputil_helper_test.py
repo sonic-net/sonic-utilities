@@ -9,6 +9,35 @@ from utilities_common import platform_sfputil_helper as helper
 from utilities_common.sfp_helper import covert_application_advertisement_to_output_string
 
 
+@pytest.mark.parametrize('protected', [False, True])
+@pytest.mark.parametrize('multi_asic', [False, True])
+def test_port_maps_use_local_hwsku_in_protected_mode(monkeypatch, protected, multi_asic):
+    mapper = mock.Mock()
+    local_hwsku = mock.Mock(return_value='test-sku')
+    legacy_hwsku = mock.Mock(return_value='test-sku')
+    monkeypatch.setattr(helper, 'cli_uses_unix_socket', lambda db: protected)
+    monkeypatch.setattr(helper.device_info, 'get_localhost_info', local_hwsku)
+    monkeypatch.setattr(helper.device_info, 'get_hwsku', legacy_hwsku)
+    monkeypatch.setattr(helper.device_info, 'get_path_to_platform_dir', lambda: '/platform')
+    monkeypatch.setattr(helper.device_info, 'get_path_to_port_config_file',
+                        lambda hwsku: f'/platform/{hwsku}/port_config.ini')
+    monkeypatch.setattr(helper.multi_asic, 'is_multi_asic', lambda: multi_asic)
+    monkeypatch.setattr(helper.multi_asic, 'get_num_asics', lambda: 2)
+
+    helper.read_porttab_mappings(mapper)
+
+    if protected:
+        local_hwsku.assert_called_once_with('hwsku', use_tcp=False)
+        legacy_hwsku.assert_not_called()
+    else:
+        local_hwsku.assert_not_called()
+        legacy_hwsku.assert_called_once_with()
+    if multi_asic:
+        mapper.read_all_porttab_mappings.assert_called_once_with('/platform/test-sku', 2)
+    else:
+        mapper.read_porttab_mappings.assert_called_once_with('/platform/test-sku/port_config.ini', 0)
+
+
 @pytest.fixture
 def port_mapper(monkeypatch):
     mapper = mock.Mock()

@@ -1022,6 +1022,8 @@ save_sdk_sysfs() {
     local excludes=("$@")
     # there are module's sysfs which we cannot access while the module is in fw control
     local fw_control_skip_list=(frequency_support frequency hw_present hw_reset low_power_mode power_good power_limit interrupt)
+    # there are module's sysfs which we cannot access while the module is in sw control
+    local sw_control_skip_list=(module_ext_info els_laser_status els_error module_cpo_info)
 
     $MKDIR $V -p "$dest"
 
@@ -1085,6 +1087,7 @@ save_sdk_sysfs() {
                     local base="$(basename "$f")"
                     should_skip "$base" "${excludes[@]}" && continue
                     [[ "$control" == "0" ]] && should_skip "$base" "${fw_control_skip_list[@]}" && continue
+                    [[ "$control" == "1" ]] && should_skip "$base" "${sw_control_skip_list[@]}" && continue
 
                     [[ "$only_copy_presence_files" == true && "$base" != "present" && "$base" != "hw_present" ]] && continue
                     [[ "$frequency_support" == "0" && "$base" == "frequency" ]] && continue
@@ -1216,15 +1219,27 @@ save_redis() {
     local cleanup_method=${4:-dummy_cleanup_method}
     trap 'handle_error $? $LINENO' ERR
     local db_name=$1
+    local dump_transport=unix_socket
+    case "$db_name" in
+        CHASSIS_APP_DB|CHASSIS_STATE_DB) dump_transport=tcp ;;
+    esac
     if [ $# -ge 2 ] && [ -n "$2" ]; then
         local dest_file_name=$2
     else
         local dest_file_name="$db_name"
     fi
-    if $host_namespace; then
-        save_cmd "sonic-db-dump -n '$db_name' -y" "$dest_file_name.json" false $cleanup_method
-    else
-        save_cmd_all_ns "sonic-db-dump -n '$db_name' -y" "$dest_file_name.json" false $cleanup_method
+    local dump_cmd="sonic-db-dump -t '$dump_transport'"
+    local dump_args="-n '$db_name' -y"
+    if ! $host_namespace && [[ $dump_transport == tcp ]]; then
+        save_cmd_all_ns "$dump_cmd $dump_args" "$dest_file_name.json" false "$cleanup_method"
+        return
+    fi
+    save_cmd "$dump_cmd $dump_args" "$dest_file_name.json" false "$cleanup_method"
+    if ! $host_namespace && [[ $NUM_ASICS -gt 1 ]]; then
+        local i
+        for ((i=0; i<NUM_ASICS; i++)); do
+            save_cmd "$dump_cmd --netns asic$i $dump_args" "$dest_file_name.json.$i" false "$cleanup_method"
+        done
     fi
 }
 
@@ -1567,9 +1582,10 @@ collect_mellanox_sai_sdk_dump() {
     local sai_dump_filename="${sai_dump_folder}/sai_sdk_dump${asic_id}_$(date +"%m_%d_%Y_%I_%M_%p")"
 
     if [[ "$( docker container inspect -f '{{.State.Running}}' $container_name )" == "true" ]]; then
-        if [[ x"$(sonic-db-cli $namespace APPL_DB EXISTS PORT_TABLE:PortInitDone)" == x"1" ]]; then
+        if [[ x"$(sonic-db-cli -s $namespace APPL_DB EXISTS PORT_TABLE:PortInitDone)" == x"1" ]]; then
             ${CMD_PREFIX}docker exec $container_name mkdir -p $sai_dump_folder
-            ${CMD_PREFIX}docker exec $container_name saisdkdump -f $sai_dump_filename
+            ${CMD_PREFIX}docker exec $container_name saisdkdump -f $sai_dump_filename \
+                -p /run/nv-syncd-shared/sai.profile
 
             if [ $? != 0 ]; then
                 echo "Failed to collect saisdkdump."
@@ -1584,6 +1600,10 @@ collect_mellanox_sai_sdk_dump() {
             ${CMD_PREFIX}docker exec $container_name rm -rf $sai_dump_folder
         fi
     fi
+}
+
+read_local_hwsku() {
+    python3 -I -c "from sonic_py_common import device_info; print(device_info.get_localhost_info('hwsku', use_tcp=False))"
 }
 
 ###############################################################################
@@ -1601,7 +1621,7 @@ collect_mellanox() {
 
     local platform=$(python3 -I -c "from sonic_py_common import device_info; print(device_info.get_platform())")
     local platform_folder="/usr/share/sonic/device/${platform}"
-    local hwsku=$(python3 -I -c "from sonic_py_common import device_info; print(device_info.get_hwsku())")
+    local hwsku=$(read_local_hwsku)
     local is_smartswitch=$(python3 -I -c "from sonic_py_common import device_info; print(device_info.is_smartswitch())")
     local sku_folder="/usr/share/sonic/device/${platform}/${hwsku}"
     local cmis_host_mgmt_files=(
@@ -1609,6 +1629,7 @@ collect_mellanox() {
         "media_settings.json"
         "optics_si_settings.json"
     )
+    local nv_syncd_shared_dir="/run/nv-syncd-shared"
 
     local pids=()
     for ((i=0; i<NUM_ASICS; i++)); do
@@ -1618,6 +1639,7 @@ collect_mellanox() {
 
         local cmis_host_mgmt_path="cmis-host-mgmt"
         local sku_folder_path="${sku_folder}"
+        local sai_profile_path="${nv_syncd_shared_dir}/sai.profile"
 
         if [[ "$NUM_ASICS" > 1 ]]; then
             namespace="-n asic$i"
@@ -1626,9 +1648,10 @@ collect_mellanox() {
 
             cmis_host_mgmt_path="cmis-host-mgmt/asic${i}"
             sku_folder_path="${sku_folder}/$i"
+            sai_profile_path="${nv_syncd_shared_dir}/${i}/sai.profile"
         fi
 
-        ${CMD_PREFIX}save_file "/tmp/nv-syncd-shared/sai.profile" "$cmis_host_mgmt_path" false true
+        ${CMD_PREFIX}save_file "$sai_profile_path" "$cmis_host_mgmt_path" false true
 
         if [[ ! -f "${sku_folder_path}/pmon_daemon_control.json" && -f "${platform_folder}/pmon_daemon_control.json" ]]; then
             ${CMD_PREFIX}save_file "${platform_folder}/pmon_daemon_control.json" "$cmis_host_mgmt_path" false true
@@ -1727,7 +1750,7 @@ collect_mellanox() {
 collect_nvidia_sdk_dumps() {
     trap 'handle_error $? $LINENO' ERR
     local platform=$(python3 -I -c "from sonic_py_common import device_info; print(device_info.get_platform())")
-    local hwsku=$(python3 -I -c "from sonic_py_common import device_info; print(device_info.get_hwsku())")
+    local hwsku=$(read_local_hwsku)
     local def_dump_path="/var/log/mellanox/sdk-dumps"
     local sdk_dump_path=`cat /usr/share/sonic/device/${platform}/${hwsku}/sai.profile|grep "SAI_DUMP_STORE_PATH"|cut -d = -f2`
     local sku_folder="/usr/share/sonic/device/${platform}/${hwsku}"
@@ -2928,7 +2951,7 @@ main() {
     wait
 
     local asic="$(/usr/local/bin/sonic-cfggen -y /etc/sonic/sonic_version.yml -v asic_type)"
-    local device_type=`sonic-db-cli CONFIG_DB hget 'DEVICE_METADATA|localhost' type`
+    local device_type=`sonic-db-cli -s CONFIG_DB hget 'DEVICE_METADATA|localhost' type`
     local platform=$(python3 -I -c "from sonic_py_common import device_info; print(device_info.get_platform())")
 
     # 1st counter snapshot early (self-skips on a Switch-BMC); need 2 for a trend.
@@ -3419,7 +3442,7 @@ if [ -f "$CHASSIS_DB_CONF" ]; then
     IS_CHASSIS_MODULE=true
 fi
 
-switch_type=$(sonic-db-cli CONFIG_DB hget "DEVICE_METADATA|localhost" "switch_type")
+switch_type=$(sonic-db-cli -s CONFIG_DB hget "DEVICE_METADATA|localhost" "switch_type")
 
 # define IS_VOQ_CHASSIS for voq based platform (chassis or multi-asic Pizza Box)
 # This is for "show fabric ..." commands 

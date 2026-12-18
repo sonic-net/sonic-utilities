@@ -1,4 +1,5 @@
 import ast
+import os
 import re
 import sys
 
@@ -7,6 +8,7 @@ import click
 from . import cli as clicommon
 from .sfp_helper import QSFP_DATA_MAP
 from sonic_py_common import multi_asic, device_info
+from utilities_common.redis_transport import cli_uses_unix_socket
 from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector
 
 platform_sfputil = None
@@ -272,20 +274,30 @@ def load_platform_sfputil():
     return 0
 
 
-def platform_sfputil_read_porttab_mappings():
+def read_porttab_mappings(mapper, hwsku=None):
+    if hwsku is None:
+        if cli_uses_unix_socket('CONFIG_DB'):
+            hwsku = device_info.get_localhost_info('hwsku', use_tcp=False)
+        else:
+            hwsku = device_info.get_hwsku()
+        if not hwsku:
+            raise ValueError("Could not read HwSKU from local CONFIG_DB")
+    if multi_asic.is_multi_asic():
+        hwsku_path = os.path.join(device_info.get_path_to_platform_dir(), hwsku)
+        mapper.read_all_porttab_mappings(hwsku_path, multi_asic.get_num_asics())
+    else:
+        port_config_file_path = device_info.get_path_to_port_config_file(hwsku=hwsku)
+        mapper.read_porttab_mappings(port_config_file_path, 0)
+
+
+def platform_sfputil_read_porttab_mappings(hwsku=None):
     global platform_porttab_mapping_read
 
     if platform_porttab_mapping_read:
         return 0
 
     try:
-        if multi_asic.is_multi_asic():
-            (platform_path, hwsku_path) = device_info.get_paths_to_platform_and_hwsku_dirs()
-            platform_sfputil.read_all_porttab_mappings(hwsku_path, multi_asic.get_num_asics())
-        else:
-            port_config_file_path = device_info.get_path_to_port_config_file()
-            platform_sfputil.read_porttab_mappings(port_config_file_path, 0)
-
+        read_porttab_mappings(platform_sfputil, hwsku)
         platform_porttab_mapping_read = True
     except Exception as e:
         click.echo("Error reading port info (%s)" % str(e))

@@ -5,6 +5,7 @@ from unittest import mock
 from click.testing import CliRunner
 
 import config.main as config
+import config.vlan as vlan_config
 
 import show.main as show
 from utilities_common.db import Db
@@ -902,6 +903,14 @@ class TestVlan(object):
         assert result.exit_code != 0
         assert "Error: vlan: 1027 can not be removed. First remove vxlan mapping" in result.output
 
+    @staticmethod
+    def remove_vlan_dhcp_servers(db, vlan_name):
+        # Legacy DHCP servers must be removed before the VLAN's last IP, DHCP relay entries before the VLAN
+        vlan = db.cfgdb.get_entry('VLAN', vlan_name)
+        vlan.pop('dhcp_servers', None)
+        db.cfgdb.set_entry('VLAN', vlan_name, vlan)
+        db.cfgdb.set_entry('DHCP_RELAY', vlan_name, None)
+
     def test_config_vlan_del_vlan(self, mock_restart_dhcp_relay_service):
         runner = CliRunner()
         db = Db()
@@ -915,6 +924,7 @@ class TestVlan(object):
         assert "Error: Vlan1000 can not be removed. First remove IP addresses assigned to this VLAN\n" in result.output
 
         # remove vlan IP`s
+        self.remove_vlan_dhcp_servers(db, "Vlan1000")
         with mock.patch('utilities_common.cli.run_command') as mock_run_command:
             result = runner.invoke(config.config.commands["interface"].commands["ip"].commands["remove"],
                                    ["Vlan1000", "192.168.0.1/21"], obj=obj)
@@ -980,6 +990,7 @@ class TestVlan(object):
         db.cfgdb.set_entry("VLAN", "Vlan2000", None)
         db.cfgdb.set_entry("VLAN", "Vlan3000", None)
         db.cfgdb.set_entry("VLAN", "Vlan4000", None)
+        db.cfgdb.set_entry("DHCP_RELAY", "Vlan1000", None)
 
         with mock.patch("utilities_common.cli.run_command", mock.Mock(return_value=("", 0))) as mock_run_command:
             result = runner.invoke(config.config.commands["vlan"].commands["del"], ["1000"], obj=db)
@@ -995,6 +1006,24 @@ class TestVlan(object):
                 mock.call(['docker', 'exec', '-i', 'swss', 'supervisorctl', 'update'], return_cmd=True)
             ])
             assert result.exit_code == 0
+
+    def test_get_swss_container_name(self):
+        assert vlan_config.get_swss_container_name('') == 'swss'
+        assert vlan_config.get_swss_container_name('asic0') == 'swss0'
+        assert vlan_config.get_swss_container_name('asic1') == 'swss1'
+
+    def test_restart_ndppd_uses_namespace_swss_container(self):
+        # On multi-ASIC the ndppd container must be the per-namespace swss<N>, never a bare 'swss'
+        with mock.patch("utilities_common.cli.run_command",
+                        mock.Mock(return_value=("running", 0))) as mock_run_command, \
+                mock.patch("config.vlan.sleep"):
+            vlan_config.restart_ndppd("asic1")
+        docker_cmds = [c.args[0] for c in mock_run_command.call_args_list
+                       if c.args and c.args[0][0] == "docker"]
+        assert docker_cmds
+        for cmd in docker_cmds:
+            assert "swss1" in cmd
+            assert "swss" not in cmd
 
     def test_config_vlan_del_nonexist_vlan_member(self):
         runner = CliRunner()
@@ -1509,8 +1538,10 @@ class TestVlan(object):
                               mock.call(['docker', 'exec', '-i', 'swss', 'cp', '/usr/share/sonic/templates/ndppd.conf',
                                          '/etc/supervisor/conf.d/']),
                               mock.call(['docker', 'exec', '-i', 'swss', 'supervisorctl', 'update'], return_cmd=True),
-                              mock.call(['docker', 'exec', '-i', 'swss', 'sonic-cfggen', '-d', '-t',
-                                         '/usr/share/sonic/templates/ndppd.conf.j2,/etc/ndppd.conf']),
+                              mock.call([
+                                  'docker', 'exec', '-i', 'swss', 'sonic-cfggen', '-d', '--redis-unix-socket',
+                                  '-t', '/usr/share/sonic/templates/ndppd.conf.j2,/etc/ndppd.conf',
+                              ]),
                               mock.call(['docker', 'exec', '-i', 'swss', 'supervisorctl', 'restart', 'ndppd'],
                                         return_cmd=True)]
             mock_run_command.assert_has_calls(expected_calls)
@@ -1611,10 +1642,26 @@ class TestVlan(object):
             print(result.exit_code)
             print(result.output)
 
-            assert result.exit_code == 0
-            assert "Vlan1001" not in db.cfgdb.get_keys(IP_VERSION_PARAMS_MAP[ip_version]["table"])
-            mock_handle_restart.assert_called_once()
-            assert "Restart service dhcp_relay failed with error" not in result.output
+            assert result.exit_code != 0
+            assert "Vlan1001 cannot be removed as it is being used in DHCP_RELAY table, remove it first: " \
+                   "config dhcp_relay ipv6 destination del 1001 fc02:2000::5" in result.output
+            assert "Vlan1001" in db.cfgdb.get_keys("VLAN")
+            mock_handle_restart.assert_not_called()
+
+        # An entry with options only cannot be removed with that command, so only the condition is reported
+        db.cfgdb.set_entry("DHCP_RELAY", "Vlan1001", {"dhcpv6_option|interface_id": "true"})
+        result = runner.invoke(config.config.commands["vlan"].commands["del"], ["1001"], obj=db)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code != 0
+        assert "Vlan1001 cannot be removed as it is being used in DHCP_RELAY table.\n" in result.output
+
+        db.cfgdb.set_entry("DHCP_RELAY", "Vlan1001", None)
+        result = runner.invoke(config.config.commands["vlan"].commands["del"], ["1001"], obj=db)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code == 0
+        assert "Vlan1001" not in db.cfgdb.get_keys("VLAN")
 
     def test_config_add_del_vlan_dhcpv4_relay_with_non_empty_entry(self, mock_restart_dhcp_relay_service):
         runner = CliRunner()
@@ -1637,7 +1684,8 @@ class TestVlan(object):
             print(result.output)
 
             assert result.exit_code != 0
-            assert "Vlan999 cannot be removed as it is being used in DHCPV4_RELAY table." in result.output
+            assert "Vlan999 cannot be removed as it is being used in DHCPV4_RELAY table, remove it first: " \
+                   "config dhcpv4_relay del Vlan999" in result.output
 
         db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan999", None)
 
@@ -1648,6 +1696,40 @@ class TestVlan(object):
 
             assert result.exit_code == 0
             assert "Vlan999" not in db.cfgdb.get_keys("VLAN")
+
+    def test_config_del_vlan_used_as_dhcpv4_relay_source_interface(self, mock_restart_dhcp_relay_service):
+        runner = CliRunner()
+        db = Db()
+
+        result = runner.invoke(config.config.commands["vlan"].commands["add"], ["999"], obj=db)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code == 0
+
+        db.cfgdb.mod_entry("DEVICE_METADATA", "localhost", {"has_sonic_dhcpv4_relay": "False"})
+        db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan1000", {
+            "dhcpv4_servers": ["192.0.2.1"],
+            "source_interface": "Vlan999",
+            "link_selection": "enable",
+            "vrf_selection": "enable",
+            "server_id_override": "enable",
+            "server_vrf": "Vrf1"
+        })
+
+        result = runner.invoke(config.config.commands["vlan"].commands["del"], ["999"], obj=db)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code != 0
+        assert "Interface 'Vlan999' is in use by Vlan1000, remove it first: config dhcpv4_relay del Vlan1000 " \
+               "--source-interface --link-selection --server-vrf" in result.output
+        assert "Vlan999" in db.cfgdb.get_keys("VLAN")
+
+        db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan1000", None)
+        result = runner.invoke(config.config.commands["vlan"].commands["del"], ["999"], obj=db)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code == 0
+        assert "Vlan999" not in db.cfgdb.get_keys("VLAN")
 
     @pytest.mark.parametrize("ip_version", ["ipv4", "ipv6"])
     def test_config_add_del_vlan_with_dhcp_relay_not_running(self, ip_version):
@@ -1698,7 +1780,7 @@ class TestVlan(object):
 
             assert result.exit_code != 0
             assert mock_restart_dhcp_relay_service.call_count == 0
-            assert "Can't delete Vlan1001 because related DHCPv6 Relay config is exist" in result.output
+            assert "Vlan1001 cannot be removed as it is being used in DHCP_RELAY table" in result.output
 
         db.cfgdb.set_entry("DHCP_RELAY", "Vlan1001", None)
         # del vlan 1001
@@ -1731,6 +1813,7 @@ class TestVlan(object):
         obj = {"config_db": db.cfgdb}
 
         # remove vlan IP`s
+        self.remove_vlan_dhcp_servers(db, "Vlan1000")
         with mock.patch('utilities_common.cli.run_command') as mock_run_command:
             result = runner.invoke(config.config.commands["interface"].commands["ip"].commands["remove"],
                                    ["Vlan1000", "192.168.0.1/21"], obj=obj)

@@ -5,13 +5,16 @@ import pytest
 from contextlib import contextmanager
 from sonic_installer.main import (
     sonic_installer,
+    update_sonic_environment,
     SWAP_MEM_SIZE_DEFAULT,
     TOTAL_MEM_THRESHOLD_DEFAULT,
 )
 from click.testing import CliRunner
-from unittest.mock import patch, Mock, call
+from unittest.mock import patch, Mock, call, DEFAULT
 import sonic_installer.common as sonic_installer_common
 from sonic_installer import secure_boot_db
+
+SAFE_SONIC_ENV = "SONIC_VERSION=image_2\nPLATFORM=x86_64-kvm_x86_64-r0\nHWSKU=Force10-S6000"
 
 
 def test_run_command():
@@ -77,12 +80,20 @@ def test_install(
     mock_bootloader.get_rootfs_path = rootfs_path_mock
     get_bootloader.return_value=mock_bootloader
 
+    def fake_run(argv, **kwargs):
+        if argv[0] == "sonic-cfggen":
+            return SAFE_SONIC_ENV
+        return DEFAULT
+    run_command_or_raise.side_effect = fake_run
+
     # Invoke CLI command
     runner = CliRunner()
     result = runner.invoke(sonic_installer.commands["install"], [sonic_image_filename, "-y"])
     print(result.output)
 
     assert result.exit_code == 0
+    with open(f"{new_image_folder}/sonic-config/sonic-environment") as env_file:
+        assert env_file.read() == SAFE_SONIC_ENV + "\n"
     mock_bootloader_verify_image_sign_fail = mock_bootloader
     mock_bootloader_verify_image_sign_fail.verify_image_sign = Mock(return_value=False)
     get_bootloader.return_value=mock_bootloader_verify_image_sign_fail
@@ -98,7 +109,11 @@ def test_install(
     expected_call_list = [
         call(["mkdir", "-p", mounted_image_folder]),
         call(["mount", "-t", "squashfs", mounted_image_folder, mounted_image_folder]),
-        call(["sonic-cfggen", "-d", "-y", f"{mounted_image_folder}/etc/sonic/sonic_version.yml", "-t", f"{mounted_image_folder}/usr/share/sonic/templates/sonic-environment.j2"]),
+        call([
+            "sonic-cfggen", "-d", "--redis-unix-socket",
+            "-y", f"{mounted_image_folder}/etc/sonic/sonic_version.yml",
+            "-t", f"{mounted_image_folder}/usr/share/sonic/templates/sonic-environment.j2",
+        ]),
         call(["umount", "-r", "-f", mounted_image_folder], raise_exception=True),
         call(["rm", "-rf", mounted_image_folder], raise_exception=True),
         call(["mkdir", "-p", mounted_image_folder]),
@@ -147,6 +162,48 @@ def test_install(
         call(["rm", "-rf", mounted_image_folder], raise_exception=False),
     ]
     assert run_command_or_raise.call_args_list == expected_call_list
+
+
+def _env_bootloader(image_dir):
+    bootloader = Mock()
+    bootloader.get_image_path = Mock(return_value=str(image_dir))
+
+    @contextmanager
+    def rootfs_path_mock(path):
+        yield "/host/image_2/fs.squashfs"
+
+    bootloader.get_rootfs_path = rootfs_path_mock
+    return bootloader
+
+
+def _render(sonic_env):
+    def fake_run(argv, **kwargs):
+        if argv[0] == "sonic-cfggen":
+            return sonic_env
+        return DEFAULT
+    return fake_run
+
+
+@patch("sonic_installer.main.run_command_or_raise")
+def test_update_sonic_environment_writes_safe_render(run_command_or_raise, tmp_path):
+    run_command_or_raise.side_effect = _render(SAFE_SONIC_ENV)
+    update_sonic_environment(_env_bootloader(tmp_path), "SONiC-OS-image_2")
+    assert (tmp_path / "sonic-config" / "sonic-environment").read_text() == SAFE_SONIC_ENV + "\n"
+
+
+@pytest.mark.parametrize("sonic_env", [
+    "SONIC_VERSION=image_2\nPLATFORM=x86_64-kvm_x86_64-r0\nHWSKU=x -v /:/host",
+    "SONIC_VERSION=image_2\nPLATFORM=x86_64-kvm_x86_64-r0\nHWSKU=Force10-S6000\nPATH=/tmp/evil",
+    "SONIC_VERSION=image_2\nPLATFORM=..\nHWSKU=Force10-S6000",
+])
+@patch("sonic_installer.main.run_command_or_raise")
+def test_update_sonic_environment_refuses_unsafe_render(run_command_or_raise, tmp_path, sonic_env):
+    run_command_or_raise.side_effect = _render(sonic_env)
+    update_sonic_environment(_env_bootloader(tmp_path), "SONiC-OS-image_2")
+    assert not (tmp_path / "sonic-config").exists()
+    # The squashfs mount is still cleaned up on the refusal path.
+    assert call(["rm", "-rf", "/tmp/image-image_2-fs"], raise_exception=True) in run_command_or_raise.call_args_list
+
 
 @patch("sonic_installer.main.get_bootloader")
 def test_set_fips(get_bootloader):

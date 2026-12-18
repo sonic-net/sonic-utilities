@@ -17,7 +17,8 @@ How:
         4.1) Collect subscribe messages for a second
         4.2) check diff against the subscribe messages
     5) Rule out local interfaces & default routes
-    6) If still outstanding diffs, report failure.
+    6) Confirm outstanding diffs against fresh snapshots after two seconds.
+       Report only the same prefix/category in both comparisons.
 
 To verify:
     Run this tool in SONiC switch and watch the result. In case of failure
@@ -34,10 +35,12 @@ To verify:
 
 """
 
+from utilities_common.redis_transport import cli_uses_unix_socket
 import argparse
 from enum import Enum
 import ipaddress
 import json
+import math
 import os
 import re
 import sys
@@ -61,6 +64,7 @@ ASIC_TABLE_NAME = 'ASIC_STATE'
 ASIC_KEY_PREFIX = 'SAI_OBJECT_TYPE_ROUTE_ENTRY:'
 
 SUBSCRIBE_WAIT_SECS = 1
+ROUTE_CONFIRM_WAIT_SECS = 2
 
 # Max of 2 minutes on normal devices and 5 minutes on virtual chassis
 TIMEOUT_SECONDS = 120 if not device_info.is_virtual_chassis() else 360
@@ -274,13 +278,14 @@ def get_subscribe_updates(selector, subs):
     """
     adds = []
     deletes = []
-    t_end = time.time() + SUBSCRIBE_WAIT_SECS
-    t_wait = SUBSCRIBE_WAIT_SECS
+    deadline = time.monotonic() + SUBSCRIBE_WAIT_SECS
 
-    while t_wait > 0:
-        selector.select(t_wait)
-        t_wait = int(t_end - time.time())
-        while True:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        selector.select(math.ceil(remaining * 1000))
+        while time.monotonic() < deadline:
             key, op, val = subs.pop()
             if not key:
                 break
@@ -305,7 +310,7 @@ def get_appdb_routes(namespace):
     helper to read route table from APPL-DB.
     :return list of sorted routes with prefix ensured
     """
-    db = swsscommon.DBConnector(APPL_DB_NAME, REDIS_TIMEOUT_MSECS, True, namespace)
+    db = swsscommon.DBConnector(APPL_DB_NAME, REDIS_TIMEOUT_MSECS, False, namespace)
     print_message(syslog.LOG_DEBUG, "APPL DB connected for routes")
     tbl = swsscommon.Table(db, 'ROUTE_TABLE')
     keys = tbl.getKeys()
@@ -328,7 +333,7 @@ def get_asicdb_routes(namespace):
     as well initiate selector for ASIC-DB:ASIC-state updates.
     :return (selector,  subscriber, <list of sorted routes>)
     """
-    db = swsscommon.DBConnector(ASIC_DB_NAME, REDIS_TIMEOUT_MSECS, True, namespace)
+    db = swsscommon.DBConnector(ASIC_DB_NAME, REDIS_TIMEOUT_MSECS, False, namespace)
     subs = swsscommon.SubscriberStateTable(db, ASIC_TABLE_NAME)
     print_message(syslog.LOG_DEBUG, "ASIC DB {} connected".format(namespace))
 
@@ -353,7 +358,7 @@ def get_appdb_sids(namespace):
     helper to read SIDs table from APPL-DB.
     :return list of sorted SIDs with prefix ensured
     """
-    db = swsscommon.DBConnector(APPL_DB_NAME, REDIS_TIMEOUT_MSECS, True, namespace)
+    db = swsscommon.DBConnector(APPL_DB_NAME, REDIS_TIMEOUT_MSECS, False, namespace)
     print_message(syslog.LOG_DEBUG, "APPL DB connected for sids")
     tbl = swsscommon.Table(db, 'SRV6_MY_SID_TABLE')
     keys = tbl.getKeys()
@@ -368,7 +373,7 @@ def get_asicdb_sids(namespace):
     helper to read SIDs table from APPL-DB.
     :return list of sorted SIDs with prefix ensured
     """
-    db = swsscommon.DBConnector(ASIC_DB_NAME, REDIS_TIMEOUT_MSECS, True, namespace)
+    db = swsscommon.DBConnector(ASIC_DB_NAME, REDIS_TIMEOUT_MSECS, False, namespace)
     print_message(syslog.LOG_DEBUG, "ASIC DB connected for sids")
     tbl = swsscommon.Table(db, ASIC_TABLE_NAME)
     keys = tbl.getKeys()
@@ -398,7 +403,7 @@ def is_suppress_fib_pending_enabled(namespace):
     """
     Returns True if FIB suppression is enabled, False otherwise
     """
-    cfg_db = multi_asic.connect_config_db_for_ns(namespace)
+    cfg_db = multi_asic.connect_config_db_for_ns(namespace, use_tcp=not cli_uses_unix_socket())
     state = cfg_db.get_entry('DEVICE_METADATA', 'localhost').get('suppress-fib-pending')
 
     return state == 'enabled'
@@ -546,7 +551,7 @@ def get_interfaces(namespace):
     helper to read interface table from APPL-DB.
     :return sorted list of IP addresses with added prefix
     """
-    db = swsscommon.DBConnector(APPL_DB_NAME, REDIS_TIMEOUT_MSECS, True, namespace)
+    db = swsscommon.DBConnector(APPL_DB_NAME, REDIS_TIMEOUT_MSECS, False, namespace)
     print_message(syslog.LOG_DEBUG, "APPL DB connected for interfaces")
     tbl = swsscommon.Table(db, 'INTF_TABLE')
     keys = tbl.getKeys()
@@ -587,7 +592,7 @@ def get_local_p2p_ips(namespace):
     helper to read p2p local IPs from interface table in APPL-DB.
     :return sorted list of local p2p IP addresses
     """
-    db = swsscommon.DBConnector(APPL_DB_NAME, REDIS_TIMEOUT_MSECS, True, namespace)
+    db = swsscommon.DBConnector(APPL_DB_NAME, REDIS_TIMEOUT_MSECS, False, namespace)
     print_message(syslog.LOG_DEBUG, "APPL DB connected for interfaces")
     tbl = swsscommon.Table(db, 'INTF_TABLE')
     keys = tbl.getKeys()
@@ -638,7 +643,7 @@ def filter_out_local_interfaces(namespace, keys):
     chassis_local_intfs = chassis.get_chassis_local_interfaces()
     local_if_lst.update(set(chassis_local_intfs))
 
-    db = swsscommon.DBConnector(APPL_DB_NAME, REDIS_TIMEOUT_MSECS, True, namespace)
+    db = swsscommon.DBConnector(APPL_DB_NAME, REDIS_TIMEOUT_MSECS, False, namespace)
     tbl = swsscommon.Table(db, 'ROUTE_TABLE')
 
     for k in keys:
@@ -671,7 +676,7 @@ def filter_out_voq_neigh_routes(namespace, keys):
     rt = []
     local_if_re = [r'Ethernet-IB\d+']
 
-    db = swsscommon.DBConnector(APPL_DB_NAME, REDIS_TIMEOUT_MSECS, True, namespace)
+    db = swsscommon.DBConnector(APPL_DB_NAME, REDIS_TIMEOUT_MSECS, False, namespace)
     tbl = swsscommon.Table(db, 'ROUTE_TABLE')
 
     for k in keys:
@@ -710,7 +715,7 @@ def filter_out_vnet_routes(namespace, routes):
     :param routes: list of routes to filter
     :return filtered list of routes.
     """
-    db = swsscommon.DBConnector('APPL_DB', REDIS_TIMEOUT_MSECS, True, namespace)
+    db = swsscommon.DBConnector('APPL_DB', REDIS_TIMEOUT_MSECS, False, namespace)
 
     vnet_route_table = swsscommon.Table(db, 'VNET_ROUTE_TABLE')
     vnet_route_tunnel_table = swsscommon.Table(db, 'VNET_ROUTE_TUNNEL_TABLE')
@@ -741,12 +746,12 @@ def is_dualtor(config_db):
 
 def filter_out_standalone_tunnel_routes(namespace, routes):
 
-    config_db = multi_asic.connect_config_db_for_ns(namespace)
+    config_db = multi_asic.connect_config_db_for_ns(namespace, use_tcp=not cli_uses_unix_socket())
 
     if not is_dualtor(config_db):
         return routes
 
-    app_db = swsscommon.DBConnector('APPL_DB', REDIS_TIMEOUT_MSECS, True, namespace)
+    app_db = swsscommon.DBConnector('APPL_DB', REDIS_TIMEOUT_MSECS, False, namespace)
     neigh_table = swsscommon.Table(app_db, 'NEIGH_TABLE')
     neigh_keys = neigh_table.getKeys()
     standalone_tunnel_route_ips = []
@@ -781,7 +786,7 @@ def is_feature_bgp_enabled(namespace):
     Check if bgp feature is enabled or disabled.
     Return True if enabled else False.
     """
-    cfg_db = multi_asic.connect_config_db_for_ns(namespace)
+    cfg_db = multi_asic.connect_config_db_for_ns(namespace, use_tcp=not cli_uses_unix_socket())
     feature_table = cfg_db.get_table("FEATURE")
     bgp_enabled = False
     if 'bgp' in feature_table:
@@ -848,7 +853,7 @@ def mitigate_installed_not_offloaded_frr_routes(namespace, missed_frr_rt, rt_app
     All of the above mentioned cases must be considered as a bug, but even in that case we will report an error in the log but
     given that this script ensures the route is installed in the hardware it will automitigate such a bug.
     """
-    db = swsscommon.DBConnector('APPL_STATE_DB', REDIS_TIMEOUT_MSECS, True, namespace)
+    db = swsscommon.DBConnector('APPL_STATE_DB', REDIS_TIMEOUT_MSECS, False, namespace, True)
     response_producer = swsscommon.NotificationProducer(db, f'{APPL_DB_NAME}_{swsscommon.APP_ROUTE_TABLE_NAME}_RESPONSE_CHANNEL')
     for entry in [entry for entry in missed_frr_rt if entry['prefix'] in rt_appl]:
         fvs = swsscommon.FieldValuePairs([('err_str', 'SWSS_RC_SUCCESS'), ('protocol', entry['protocol'])])
@@ -881,7 +886,7 @@ def filter_out_soc_ip_routes(namespace, routes):
     will use the kernel routing table), but still provide connectivity to any external
     traffic in case of a link issue (since this traffic will be forwarded by the ASIC).
     """
-    config_db = multi_asic.connect_config_db_for_ns(namespace)
+    config_db = multi_asic.connect_config_db_for_ns(namespace, use_tcp=not cli_uses_unix_socket())
 
     if not is_dualtor(config_db):
         return routes
@@ -901,7 +906,7 @@ def filter_out_soc_ip_routes(namespace, routes):
 
 def get_vlan_neighbors(namespace):
     """Return a list of VLAN neighbors."""
-    db = swsscommon.DBConnector(APPL_DB_NAME, REDIS_TIMEOUT_MSECS, True, namespace)
+    db = swsscommon.DBConnector(APPL_DB_NAME, REDIS_TIMEOUT_MSECS, False, namespace)
     print_message(syslog.LOG_DEBUG, "APPL DB connected for neighbors")
     tbl = swsscommon.Table(db, 'NEIGH_TABLE')
     neigh_entries = tbl.getKeys()
@@ -930,7 +935,7 @@ def filter_out_vlan_neigh_route_miss(namespace, rt_appl_miss, rt_asic_miss):
                 updated_routes.append(route)
         return updated_routes, ignored_routes
 
-    config_db = multi_asic.connect_config_db_for_ns(namespace)
+    config_db = multi_asic.connect_config_db_for_ns(namespace, use_tcp=not cli_uses_unix_socket())
 
     if is_dualtor(config_db):
         vlan_neighs = set(get_vlan_neighbors(namespace))
@@ -942,7 +947,7 @@ def filter_out_vlan_neigh_route_miss(namespace, rt_appl_miss, rt_asic_miss):
     return rt_appl_miss, rt_asic_miss
 
 
-def check_routes_for_namespace(namespace):
+def get_route_db_mismatches(namespace):
     """
     Process a Single Namespace:
     The heart of this script which runs the checks.
@@ -956,11 +961,7 @@ def check_routes_for_namespace(namespace):
     If there are still some unjustifiable diffs, between APPL & ASIC DB,
     related to routes report failure, else all good.
 
-    If there are FRR routes that aren't marked offloaded but all APPL & ASIC DB
-    routes are in sync report failure and perform a mitigation action.
-
-    :return (0, None) on success, else (-1, results) where results holds
-    the unjustifiable entries.
+    :return Mismatches, subscriber additions/deletions, and APPL-DB routes.
     """
 
     results = {}
@@ -969,11 +970,6 @@ def check_routes_for_namespace(namespace):
     intf_appl_miss = []
     rt_appl_miss = []
     rt_asic_miss = []
-    rt_frr_miss = []
-    rt_frr_failed = []
-
-    rt_frr_miss, rt_frr_failed = check_frr_pending_routes(namespace)
-
     selector, subs, rt_asic = get_asicdb_routes(namespace)
 
     rt_appl = get_appdb_routes(namespace)
@@ -1031,6 +1027,32 @@ def check_routes_for_namespace(namespace):
     if rt_asic_miss:
         results["Unaccounted_ROUTE_ENTRY_TABLE_entries"] = rt_asic_miss
 
+    return results, adds, deletes, rt_appl
+
+
+def check_routes_for_namespace(namespace):
+    """Confirm database mismatches without repeating FRR actions."""
+    rt_frr_miss, rt_frr_failed = check_frr_pending_routes(namespace)
+    results, adds, deletes, rt_appl = get_route_db_mismatches(namespace)
+    latest_db_results = results
+
+    if results:
+        print_message(syslog.LOG_INFO,
+                      "Confirming route database mismatches for namespace {}".format(namespace))
+        time.sleep(ROUTE_CONFIRM_WAIT_SECS)
+        confirmed, adds, deletes, rt_appl = get_route_db_mismatches(namespace)
+        latest_db_results = confirmed
+        results = {
+            category: sorted(set(prefixes).intersection(confirmed.get(category, [])))
+            for category, prefixes in results.items()
+        }
+        results = {category: prefixes for category, prefixes in results.items() if prefixes}
+
+    has_route_mismatch = (
+        "missed_ROUTE_TABLE_routes" in latest_db_results or
+        "Unaccounted_ROUTE_ENTRY_TABLE_entries" in latest_db_results
+    )
+
     if rt_frr_miss:
         results["missed_FRR_routes"] = rt_frr_miss
 
@@ -1038,7 +1060,7 @@ def check_routes_for_namespace(namespace):
         results["failed_FRR_routes"] = rt_frr_failed
 
     if results:
-        if rt_frr_miss and not rt_appl_miss and not rt_asic_miss:
+        if rt_frr_miss and not has_route_mismatch:
             print_message(syslog.LOG_ERR, "Some routes are not set offloaded in FRR{} \
                           but all routes in APPL_DB and ASIC_DB are in sync".format(namespace))
             if is_suppress_fib_pending_enabled(namespace):
