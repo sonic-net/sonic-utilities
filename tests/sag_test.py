@@ -19,6 +19,13 @@ MacAddress    Interfaces
 ------------  ------------
 """
 
+show_sag_output_no_vlan = """\
+Static Anycast Gateway Information
+MacAddress         Interfaces
+-----------------  ------------
+00:11:22:33:44:55  N/A
+"""
+
 
 def disable_vlan_static_anycast(db, vlan_name="Vlan1000"):
     vlan_entry = db.cfgdb.get_entry("VLAN_INTERFACE", vlan_name)
@@ -153,6 +160,18 @@ class TestSag(object):
             f"Output:{result.output}"
         )
         assert result.output == show_sag_output
+
+    def test_show_sag_mac_with_no_vlan(self):
+        runner = CliRunner()
+        db = Db()
+        disable_vlan_static_anycast(db)
+
+        result = runner.invoke(show.cli.commands["static-anycast-gateway"], [], obj=db)
+        assert result.exit_code == 0, (
+            f"invalid show sag with code {type(result.exit_code)}:{result.exit_code} "
+            f"Output:{result.output}"
+        )
+        assert result.output == show_sag_output_no_vlan
 
     def test_show_sag_missing_global_mac_with_enabled_vlan(self):
         runner = CliRunner()
