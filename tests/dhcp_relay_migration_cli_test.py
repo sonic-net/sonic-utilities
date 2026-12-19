@@ -130,18 +130,25 @@ def test_relay_failure_isolated_and_readiness_scoped_to_namespace(monkeypatch, n
         elif failure == "saved":
             saved.side_effect = OSError("No space left on device")
         migrator.migrate_dhcp_relay()
-    connector.assert_called_once_with(use_unix_socket_path=True, namespace=namespace)
-    assert state.set.call_args_list[0].args[2:] == ("state", "pending")
-    writes = {(call.args[2], call.args[3]) for call in state.set.call_args_list}
-    assert ("state", "pending") in writes
-    assert ("state", "failed" if failure else "ready") in writes
+    connector.assert_called_once_with(use_unix_socket_path=True, namespace=namespace, authenticate=True)
+    state.set.assert_not_called()
+    assert state.hmset.call_count == 2
     with open("/proc/sys/kernel/random/boot_id") as stream:
-        assert ("boot_id", stream.read().strip()) in writes
+        boot_id = stream.read().strip()
+    records = []
+    for call in state.hmset.call_args_list:
+        assert call.args[:2] == (state.STATE_DB, migration.MIGRATION_STATE_KEY)
+        record = call.args[2]
+        assert set(record) == {"state", "boot_id", "error"}
+        assert record["boot_id"] == boot_id
+        assert "\n" not in record["error"] and "\r" not in record["error"]
+        records.append(record)
+    assert records[0] == {"state": "pending", "boot_id": boot_id, "error": ""}
+    assert records[1]["state"] == ("failed" if failure else "ready")
     if failure:
-        assert ("state", "ready") not in writes
-        assert any(field == "error" and value for field, value in writes)
-        assert all("\n" not in value and "\r" not in value for field, value in writes if field == "error")
+        assert records[1]["error"]
     else:
+        assert records[1]["error"] == ""
         suffix = namespace.removeprefix("asic") if namespace else ""
         saved.assert_called_once_with("/etc/sonic/config_db{}.json".format(suffix))
 
@@ -216,3 +223,52 @@ def test_explicit_relay_migration_command_reports_failure(monkeypatch, success):
             pytest.raises(SystemExit) as result:
         db_migrator.main()
     assert result.value.code == (0 if success else 1)
+
+
+@pytest.mark.parametrize("num_asics", [1, 2])
+def test_native_config_load_requests_writer_authentication(tmp_path, monkeypatch, num_asics):
+    monkeypatch.setattr(migration, "native_only", lambda: True)
+    monkeypatch.setattr(config.multi_asic, "get_num_asics", lambda: num_asics)
+    monkeypatch.setattr(config.multi_asic, "is_multi_asic", lambda: num_asics > 1)
+    namespaces = [None] + (["asic0", "asic1"] if num_asics > 1 else [])
+    paths = []
+    for index in range(len(namespaces)):
+        path = tmp_path / "config_{}.json".format(index)
+        path.write_text("{}")
+        paths.append(str(path))
+    with mock.patch.object(config, "ConfigDBConnector") as connector, \
+            mock.patch.object(migration, "load_config") as load:
+        result = CliRunner().invoke(config.config.commands["load"], ["-y", ",".join(paths)])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert connector.call_args_list == [
+        mock.call(use_unix_socket_path=True, namespace=namespace, authenticate=True) for namespace in namespaces]
+    assert connector.return_value.connect.call_count == len(namespaces)
+    assert load.call_count == len(namespaces)
+
+
+def test_native_config_load_reports_exhausted_retries(tmp_path, monkeypatch):
+    path = tmp_path / "config_db.json"
+    path.write_text("{}")
+    monkeypatch.setattr(migration, "native_only", lambda: True)
+    with mock.patch.object(config, "ConfigDBConnector"), \
+            mock.patch.object(migration, "load_config",
+                              side_effect=migration.ConcurrentConfigUpdateError("retry import")):
+        result = CliRunner().invoke(config.config.commands["load"], ["-y", str(path)])
+    assert result.exit_code != 0
+    assert "retry import" in result.output
+
+
+def test_general_migration_does_not_propagate_relay_only_failure(monkeypatch):
+    import db_migrator
+    migrator = db_migrator.DBMigrator.__new__(db_migrator.DBMigrator)
+    migrator.namespace = None
+    migrator.configDB = mock.Mock()
+    migrator.get_version = lambda: "version_202605_01"
+    migrator.common_migration_ops = mock.Mock()
+    monkeypatch.setattr(migration, "native_only", lambda: True)
+    with mock.patch.object(db_migrator, "SonicV2Connector") as connector, \
+            mock.patch.object(migration, "migrate_database", side_effect=ValueError("invalid helper")), \
+            mock.patch.object(migration, "migrate_saved_config") as saved:
+        assert migrator.migrate() is None
+    saved.assert_not_called()
+    assert connector.return_value.hmset.call_args.args[2]["state"] == "failed"

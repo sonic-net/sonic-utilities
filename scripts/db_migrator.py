@@ -1507,13 +1507,12 @@ class DBMigrator():
         """
         if not dhcp_relay_migration.native_only():
             return
-        state = SonicV2Connector(use_unix_socket_path=True, namespace=self.namespace)
+        state = SonicV2Connector(use_unix_socket_path=True, namespace=self.namespace, authenticate=True)
         state.connect(state.STATE_DB)
         key = dhcp_relay_migration.MIGRATION_STATE_KEY
         with open("/proc/sys/kernel/random/boot_id") as stream:
             boot_id = stream.read().strip()
-        state.set(state.STATE_DB, key, "state", "pending")
-        state.set(state.STATE_DB, key, "boot_id", boot_id)
+        state.hmset(state.STATE_DB, key, {"state": "pending", "boot_id": boot_id, "error": ""})
         try:
             dhcp_relay_migration.migrate_database(self.configDB)
             suffix = self.namespace.removeprefix("asic") if self.namespace else ""
@@ -1522,15 +1521,21 @@ class DBMigrator():
             # A failed relay import must not block management, swss or routing.
             # start_dhcp4relay.sh refuses to run until this is repaired.
             error = " ".join(str(exc).splitlines())
-            state.set(state.STATE_DB, key, "error", error)
-            state.set(state.STATE_DB, key, "state", "failed")
+            state.hmset(state.STATE_DB, key, {"state": "failed", "boot_id": boot_id, "error": error})
             log.log_error("DHCP relay conversion failed in {}: {}".format(self.namespace or "host", error))
             return False
-        state.set(state.STATE_DB, key, "error", "")
-        state.set(state.STATE_DB, key, "state", "ready")
+        state.hmset(state.STATE_DB, key, {"state": "ready", "boot_id": boot_id, "error": ""})
         return True
 
     def migrate(self):
+        """Run shared migrations without making relay conversion a boot blocker.
+
+        Shared migration errors propagate. A False result from relay conversion
+        or saved-file migration is deliberately ignored here so other services
+        can start. Those failures are logged and recorded in STATE_DB, and the
+        relay startup check requires readiness. Use -o migrate_dhcp_relay for a
+        nonzero exit on relay conversion failure.
+        """
         version = self.get_version()
         log.log_info('Upgrading from version ' + version)
         while version:

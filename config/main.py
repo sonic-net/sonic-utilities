@@ -2163,11 +2163,12 @@ def load(filename, yes):
             return
 
         if dhcp_relay_migration.native_only():
-            config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace)
+            config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace, authenticate=True)
             config_db.connect()
             try:
                 dhcp_relay_migration.load_config(config_db, read_json_file(file))
-            except (ValueError, sonic_yang.SonicYangException) as exc:
+            except (ValueError, sonic_yang.SonicYangException,
+                    dhcp_relay_migration.ConcurrentConfigUpdateError) as exc:
                 raise click.ClickException(str(exc)) from exc
             continue
 

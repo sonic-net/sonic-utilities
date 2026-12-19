@@ -1,6 +1,7 @@
 """Normalize ISC-era DHCPv4 configuration on images that contain only dhcp4relay."""
 
 import copy
+from contextlib import contextmanager
 import ipaddress
 import json
 import os
@@ -11,10 +12,15 @@ NATIVE_ONLY_MARKER = "/usr/share/sonic/dhcpv4-relay-native-only"
 SELECTOR = "has_sonic_dhcpv4_relay"
 ISC_DEFAULTS = {"agent_relay_mode": "discard", "max_hop_count": "10"}
 MIGRATION_STATE_KEY = "DHCP_RELAY_MIGRATION|STATE"
+MAX_TRANSACTION_ATTEMPTS = 3
 RELAY_CONFIG_TABLES = {
     "DHCPV4_RELAY", "VLAN", "PORT", "PORTCHANNEL", "LOOPBACK_INTERFACE",
     "VRF", "DEVICE_METADATA",
 }
+
+
+class ConcurrentConfigUpdateError(RuntimeError):
+    """The configuration changed during every allowed conversion attempt."""
 
 
 def native_only():
@@ -172,30 +178,33 @@ def _redis_fields(fields):
     return result or {"NULL": "NULL"}
 
 
+@contextmanager
 def _transaction_client(config_db):
     client = config_db.get_redis_client(config_db.CONFIG_DB)
     if hasattr(client, "transaction"):
-        return client
-    # Native SWSS exposes a DBConnector here, while older swsssdk returns
-    # redis.Redis. WATCH/MULTI needs a redis-py connection to the same DB.
+        # Older swsssdk supplies its existing redis-py client and login.
+        yield client
+        return
+    # Native SWSS supplies a DBConnector. Keep the redis-py transaction on
+    # the same namespace, with peer verification and writer login in C++.
     from redis import Redis
+    from swsscommon.redis import connection_pool
     from swsscommon.swsscommon import SonicDBConfig
     name = client.getDbName() or "CONFIG_DB"
-    socket = SonicDBConfig.getDbSock(name, client.getNamespace())
+    socket = SonicDBConfig.getDbSock(name, config_db.getNamespace())
     if not socket:
         raise ValueError("A local ConfigDB socket is required for DHCP relay conversion")
-    return Redis(unix_socket_path=socket, db=client.getDbId(), decode_responses=True)
+    pool = connection_pool(unix_socket_path=socket, authenticate=True,
+                           db=client.getDbId(), decode_responses=True)
+    try:
+        yield Redis(connection_pool=pool)
+    finally:
+        pool.disconnect()
 
 
 def _commit(config_db, transform, validate, extra_keys=()):
-    client = _transaction_client(config_db)
-    watched = set(client.scan_iter())
-    watched.update(extra_keys)
-    watched.add("DEVICE_METADATA|localhost")
-    for key in client.scan_iter(match="VLAN|*"):
-        if isinstance(key, bytes):
-            key = key.decode()
-        watched.add("DHCPV4_RELAY|" + key.split("|", 1)[1])
+    """Validate a watched snapshot, with a finite retry budget under write churn."""
+    from redis.exceptions import WatchError
 
     def convert(pipe):
         before = config_db.get_config()
@@ -217,7 +226,28 @@ def _commit(config_db, transform, validate, extra_keys=()):
             if fields is not None:
                 pipe.hset(key, mapping=_redis_fields(fields))
 
-    client.transaction(convert, *watched)
+    with _transaction_client(config_db) as client:
+        for _ in range(MAX_TRANSACTION_ATTEMPTS):
+            # Validation can inspect referenced tables. Retain the broad
+            # snapshot watch, but never repeat validation indefinitely.
+            watched = set(client.scan_iter())
+            watched.update(extra_keys)
+            watched.add("DEVICE_METADATA|localhost")
+            for key in client.scan_iter(match="VLAN|*"):
+                if isinstance(key, bytes):
+                    key = key.decode()
+                watched.add("DHCPV4_RELAY|" + key.split("|", 1)[1])
+            with client.pipeline() as pipe:
+                try:
+                    pipe.watch(*watched)
+                    convert(pipe)
+                    pipe.execute()
+                    return
+                except WatchError:
+                    continue
+    raise ConcurrentConfigUpdateError(
+        "ConfigDB changed during all {} DHCP relay conversion attempts; retry the operation".format(
+            MAX_TRANSACTION_ATTEMPTS))
 
 
 def migrate_database(config_db, validate=validate_relay_config):

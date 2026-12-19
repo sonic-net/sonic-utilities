@@ -2,6 +2,9 @@ import copy
 import os
 import subprocess
 import time
+import sys
+from types import ModuleType, SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -280,3 +283,95 @@ def test_lowercase_true_import_uses_isc_helpers(database):
     }, validate=lambda data: None)
     assert database.client.hgetall("DHCPV4_RELAY|Vlan1000") == {
         "dhcpv4_servers@": "192.0.2.3", "agent_relay_mode": "discard", "max_hop_count": "10"}
+
+
+def test_continuous_write_conflicts_have_a_finite_retry_budget(database):
+    calls = []
+
+    def conflict(config):
+        calls.append(config)
+        database.client.hset("VLAN|Vlan1000", "description", "concurrent-{}".format(len(calls)))
+
+    with pytest.raises(migration.ConcurrentConfigUpdateError, match="retry the operation"):
+        migration.migrate_database(database, validate=conflict)
+    assert len(calls) == migration.MAX_TRANSACTION_ATTEMPTS
+    assert database.client.hget("VLAN|Vlan1000", "dhcp_servers@") == "192.0.2.1"
+    assert database.client.hget("DEVICE_METADATA|localhost", migration.SELECTOR) == "False"
+    assert not database.client.exists("DHCPV4_RELAY|Vlan1000")
+    # No failed attempt leaves MULTI/WATCH active on a pooled connection.
+    assert database.client.ping()
+
+
+@pytest.fixture
+def native_pool_api(monkeypatch):
+    sdk = ModuleType("swsscommon.swsscommon")
+    sdk.SonicDBConfig = SimpleNamespace(getDbSock=mock.Mock(return_value="/run/redis-asic/redis.sock"))
+    adapter = ModuleType("swsscommon.redis")
+    adapter.connection_pool = mock.Mock()
+    package = ModuleType("swsscommon")
+    package.__path__ = []
+    package.swsscommon = sdk
+    package.redis = adapter
+    for name, module in [("swsscommon", package), ("swsscommon.swsscommon", sdk),
+                         ("swsscommon.redis", adapter)]:
+        monkeypatch.setitem(sys.modules, name, module)
+    return sdk.SonicDBConfig.getDbSock, adapter.connection_pool
+
+
+@pytest.mark.parametrize("namespace", ["", "asic0", "asic1"])
+@pytest.mark.parametrize("failure", [False, True])
+def test_native_transaction_pool_authenticates_and_uses_owner_namespace(native_pool_api, namespace, failure):
+    socket_lookup, factory = native_pool_api
+    # A numeric DBConnector can lose the owner's namespace. Do not resolve its
+    # endpoint using this empty value on an ASIC instance.
+    connector = mock.Mock(spec=["getDbName", "getDbId", "getNamespace"])
+    connector.getDbName.return_value = ""
+    connector.getDbId.return_value = 4
+    connector.getNamespace.return_value = ""
+    database = mock.Mock(CONFIG_DB="CONFIG_DB")
+    database.get_redis_client.return_value = connector
+    database.getNamespace.return_value = namespace
+    with mock.patch("redis.Redis") as redis_class:
+        if failure:
+            with pytest.raises(ValueError, match="injected failure"):
+                with migration._transaction_client(database):
+                    raise ValueError("injected failure")
+        else:
+            with migration._transaction_client(database) as client:
+                assert client is redis_class.return_value
+        redis_class.assert_called_once_with(connection_pool=factory.return_value)
+    socket_lookup.assert_called_once_with("CONFIG_DB", namespace)
+    factory.assert_called_once_with(unix_socket_path="/run/redis-asic/redis.sock", authenticate=True,
+                                    db=4, decode_responses=True)
+    factory.return_value.disconnect.assert_called_once_with()
+    connector.getNamespace.assert_not_called()
+
+
+def test_transaction_pool_does_not_fall_back_after_native_login_failure(native_pool_api):
+    from redis.exceptions import AuthenticationError
+    _, factory = native_pool_api
+    connector = mock.Mock(spec=["getDbName", "getDbId"])
+    connector.getDbName.return_value = "CONFIG_DB"
+    connector.getDbId.return_value = 4
+    database = mock.Mock(CONFIG_DB="CONFIG_DB")
+    database.get_redis_client.return_value = connector
+    database.getNamespace.return_value = ""
+    factory.side_effect = AuthenticationError("native writer login failed")
+    with mock.patch("redis.Redis") as redis_class, pytest.raises(AuthenticationError, match="native writer login"):
+        with migration._transaction_client(database):
+            pytest.fail("Failed native authentication must not yield a client")
+    redis_class.assert_not_called()
+
+
+def test_transaction_pool_requires_a_configured_unix_endpoint(native_pool_api):
+    socket_lookup, factory = native_pool_api
+    socket_lookup.return_value = ""
+    connector = mock.Mock(spec=["getDbName"])
+    connector.getDbName.return_value = "CONFIG_DB"
+    database = mock.Mock(CONFIG_DB="CONFIG_DB")
+    database.get_redis_client.return_value = connector
+    database.getNamespace.return_value = "asic0"
+    with pytest.raises(ValueError, match="local ConfigDB socket"):
+        with migration._transaction_client(database):
+            pytest.fail("An unconfigured endpoint must not yield a client")
+    factory.assert_not_called()
