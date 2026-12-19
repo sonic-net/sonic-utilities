@@ -8,6 +8,55 @@ class TestClear(object):
     def setup_method(self):
         print('SETUP')
 
+    @pytest.mark.parametrize('use_socket', [False, True])
+    def test_clear_pbh_statistics_reads_config_db(self, monkeypatch, use_socket):
+        select_socket = MagicMock(return_value=use_socket)
+        config_db = MagicMock()
+        connector = MagicMock(return_value=config_db)
+        read_counters = MagicMock()
+        save_counters = MagicMock()
+        monkeypatch.setattr(clear, 'cli_uses_unix_socket', select_socket)
+        monkeypatch.setattr(clear, 'ConfigDBConnector', connector)
+        monkeypatch.setattr(clear, 'read_pbh_counters', read_counters)
+        monkeypatch.setattr(clear, 'serialize_pbh_counters', save_counters)
+
+        result = CliRunner().invoke(clear.cli, ['pbh', 'statistics'])
+
+        assert result.exit_code == 0, result.output
+        select_socket.assert_called_once_with('CONFIG_DB')
+        connector.assert_called_once_with(use_unix_socket_path=use_socket)
+        config_db.connect.assert_called_once_with()
+        config_db.get_table.assert_called_once_with('PBH_RULE')
+        read_counters.assert_called_once_with(config_db.get_table.return_value)
+        save_counters.assert_called_once_with(read_counters.return_value)
+
+    @pytest.mark.parametrize('is_multi_asic', [False, True])
+    @patch('clear.main.run_command')
+    def test_clear_counters_all_asics(self, run_command, is_multi_asic):
+        with patch('clear.main.multi_asic.is_multi_asic', return_value=is_multi_asic):
+            result = CliRunner().invoke(clear.cli.commands['counters'])
+        assert result.exit_code == 0
+        run_command.assert_called_once_with(['portstat', '-c'])
+
+    @pytest.mark.parametrize('option', ['-n', '--namespace'])
+    @patch('clear.main.run_command')
+    def test_clear_counters_namespace(self, run_command, option):
+        with patch('clear.main.multi_asic.is_multi_asic', return_value=True), \
+                patch('clear.main.multi_asic.get_namespace_list', return_value=['asic0', 'asic1']):
+            result = CliRunner().invoke(clear.cli.commands['counters'], [option, 'asic1'])
+        assert result.exit_code == 0
+        run_command.assert_called_once_with(['portstat', '-c', '-n', 'asic1'])
+
+    @pytest.mark.parametrize('is_multi_asic', [False, True])
+    @patch('clear.main.run_command')
+    def test_clear_counters_invalid_namespace(self, run_command, is_multi_asic):
+        with patch('clear.main.multi_asic.is_multi_asic', return_value=is_multi_asic), \
+                patch('clear.main.multi_asic.get_namespace_list', return_value=['asic0', 'asic1']):
+            result = CliRunner().invoke(clear.cli.commands['counters'], ['-n', 'asic99'])
+        assert result.exit_code != 0
+        assert 'Invalid value' in result.output
+        run_command.assert_not_called()
+
     @patch('clear.main.run_command')
     def test_clear_pg_wm_hdrm(self, run_command):
         runner = CliRunner()
@@ -179,14 +228,12 @@ class TestClear(object):
         print('TEAR DOWN')
 
 
-class TestClearQuaggav4(object):
+class TestClearFrrv4(object):
     def setup_method(self):
         print('SETUP')
 
-    @patch('clear.main.run_command')
-    @patch('clear.main.get_routing_stack', MagicMock(return_value='quagga'))
-    def test_clear_ipv4_quagga(self, run_command):
-        from clear.bgp_quagga_v4 import bgp
+    @patch('clear.bgp_frr_v4.run_command')
+    def test_clear_ipv4_frr(self, run_command):
         runner = CliRunner()
         result = runner.invoke(clear.cli.commands['ip'].commands['bgp'].commands['neighbor'].commands['all'])
         assert result.exit_code == 0
@@ -240,75 +287,12 @@ class TestClearQuaggav4(object):
         print('TEAR DOWN')
 
 
-class TestClearQuaggav6(object):
-    def setup_method(self):
-        print('SETUP')
-
-    @patch('clear.main.run_command')
-    @patch('clear.main.get_routing_stack', MagicMock(return_value='quagga'))
-    def test_clear_ipv6_quagga(self, run_command):
-        from clear.bgp_quagga_v6 import bgp
-        runner = CliRunner()
-        result = runner.invoke(clear.cli.commands['ipv6'].commands['bgp'].commands['neighbor'].commands['all'])
-        assert result.exit_code == 0
-        run_command.assert_called_with(['sudo', 'vtysh', '-c', "clear ipv6 bgp *"])
-
-        result = runner.invoke(clear.cli.commands['ipv6'].commands['bgp'].commands['neighbor'].commands['all'], ['10.0.0.1'])
-        assert result.exit_code == 0
-        run_command.assert_called_with(['sudo', 'vtysh', '-c', "clear ipv6 bgp 10.0.0.1"])
-
-        result = runner.invoke(clear.cli.commands['ipv6'].commands['bgp'].commands['neighbor'].commands['in'])
-        assert result.exit_code == 0
-        run_command.assert_called_with(['sudo', 'vtysh', '-c', "clear ipv6 bgp * in"])
-
-        result = runner.invoke(clear.cli.commands['ipv6'].commands['bgp'].commands['neighbor'].commands['in'], ['10.0.0.1'])
-        assert result.exit_code == 0
-        run_command.assert_called_with(['sudo', 'vtysh', '-c', "clear ipv6 bgp 10.0.0.1 in"])
-
-        result = runner.invoke(clear.cli.commands['ipv6'].commands['bgp'].commands['neighbor'].commands['out'])
-        assert result.exit_code == 0
-        run_command.assert_called_with(['sudo', 'vtysh', '-c', "clear ipv6 bgp * out"])
-
-        result = runner.invoke(clear.cli.commands['ipv6'].commands['bgp'].commands['neighbor'].commands['out'], ['10.0.0.1'])
-        assert result.exit_code == 0
-        run_command.assert_called_with(['sudo', 'vtysh', '-c', "clear ipv6 bgp 10.0.0.1 out"])
-
-        result = runner.invoke(clear.cli.commands['ipv6'].commands['bgp'].commands['neighbor'].commands['soft'].commands['all'])
-        assert result.exit_code == 0
-        run_command.assert_called_with(['sudo', 'vtysh', '-c', "clear ipv6 bgp * soft"])
-
-        result = runner.invoke(clear.cli.commands['ipv6'].commands['bgp'].commands['neighbor'].commands['soft'].commands['all'], ['10.0.0.1'])
-        assert result.exit_code == 0
-        run_command.assert_called_with(['sudo', 'vtysh', '-c', "clear ipv6 bgp 10.0.0.1 soft"])
-
-        result = runner.invoke(clear.cli.commands['ipv6'].commands['bgp'].commands['neighbor'].commands['soft'].commands['in'])
-        assert result.exit_code == 0
-        run_command.assert_called_with(['sudo', 'vtysh', '-c', "clear ipv6 bgp * soft in"])
-
-        result = runner.invoke(clear.cli.commands['ipv6'].commands['bgp'].commands['neighbor'].commands['soft'].commands['in'], ['10.0.0.1'])
-        assert result.exit_code == 0
-        run_command.assert_called_with(['sudo', 'vtysh', '-c', "clear ipv6 bgp 10.0.0.1 soft in"])
-
-        result = runner.invoke(clear.cli.commands['ipv6'].commands['bgp'].commands['neighbor'].commands['soft'].commands['out'])
-        assert result.exit_code == 0
-        run_command.assert_called_with(['sudo', 'vtysh', '-c', "clear ipv6 bgp * soft out"])
-
-        result = runner.invoke(clear.cli.commands['ipv6'].commands['bgp'].commands['neighbor'].commands['soft'].commands['out'], ['10.0.0.1'])
-        assert result.exit_code == 0
-        run_command.assert_called_with(['sudo', 'vtysh', '-c', "clear ipv6 bgp 10.0.0.1 soft out"])
-
-    def teardown_method(self):
-        print('TEAR DOWN')
-
-
 class TestClearFrr(object):
     def setup_method(self):
         print('SETUP')
 
-    @patch('clear.main.run_command')
-    @patch('clear.main.get_routing_stack', MagicMock(return_value='frr'))
+    @patch('clear.bgp_frr_v6.run_command')
     def test_clear_ipv6_frr(self, run_command):
-        from clear.bgp_frr_v6 import bgp
         runner = CliRunner()
         result = runner.invoke(clear.cli.commands['ipv6'].commands['bgp'].commands['neighbor'].commands['all'])
         assert result.exit_code == 0

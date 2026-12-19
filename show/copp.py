@@ -1,6 +1,9 @@
 import click
 import json
 import utilities_common.cli as clicommon
+from utilities_common.redis_transport import cli_uses_unix_socket
+import utilities_common.multi_asic as multi_asic_util
+from utilities_common.general import is_copp_policer_stats_supported
 from swsscommon.swsscommon import SonicV2Connector
 from natsort import natsorted
 from tabulate import tabulate
@@ -49,7 +52,7 @@ def print_single_copp_entry(entry, trap_id=None, group=None):
     click.echo("Red Action.................. {}".format(entry.get("red_action", "")))
 
     if trap_id:
-        state_db = SonicV2Connector()
+        state_db = SonicV2Connector(use_unix_socket_path=cli_uses_unix_socket())
         state_db.connect(state_db.STATE_DB)
         hw_status = get_copp_trap_hw_status(trap_id, state_db)
         click.echo("HW Status................... {}".format(hw_status))
@@ -207,7 +210,7 @@ def configuration(_db, ctx):
     if not merged_group or not merged_traps:
         return
 
-    state_db = SonicV2Connector()
+    state_db = SonicV2Connector(use_unix_socket_path=cli_uses_unix_socket())
     state_db.connect(state_db.STATE_DB)
 
     # Extract all trap_ids and trap_group from merged_traps
@@ -266,3 +269,26 @@ def detailed(_db, trapid, group):
         return
 
     print_single_copp_entry(copp_group, trapid, group)
+
+
+@copp.command('stats')
+@click.option('--namespace', '-n', 'namespace', default=None,
+              type=click.Choice(multi_asic_util.multi_asic_ns_choices()),
+              show_default=True, help='Namespace name or all')
+@click.option('--period', '-p', type=click.IntRange(min=0), default=0, show_default=True,
+              help='Add a PPS column sampled over this many seconds (rounded up to counter poll intervals)')
+def stats(namespace, period):
+    """Show copp policer statistics with per-color breakdown"""
+
+    if not is_copp_policer_stats_supported(namespace):
+        click.echo("COPP policer per-color statistics are not supported on "
+                   "this platform (SAI does not advertise SAI_OBJECT_TYPE_POLICER "
+                   "stats capability).")
+        return
+
+    cmd = ['coppstat']
+    if period:
+        cmd += ['-p', str(period)]
+    if namespace is not None:
+        cmd += ['-n', str(namespace)]
+    clicommon.run_command(cmd)

@@ -1,3 +1,4 @@
+from utilities_common.redis_transport import cli_uses_unix_socket
 import click
 import utilities_common.cli as clicommon
 import utilities_common.dhcp_relay_util as dhcp_relay_util
@@ -11,8 +12,6 @@ from .validated_config_db_connector import ValidatedConfigDBConnector
 from . import stp
 
 ADHOC_VALIDATION = True
-DHCP_RELAY_TABLE = "DHCP_RELAY"
-DHCPV6_SERVERS = "dhcpv6_servers"
 
 #
 # 'vlan' group ('config vlan ...')
@@ -34,12 +33,6 @@ def set_dhcp_relay_table(table, config_db, vlan_name, value):
     config_db.set_entry(table, vlan_name, value)
 
 
-def is_dhcp_relay_running():
-    out, _ = clicommon.run_command(["systemctl", "show", "dhcp_relay.service", "--property", "ActiveState", "--value"],
-                                   return_cmd=True)
-    return out.strip() == "active"
-
-
 def get_config_db_from_context(ctx):
     """
     Extract config_db from context object.
@@ -56,7 +49,7 @@ def get_config_db_from_context(ctx):
         return ctx.obj.cfgdb
 
     # Fallback: connect to database for namespace
-    return multi_asic.connect_config_db_for_ns(namespace)
+    return multi_asic.connect_config_db_for_ns(namespace, use_tcp=False, authenticate=True)
 
 
 def get_namespace_from_context(ctx):
@@ -87,7 +80,7 @@ def get_db_with_namespace(ctx):
         ns_db = ctx.obj.db
     else:
         namespace = get_namespace_from_context(ctx)
-        ns_db = multi_asic.connect_to_all_dbs_for_ns(namespace)
+        ns_db = multi_asic.connect_to_all_dbs_for_ns(namespace, use_tcp=not cli_uses_unix_socket())
 
     return ConfigDbWrapper(config_db, ns_db)
 
@@ -141,17 +134,6 @@ def add_vlan(ctx, vid, multiple):
             set_dhcp_relay_table('VLAN', config_db, vlan, {'vlanid': str(vid)})
 
 
-def is_dhcpv6_relay_config_exist(config_db, vlan_name):
-    keys = config_db.get_keys(DHCP_RELAY_TABLE)
-    if len(keys) == 0 or vlan_name not in keys:
-        return False
-
-    table = config_db.get_entry("DHCP_RELAY", vlan_name)
-    dhcpv6_servers = table.get(DHCPV6_SERVERS, [])
-    if len(dhcpv6_servers) > 0:
-        return True
-
-
 def delete_db_entry(entry_name, db_connector, db_name):
     exists = db_connector.exists(db_name, entry_name)
     if exists:
@@ -184,9 +166,12 @@ def disable_stp_on_vlan(db, vlan_interface):
 @vlan.command('del')
 @click.argument('vid', metavar='<vid>', required=True)
 @click.option('-m', '--multiple', is_flag=True, help="Add Multiple Vlan(s) in Range or in Comma separated list")
+# This option no longer does anything. vlan del used to silently delete the VLAN's DHCP_RELAY (DHCPv6 relay)
+# entry and restart dhcp_relay, and this option made it refuse instead. Now vlan del always refuses, consistent
+# with DHCPV4_RELAY, so the option makes no difference. Kept so scripts that pass it still work.
 @click.option('--no_restart_dhcp_relay', is_flag=True, type=click.BOOL, required=False, default=False,
-              help="If no_restart_dhcp_relay is True, do not restart dhcp_relay while del vlan and \
-                  require dhcpv6 relay of this is empty")
+              help="No effect, kept for compatibility. VLAN deletion fails while the VLAN has DHCP relay "
+                   "configuration")
 @click.pass_context
 def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
     """Delete VLAN"""
@@ -212,11 +197,6 @@ def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
             # Multiple VLANs needs to be referenced
             vlan = 'Vlan{}'.format(vid)
 
-            # Multiple VLANs needs to be checked
-            if no_restart_dhcp_relay:
-                if is_dhcpv6_relay_config_exist(db.cfgdb, vlan):
-                    ctx.fail("Can't delete {} because related DHCPv6 Relay config is exist".format(vlan))
-
             if clicommon.check_if_vlanid_exist(db.cfgdb, vlan) is False:
                 ctx.fail("{} does not exist".format(vlan))
 
@@ -239,17 +219,9 @@ def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
                              "First remove vxlan mapping '{}' assigned to VLAN".format(
                               vid, '|'.join(vxmap_key)))
 
-            if vlan in db.cfgdb.get_table('DHCPV4_RELAY'):
-                ctx.fail(f"{vlan} cannot be removed as it is being used in DHCPV4_RELAY table.")
-            # set dhcpv4_relay table
+            dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db.cfgdb, vlan, 'vlan')
+            # Legacy DHCP servers in the VLAN entry are removed with it
             set_dhcp_relay_table('VLAN', db.cfgdb, vlan, None)
-
-            if not no_restart_dhcp_relay and is_dhcpv6_relay_config_exist(db.cfgdb, vlan):
-                # set dhcpv6_relay table
-                set_dhcp_relay_table('DHCP_RELAY', db.cfgdb, vlan, None)
-                # We need to restart dhcp_relay service after dhcpv6_relay config change
-                if is_dhcp_relay_running():
-                    dhcp_relay_util.handle_restart_dhcp_relay_service()
 
             delete_db_entry("DHCPv6_COUNTER_TABLE|{}".format(vlan), db.db, db.db.STATE_DB)
             delete_db_entry("DHCP_COUNTER_TABLE|{}".format(vlan), db.db, db.db.STATE_DB)
@@ -274,7 +246,10 @@ def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
 def restart_ndppd():
     verify_swss_running_cmd = ['docker', 'container', 'inspect', '-f', '{{.State.Status}}', 'swss']
     docker_exec_cmd = ['docker', 'exec', '-i', 'swss']
-    ndppd_config_gen_cmd = ['sonic-cfggen', '-d', '-t', '/usr/share/sonic/templates/ndppd.conf.j2,/etc/ndppd.conf']
+    ndppd_config_gen_cmd = [
+        'sonic-cfggen', '-d', '--redis-unix-socket',
+        '-t', '/usr/share/sonic/templates/ndppd.conf.j2,/etc/ndppd.conf',
+    ]
     ndppd_restart_cmd = ['supervisorctl', 'restart', 'ndppd']
     ndppd_status_cmd = ["supervisorctl", "status", "ndppd"]
     ndppd_conf_copy_cmd = ['cp', '/usr/share/sonic/templates/ndppd.conf', '/etc/supervisor/conf.d/']

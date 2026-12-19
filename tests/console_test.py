@@ -1143,6 +1143,23 @@ class TestConsutilLib(object):
         assert port.session_pid == "223"
         assert port.session_start_date == "2020/11/2"
 
+    @mock.patch(
+        'consutil.lib.SysInfoProvider.list_active_console_processes',
+        mock.MagicMock(return_value={
+            "1": ("111", "2020/11/1"),
+            "2": ("222", "2020/11/2"),
+        }),
+    )
+    def test_console_port_info_refresh_keeps_target_line_state(self):
+        db = Db()
+
+        port = ConsolePortInfo(DbUtils(db), {"LINE": "1"})
+        port.refresh()
+
+        assert port.busy
+        assert port.session_pid == "111"
+        assert port.session_start_date == "2020/11/1"
+
     @mock.patch('consutil.lib.SysInfoProvider.list_active_console_processes',
                 mock.MagicMock(return_value={"2": ("223", "2020/11/2")}))
     def test_console_port_info_refresh_without_session_idle(self):
@@ -1261,6 +1278,24 @@ class TestConsutilLib(object):
         port.refresh = mock.MagicMock(return_value=None)
         assert port.clear_session()
 
+    def test_console_port_info_clear_session_kills_target_line_only(self):
+        db = Db()
+        port = ConsolePortInfo(DbUtils(db), {"LINE": "72", "baud_rate": "9600"})
+        active_processes = {
+            "72": ("100", "2020/11/1"),
+            "62": ("200", "2020/11/2"),
+        }
+
+        with mock.patch(
+            'consutil.lib.SysInfoProvider.list_active_console_processes',
+            return_value=active_processes,
+        ), mock.patch('consutil.lib.SysInfoProvider.run_command') as run_command:
+            assert port.clear_session()
+
+        run_command.assert_called_once_with(
+            ['sudo', 'kill', '-SIGTERM', '100']
+        )
+
     def test_console_port_info_clear_session_with_existing_session(self):
         db = Db()
         port = ConsolePortInfo(DbUtils(db), {"LINE": "1", "baud_rate": "9600", "CUR_STATE": {"state": "busy"}})
@@ -1269,15 +1304,15 @@ class TestConsutilLib(object):
         port.refresh = mock.MagicMock(return_value=None)
         assert port.clear_session()
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs',
-                mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
+                mock.MagicMock(return_value="dummy_path"))
     @mock.patch('os.path.exists', mock.MagicMock(return_value=False))
     def test_sys_info_provider_init_device_prefix_plugin_nonexists(self):
         SysInfoProvider.init_device_prefix()
         assert SysInfoProvider.DEVICE_PREFIX == "/dev/ttyUSB"
 
-    @mock.patch('sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs',
-                mock.MagicMock(return_value=("dummy_path", None)))
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
+                mock.MagicMock(return_value="dummy_path"))
     @mock.patch('os.path.exists', mock.MagicMock(return_value=True))
     def test_sys_info_provider_init_device_prefix_plugin(self):
         with mock.patch("builtins.open", mock.mock_open(read_data="C0-")):
@@ -1717,10 +1752,8 @@ class TestConsutilMirror(object):
         assert "Target [9] does not exist" in result.output
 
     @mock.patch.dict(os.environ, {"SUDO_USER": "admin"})
-    @mock.patch('os.getuid', mock.MagicMock(side_effect=AssertionError("getuid should not be used under sudo")))
     @mock.patch('os.getpid', mock.MagicMock(return_value=4321))
     @mock.patch('os.geteuid', mock.MagicMock(return_value=0))
-    @mock.patch('pwd.getpwuid', mock.MagicMock(side_effect=AssertionError("getpwuid should not be used under sudo")))
     def test_mirror_start_success_with_options(self):
         runner = CliRunner()
         db = self._db_with_console_ports()
@@ -1732,11 +1765,13 @@ class TestConsutilMirror(object):
                             "timeout": "30m",
                             "remaining": "30m"
                         })) as mock_send:
-            result = runner.invoke(
-                consutil.consutil.commands["mirror"].commands["start"],
-                ['--direction', 'rx', '--timeout', '30m',
-                    '--max-file-size', '128', '1'],
-                obj=db)
+            with mock.patch('os.getuid', side_effect=AssertionError("getuid should not be used under sudo")), \
+                 mock.patch('pwd.getpwuid', side_effect=AssertionError("getpwuid should not be used under sudo")):
+                result = runner.invoke(
+                    consutil.consutil.commands["mirror"].commands["start"],
+                    ['--direction', 'rx', '--timeout', '30m',
+                        '--max-file-size', '128', '1'],
+                    obj=db)
 
         print(result.exit_code)
         print(sys.stderr, result.output)
@@ -1758,7 +1793,6 @@ class TestConsutilMirror(object):
         assert "Remaining: 30m" in result.output
 
     @mock.patch.dict(os.environ, {"SUDO_USER": "admin"})
-    @mock.patch('os.getuid', mock.MagicMock(side_effect=AssertionError("getuid should not be used under sudo")))
     @mock.patch('os.getpid', mock.MagicMock(return_value=4321))
     @mock.patch('os.geteuid', mock.MagicMock(return_value=0))
     def test_mirror_start_uses_protocol_defaults(self):
@@ -1767,8 +1801,9 @@ class TestConsutilMirror(object):
 
         with mock.patch('consutil.main.send_mirror_message',
                         mock.MagicMock(return_value=self._default_start_response())) as mock_send:
-            result = runner.invoke(
-                consutil.consutil.commands["mirror"].commands["start"], ['1'], obj=db)
+            with mock.patch('os.getuid', side_effect=AssertionError("getuid should not be used under sudo")):
+                result = runner.invoke(
+                    consutil.consutil.commands["mirror"].commands["start"], ['1'], obj=db)
 
         assert result.exit_code == 0
         mock_send.assert_called_once_with(

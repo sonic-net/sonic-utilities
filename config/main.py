@@ -1,5 +1,6 @@
 #!/usr/sbin/env python
 
+import builtins
 import click
 import datetime
 import ipaddress
@@ -16,11 +17,12 @@ import copy
 import tempfile
 import sonic_yang
 
+import jsonpatch
 from jsonpatch import JsonPatchConflict
-from jsonpointer import JsonPointerException
+from jsonpointer import JsonPointer, JsonPointerException
 from collections import OrderedDict
 from generic_config_updater.generic_updater import GenericUpdater, ConfigFormat
-from generic_config_updater.gu_common import HOST_NAMESPACE
+from generic_config_updater.gu_common import HOST_NAMESPACE, GenericConfigUpdaterError
 from generic_config_updater.main import (
     apply_patch_from_file as _gcu_apply_patch_from_file
 )
@@ -39,18 +41,23 @@ from utilities_common.db import Db
 from utilities_common.intf_filter import expand_single_intf_filter
 from utilities_common import bgp_util
 import utilities_common.cli as clicommon
+import utilities_common.dhcp_relay_util as dhcp_relay_util
 from utilities_common.helper import get_port_pbh_binding, get_port_acl_binding, update_config
 from utilities_common.general import load_db_config, load_module_from_source
 from .validated_config_db_connector import ValidatedConfigDBConnector
 import utilities_common.multi_asic as multi_asic_util
 from utilities_common.flock import try_lock
 from utilities_common import hft as hft_common
+from utilities_common import port_mirror
+from utilities_common.redis_transport import RedisPolicyGroup, redis_all_namespaces, redis_socket_is_protected
+from utilities_common.mirror import connect_mirror_session_state_db, is_mirror_session_label_capable
 
 from .utils import log
 
 from . import aaa
 from . import bmc
 from . import chassis_modules
+from . import uefi as uefi_cli
 from . import liquid_cool
 from . import console
 from . import feature
@@ -74,6 +81,7 @@ from . import bgp_cli
 from . import stp
 from . import evpn_mh
 from . import llr
+from . import bridge_port_protection
 
 # mock masic APIs for unit test
 try:
@@ -136,30 +144,21 @@ TRUNCATE_SIZE_MIN = 64
 TRUNCATE_SIZE_MAX = 9216
 
 
-def validate_sample_rate(ctx, param, value):
-    if value != 0 and (value < SAMPLE_RATE_MIN or value > SAMPLE_RATE_MAX):
-        raise click.BadParameter(
-            f"must be 0 or in range {SAMPLE_RATE_MIN}..{SAMPLE_RATE_MAX} (uint32 max)")
-    return value
-
-
-def validate_truncate_size(ctx, param, value):
-    if value != 0 and (value < TRUNCATE_SIZE_MIN or value > TRUNCATE_SIZE_MAX):
-        raise click.BadParameter(f"must be 0 or in range {TRUNCATE_SIZE_MIN}..{TRUNCATE_SIZE_MAX}")
-    return value
-
-
 DSCP_RANGE = click.IntRange(min=0, max=63)
 TTL_RANGE = click.IntRange(min=0, max=255)
 QUEUE_RANGE = click.IntRange(min=0, max=255)
 GRE_TYPE_RANGE = click.IntRange(min=0, max=65535)
+UDP_PORT_RANGE = click.IntRange(min=1, max=65535)
 ADHOC_VALIDATION = True
 
 if os.environ.get("UTILITIES_UNIT_TESTING", "0") in ("1", "2"):
     temp_system_reload_lockfile = tempfile.NamedTemporaryFile()
     SYSTEM_RELOAD_LOCK = temp_system_reload_lockfile.name
+    temp_sampling_lockfile = tempfile.NamedTemporaryFile()
+    SAMPLING_CONFIG_LOCK = temp_sampling_lockfile.name
 else:
     SYSTEM_RELOAD_LOCK = "/etc/sonic/reload.lock"
+    SAMPLING_CONFIG_LOCK = "/etc/sonic/sampling.lock"
 
 # Load sonic-cfggen from source since /usr/local/bin/sonic-cfggen does not have .py extension.
 sonic_cfggen = load_module_from_source('sonic_cfggen', '/usr/local/bin/sonic-cfggen')
@@ -366,7 +365,7 @@ def interface_name_is_valid(config_db, interface_name):
         namespace = get_port_namespace(interface_name)
         if namespace is None:
             return False
-        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace)
+        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace, authenticate=True)
 
     config_db.connect()
     port_dict = config_db.get_table('PORT')
@@ -565,7 +564,7 @@ def get_port_namespace(port):
         else:
             return None
 
-    ns_list = multi_asic.get_all_namespaces()
+    ns_list = redis_all_namespaces()
     namespaces = ns_list['front_ns'] + ns_list['back_ns']
     for namespace in namespaces:
         config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace)
@@ -595,11 +594,11 @@ def _load_other_namespace_ports(namespace):
     other_ns_ports = {}
     if not multi_asic.is_multi_asic():
         return other_ns_ports
-    ns_list = multi_asic.get_all_namespaces()
+    ns_list = redis_all_namespaces()
     for ns in ns_list['front_ns'] + ns_list['back_ns']:
         if ns == namespace:
             continue
-        ns_db = ConfigDBConnector(use_unix_socket_path=True, namespace=ns)
+        ns_db = ConfigDBConnector(use_unix_socket_path=True, namespace=ns, authenticate=True)
         ns_db.connect()
         for port in ns_db.get_table('PORT'):
             other_ns_ports[port] = ns
@@ -749,10 +748,10 @@ def set_interface_naming_mode(mode):
 
     namespaces = [DEFAULT_NAMESPACE]
     if multi_asic.is_multi_asic():
-        namespaces = multi_asic.get_all_namespaces()['front_ns']
+        namespaces = redis_all_namespaces()['front_ns']
 
     # Ensure all interfaces have an 'alias' key in PORT dict
-    config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespaces[0])
+    config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespaces[0], authenticate=True)
     config_db.connect()
     port_dict = config_db.get_table('PORT')
 
@@ -808,6 +807,27 @@ def _is_neighbor_ipaddress(config_db, ipaddress):
     entry = config_db.get_entry('BGP_NEIGHBOR', ipaddress)
     return True if entry else False
 
+
+def _is_neighbor_interface(config_db, interface_name):
+    """Return whether an exact interface name is a configured BGP neighbor."""
+    if not config_db.get_entry('BGP_NEIGHBOR', interface_name):
+        return False
+
+    interface_tables = (
+        'INTERFACE',
+        'PORTCHANNEL_INTERFACE',
+        'VLAN_INTERFACE',
+        'VLAN_SUB_INTERFACE',
+    )
+    for table in interface_tables:
+        for key in config_db.get_keys(table):
+            name = key[0] if isinstance(key, tuple) else key
+            if name == interface_name:
+                return True
+
+    return False
+
+
 def _get_all_neighbor_ipaddresses(config_db):
     """Returns list of strings containing IP addresses of all BGP neighbors
     """
@@ -837,31 +857,35 @@ def _change_bgp_session_status_by_addr(config_db, ipaddress, status, verbose):
     config_db.mod_entry('bgp_neighbor', ipaddress, {'admin_status': status})
 
 def _change_bgp_session_status(config_db, ipaddr_or_hostname, status, verbose):
-    """Start up or shut down BGP session by IP address or hostname
+    """Start up or shut down BGP session by IP address, interface name or hostname
     """
-    ip_addrs = []
+    neighbor_keys = []
 
     # If we were passed an IP address, convert it to lowercase because IPv6 addresses were
     # stored in ConfigDB with all lowercase alphabet characters during minigraph parsing
-    if _is_neighbor_ipaddress(config_db, ipaddr_or_hostname.lower()):
-        ip_addrs.append(ipaddr_or_hostname.lower())
+    if _is_neighbor_interface(config_db, ipaddr_or_hostname):
+        neighbor_keys.append(ipaddr_or_hostname)
+    elif _is_neighbor_ipaddress(config_db, ipaddr_or_hostname.lower()):
+        neighbor_keys.append(ipaddr_or_hostname.lower())
     else:
         # If <ipaddr_or_hostname> is not the IP address of a neighbor, check to see if it's a hostname
-        ip_addrs = _get_neighbor_ipaddress_list_by_hostname(config_db, ipaddr_or_hostname)
+        neighbor_keys = _get_neighbor_ipaddress_list_by_hostname(config_db, ipaddr_or_hostname)
 
-    if not ip_addrs:
+    if not neighbor_keys:
         return False
 
-    for ip_addr in ip_addrs:
+    for ip_addr in neighbor_keys:
         _change_bgp_session_status_by_addr(config_db, ip_addr, status, verbose)
 
     return True
 
 def _validate_bgp_neighbor(config_db, neighbor_ip_or_hostname):
-    """validates whether the given ip or host name is a BGP neighbor
+    """validates whether the given ip, interface name or host name is a BGP neighbor
     """
     ip_addrs = []
-    if _is_neighbor_ipaddress(config_db, neighbor_ip_or_hostname.lower()):
+    if _is_neighbor_interface(config_db, neighbor_ip_or_hostname):
+        ip_addrs.append(neighbor_ip_or_hostname)
+    elif _is_neighbor_ipaddress(config_db, neighbor_ip_or_hostname.lower()):
         ip_addrs.append(neighbor_ip_or_hostname.lower())
     else:
         ip_addrs = _get_neighbor_ipaddress_list_by_hostname(config_db, neighbor_ip_or_hostname.upper())
@@ -903,10 +927,10 @@ def _clear_cbf():
 
     for ns in namespace_list:
         if ns is DEFAULT_NAMESPACE:
-            config_db = ConfigDBConnector()
+            config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
         else:
             config_db = ConfigDBConnector(
-                use_unix_socket_path=True, namespace=ns
+                use_unix_socket_path=True, namespace=ns, authenticate=True
             )
         config_db.connect()
         for cbf_table in CBF_TABLE_NAMES:
@@ -934,7 +958,7 @@ def is_storm_control_supported(storm_type, namespace):
     asic_id = multi_asic.get_asic_index_from_namespace(namespace)
     #state_db[asic_id] = swsscommon.DBConnector("STATE_DB", REDIS_TIMEOUT_MSECS, True, namespace)
     #supported = state_db[asic_id].get_entry('BUM_STORM_CAPABILITY', storm_type)
-    state_db = SonicV2Connector(host='127.0.0.1')
+    state_db = SonicV2Connector(host='127.0.0.1', use_unix_socket_path=True)
     state_db.connect(state_db.STATE_DB, False)
     entry_name="BUM_STORM_CAPABILITY|"+storm_type
     supported = state_db.get(state_db.STATE_DB, entry_name,"supported")
@@ -951,7 +975,7 @@ def storm_control_set_entry(port_name, kbps, storm_type, namespace):
         return False
 
     #Validate kbps value
-    config_db = ValidatedConfigDBConnector(ConfigDBConnector())
+    config_db = ValidatedConfigDBConnector(ConfigDBConnector(use_unix_socket_path=True, authenticate=True))
     config_db.connect()
     key = port_name + '|' + storm_type
     entry = config_db.get_entry('PORT_STORM_CONTROL', key)
@@ -979,7 +1003,7 @@ def storm_control_delete_entry(port_name, storm_type):
     if storm_control_interface_validate(port_name) is False:
         return False
 
-    config_db = ValidatedConfigDBConnector(ConfigDBConnector())
+    config_db = ValidatedConfigDBConnector(ConfigDBConnector(use_unix_socket_path=True, authenticate=True))
     config_db.connect()
     key = port_name + '|' + storm_type
     entry = config_db.get_entry('PORT_STORM_CONTROL', key)
@@ -1002,7 +1026,7 @@ def _wait_until_clear(tables, interval=0.5, timeout=30, verbose=False):
         return True
     start = time.time()
     empty = False
-    app_db = SonicV2Connector(host='127.0.0.1')
+    app_db = SonicV2Connector(host='127.0.0.1', use_unix_socket_path=True, authenticate=True)
     app_db.connect(app_db.APPL_DB)
 
     while not empty and time.time() - start < timeout:
@@ -1050,10 +1074,10 @@ def _clear_qos(delay=False, verbose=False):
 
     for ns in namespace_list:
         if ns is DEFAULT_NAMESPACE:
-            config_db = ConfigDBConnector()
+            config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
         else:
             config_db = ConfigDBConnector(
-                use_unix_socket_path=True, namespace=ns
+                use_unix_socket_path=True, namespace=ns, authenticate=True
             )
         config_db.connect()
         for qos_table in QOS_TABLE_NAMES:
@@ -1477,6 +1501,49 @@ def mirror_session_exists(config_db, session_name):
     return bool(config_db.get_entry('MIRROR_SESSION', session_name))
 
 
+def validate_mirror_session_label(ctx, param, label):
+    """Validate an optional mirror-session label."""
+    if label is None:
+        return None
+
+    if not re.fullmatch(r'[a-zA-Z0-9_-]{1,31}', label):
+        raise click.BadParameter(
+            "must be 1 to 31 characters using only letters, digits, '_' or '-'",
+            ctx=ctx,
+            param=param
+        )
+
+    return label
+
+
+def validate_mirror_session_label_uniqueness(ctx, config_db, label):
+    """Validate mirror-session label uniqueness in one ASIC namespace."""
+    if label is None:
+        return
+
+    for session_name, session in config_db.get_table('MIRROR_SESSION').items():
+        if session.get('label') == label:
+            ctx.fail("label {} is already used by {}".format(label, session_name))
+
+
+def validate_mirror_session_label_capability(ctx, state_db):
+    """Validate mirror-session label support on the target ASIC namespace."""
+    if state_db is None:
+        return
+
+    if not is_mirror_session_label_capable(state_db):
+        ctx.fail("Mirror session label is not supported")
+
+
+def log_mirror_session_created(session_name, session_info):
+    details = ",".join("{}={}".format(key, value) for key, value in session_info.items())
+    log.log_notice("Created mirror session {}: {}".format(session_name, details))
+
+
+def log_mirror_session_removed(session_name):
+    log.log_notice("Removed mirror session {}".format(session_name))
+
+
 def validate_mirror_session_config(config_db, session_name, dst_port, src_port, direction,
                                    namespace=None, front_asic_configdbs=None):
     """ Check if SPAN mirror-session config is valid """
@@ -1646,8 +1713,11 @@ def update_sonic_environment():
 
     if os.path.isfile(SONIC_ENV_TEMPLATE_FILE) and os.path.isfile(SONIC_VERSION_YML_FILE):
         clicommon.run_command(
-            [SONIC_CFGGEN_PATH, '-d', '-y', SONIC_VERSION_YML_FILE, '-t', '{},{}'.format(SONIC_ENV_TEMPLATE_FILE, SONIC_ENV_FILE)],
-        display_cmd=True
+            [
+                SONIC_CFGGEN_PATH, '-d', '--redis-unix-socket', '-y', SONIC_VERSION_YML_FILE,
+                '-t', '{},{}'.format(SONIC_ENV_TEMPLATE_FILE, SONIC_ENV_FILE),
+            ],
+            display_cmd=True,
         )
 
 def remove_router_interface_ip_address(config_db, interface_name, ipaddress_to_remove):
@@ -1741,9 +1811,9 @@ def load_sysinfo_if_missing(asic_config):
 
 def flush_configdb(namespace=DEFAULT_NAMESPACE):
     if namespace is DEFAULT_NAMESPACE:
-        config_db = ConfigDBConnector()
+        config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     else:
-        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace)
+        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace, authenticate=True)
 
     config_db.connect()
     client = config_db.get_redis_client(config_db.CONFIG_DB)
@@ -1757,7 +1827,7 @@ def delete_transceiver_tables():
     state_db_del_pattern = "|*"
 
     # delete TRANSCEIVER tables from State DB
-    state_db = SonicV2Connector(use_unix_socket_path=True)
+    state_db = SonicV2Connector(use_unix_socket_path=True, authenticate=True)
     state_db.connect(state_db.STATE_DB, False)
     for table in tables:
         state_db.delete_all_by_pattern(state_db.STATE_DB, table + state_db_del_pattern)
@@ -1765,7 +1835,7 @@ def delete_transceiver_tables():
 
 def delete_bgp_peer_table():
     # Delete all entries in BGP_PEER_CONFIGURED_TABLE in state db.
-    state_db = SonicV2Connector(use_unix_socket_path=True)
+    state_db = SonicV2Connector(use_unix_socket_path=True, authenticate=True)
     state_db.connect(state_db.STATE_DB, False)
     state_db.delete_all_by_pattern(state_db.STATE_DB, "BGP_PEER_CONFIGURED_TABLE|*")
 
@@ -1808,9 +1878,9 @@ def multiasic_write_to_db(filename, load_sysinfo):
             clicommon.run_command(command, display_cmd=True)
 
         if ns is DEFAULT_NAMESPACE:
-            config_db = ConfigDBPipeConnector(use_unix_socket_path=True)
+            config_db = ConfigDBPipeConnector(use_unix_socket_path=True, authenticate=True)
         else:
-            config_db = ConfigDBPipeConnector(use_unix_socket_path=True, namespace=ns)
+            config_db = ConfigDBPipeConnector(use_unix_socket_path=True, namespace=ns, authenticate=True)
 
         config_db.connect(False)
         sonic_cfggen.FormatConverter.to_deserialized(asic_config)
@@ -1855,30 +1925,12 @@ def config_file_yang_validation(filename):
     return True
 
 
-def check_dhcpv4_relay_dependencies(db, object_name, object_type):
-    """Checks if to be deleted interface/VRF is used in DHCPV4_RELAY table."""
-    # Check if has_sonic_dhcpv4_relay flag is enabled
-    feature_table = db.get_table("DEVICE_METADATA")
-    dhcp_relay_feature = feature_table.get("localhost", {})
-    if dhcp_relay_feature.get("has_sonic_dhcpv4_relay") != "True":
-        return
-
-    for relay_vlan, data in db.get_table('DHCPV4_RELAY').items():
-        if object_type == 'interface':
-            source_intf = data.get('source_interface')
-            if source_intf == object_name:
-                raise ValueError(f"Interface '{object_name}' is in use by {relay_vlan}")
-
-        elif object_type == 'vrf':
-            server_vrf = data.get('server_vrf')
-            if server_vrf == object_name:
-                raise ValueError(f"VRF '{object_name}' is in use for dhcp_relay configurations for {relay_vlan}")
-        else:
-            raise ValueError("Unsupported object_type: {}".format(object_type))
+class ConfigGroup(clicommon.AbbreviationGroup, RedisPolicyGroup):
+    pass
 
 
 # This is our main entrypoint - the main 'config' command
-@click.group(cls=clicommon.AbbreviationGroup, context_settings=CONTEXT_SETTINGS)
+@click.group(cls=ConfigGroup, context_settings=CONTEXT_SETTINGS)
 @click.pass_context
 def config(ctx):
     """SONiC command line - 'config' command"""
@@ -1897,7 +1949,7 @@ def config(ctx):
         print("Caught an exception: " + str(e))
         raise click.Abort()
 
-    if asic_type == 'cisco-8000':
+    if asic_type in ('cisco-8000', 'cisco'):
         from sonic_platform.cli.cisco import cisco
         platform.add_command(cisco)
 
@@ -1907,7 +1959,7 @@ def config(ctx):
     if os.geteuid() != 0:
         sys.exit("Root privileges are required for this operation")
 
-    ctx.obj = Db()
+    ctx.obj = Db(authenticate=True, use_tcp=False)
 
 
 # Add groups from other modules
@@ -2003,9 +2055,9 @@ def save(db, filename):
                 file = "/etc/sonic/config_db{}.json".format(inst)
 
         if namespace is None:
-            command = "{} -d --print-data > {}".format(SONIC_CFGGEN_PATH, file)
+            command = "{} -d --redis-unix-socket --print-data > {}".format(SONIC_CFGGEN_PATH, file)
         else:
-            command = "{} -n {} -d --print-data > {}".format(SONIC_CFGGEN_PATH, namespace, file)
+            command = "{} -n {} -d --redis-unix-socket --print-data > {}".format(SONIC_CFGGEN_PATH, namespace, file)
 
         log.log_info("'save' executing...")
         clicommon.run_command(command, display_cmd=True, shell=True)
@@ -2617,11 +2669,11 @@ def load_minigraph(db, no_service_restart, traffic_shift_away, override_config, 
 
     for namespace in namespace_list:
         if namespace is DEFAULT_NAMESPACE:
-            config_db = ConfigDBConnector()
+            config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
             cfggen_namespace_option = []
             ns_cmd_prefix = ""
         else:
-            config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace)
+            config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace, authenticate=True)
             cfggen_namespace_option = ['-n', str(namespace)]
             ns_cmd_prefix = "sudo ip netns exec {} ".format(namespace)
         config_db.connect()
@@ -2685,7 +2737,7 @@ def load_minigraph(db, no_service_restart, traffic_shift_away, override_config, 
         override_config_by(golden_config_path)
 
     # Invoke platform script if available before starting the services
-    platform_path, _ = device_info.get_paths_to_platform_and_hwsku_dirs()
+    platform_path = device_info.get_path_to_platform_dir()
     platform_mg_plugin = platform_path + '/plugins/platform_mg_post_check'
     if os.path.isfile(platform_mg_plugin):
         click.echo("Running Platform plugin ............!")
@@ -2956,7 +3008,7 @@ def aaa_table_hard_dependency_check(config_json):
 @click.argument('new_hostname', metavar='<new_hostname>', required=True)
 def hostname(new_hostname):
     """Change device hostname without impacting the traffic."""
-    config_db = ValidatedConfigDBConnector(ConfigDBConnector())
+    config_db = ValidatedConfigDBConnector(ConfigDBConnector(use_unix_socket_path=True, authenticate=True))
     config_db.connect()
     try:
         config_db.mod_entry(swsscommon.CFG_DEVICE_METADATA_TABLE_NAME, 'localhost',
@@ -2986,7 +3038,7 @@ def synchronous_mode(sync_mode):
         if sync_mode != 'enable' and sync_mode != 'disable':
             raise click.BadParameter("Error: Invalid argument %s, expect either enable or disable" % sync_mode)
 
-    config_db = ValidatedConfigDBConnector(ConfigDBConnector())
+    config_db = ValidatedConfigDBConnector(ConfigDBConnector(use_unix_socket_path=True, authenticate=True))
     config_db.connect()
     try:
         config_db.mod_entry('DEVICE_METADATA' , 'localhost', {"synchronous_mode" : sync_mode})
@@ -3043,7 +3095,7 @@ def yang_config_validation(yang_config_validation):
         if yang_config_validation != 'enable' and yang_config_validation != 'disable':
             raise click.BadParameter("Error: Invalid argument %s, expect either enable or disable" % yang_config_validation)
 
-    config_db = ValidatedConfigDBConnector(ConfigDBConnector())
+    config_db = ValidatedConfigDBConnector(ConfigDBConnector(use_unix_socket_path=True, authenticate=True))
     config_db.connect()
     try:
         config_db.mod_entry('DEVICE_METADATA', 'localhost', {"yang_config_validation": yang_config_validation})
@@ -3067,13 +3119,17 @@ def portchannel(db, ctx, namespace):
     if namespace is None:
         namespace = DEFAULT_NAMESPACE
 
-    config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=str(namespace))
+    config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=str(namespace), authenticate=True)
     config_db.connect()
     ctx.obj = {'db': config_db, 'namespace': str(namespace), 'db_wrap': db}
 
+
+portchannel.add_command(bridge_port_protection.protection)
+
+
 @portchannel.command('add')
 @click.argument('portchannel_name', metavar='<portchannel_name>', required=True)
-@click.option('--min-links', default=1, type=click.IntRange(1,1024))
+@click.option('--min-links', default=1, type=click.IntRange(1, 1024))
 @click.option('--fallback', default='false')
 @click.option('--fast-rate', default='false',
               type=click.Choice(['true', 'false'],
@@ -3115,10 +3171,16 @@ def remove_portchannel(ctx, portchannel_name):
     """Remove port channel"""
 
     db = ValidatedConfigDBConnector(ctx.obj['db'])
+    # Test key presence: a defaults-only protection row decodes to {}.
+    # Enforce this dependency with both ad-hoc and YANG validation modes.
+    if portchannel_name in db.get_table(bridge_port_protection.TABLE):
+        ctx.fail("{} has bridge-port protection configured. Remove protection "
+                 "configuration before deleting the PortChannel."
+                 .format(portchannel_name))
     if ADHOC_VALIDATION:
-        if is_portchannel_name_valid(portchannel_name) != True:
+        if not is_portchannel_name_valid(portchannel_name):
             ctx.fail("{} is invalid!, name should have prefix '{}' and suffix '{}'"
-                    .format(portchannel_name, CFG_PORTCHANNEL_PREFIX, CFG_PORTCHANNEL_NO))
+                     .format(portchannel_name, CFG_PORTCHANNEL_PREFIX, CFG_PORTCHANNEL_NO))
 
         # Don't proceed if the port channel does not exist
         if is_portchannel_present_in_db(db, portchannel_name) is False:
@@ -3133,11 +3195,8 @@ def remove_portchannel(ctx, portchannel_name):
             ctx.fail("Portchannel {} contains members. Remove members before deleting Portchannel!"
                      .format(portchannel_name))
 
-        # Dont proceed if the port channel is used in dhcpv4_relay
-        try:
-            check_dhcpv4_relay_dependencies(db, portchannel_name, 'interface')
-        except ValueError as e:
-            ctx.fail(str(e))
+        # Dont proceed if the port channel is used in dhcp_relay
+        dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db, portchannel_name, 'interface')
 
     try:
         db.set_entry('PORTCHANNEL', portchannel_name, None)
@@ -3253,6 +3312,9 @@ def add_portchannel_member(ctx, portchannel_name, port_name):
                 ctx.fail("Port {} is already bound to following PBH_TABLES: {}".format(port_name, pbh_bindings))
         except Exception as e:
             ctx.fail(str(e))
+
+    # YANG cannot read the STATE_DB capability, so this check does not depend on ADHOC_VALIDATION.
+    validate_hwsflow_portchannel_member(ctx, ctx.obj['namespace'], db, port_name)
 
     try:
         db.set_entry('PORTCHANNEL_MEMBER', (portchannel_name, port_name),
@@ -3395,22 +3457,322 @@ def set_portchannel_retry_count(ctx, portchannel_name, retry_count):
 def mirror_session():
     pass
 
+
+# Sampled source bindings: config mirror_session sample add/remove/enable/disable
+def validate_sample_rate(ctx, param, value):
+    if value is None:
+        return None
+    return click.IntRange(SAMPLE_RATE_MIN, SAMPLE_RATE_MAX).convert(value, param, ctx)
+
+
+def validate_truncate_size(ctx, param, value):
+    if value is None:
+        return None
+    return click.IntRange(TRUNCATE_SIZE_MIN, TRUNCATE_SIZE_MAX).convert(value, param, ctx)
+
+
+def mirror_sample_source_database(ctx, databases, port, removing=False):
+    """Resolve a sampled source; require a front-panel port or PortChannel on add/enable."""
+    candidates = []
+    front = {ns: db for ns, db in databases.items() if ns} or databases
+    for namespace, database in front.items():
+        ports = database.get_table('PORT')
+        channels = database.get_table('PORTCHANNEL')
+        stored_source = removing and any(
+            port_mirror.binding_key(key)[0] == port
+            for key in database.get_keys(port_mirror.SAMPLE_TABLE))
+        if port in ports or port in channels or stored_source:
+            candidates.append((namespace, database, port, ports.get(port)))
+        elif clicommon.get_interface_naming_mode() == 'alias':
+            candidates.extend((namespace, database, name, entry) for name, entry in ports.items()
+                              if entry.get('alias') == port)
+    if len(candidates) != 1:
+        ctx.fail(f'Source interface {port} must identify one physical port or PortChannel '
+                 'in a front-end ASIC namespace.')
+    namespace, database, name, port_entry = candidates[0]
+    # Disable/remove must still be able to clean up existing bindings on internal ports.
+    if not removing and port_entry is not None:
+        if not multi_asic.is_front_panel_port(name, port_entry.get(multi_asic.PORT_ROLE)):
+            ctx.fail(f'Source interface {name} is not a front-panel port.')
+    return namespace, database, name
+
+
+def validate_mirror_sample_capabilities(ctx, namespace, directions, truncate_size):
+    """Allow absent discovery fields, but report STATE_DB access failures."""
+    try:
+        state_db = SonicV2Connector(use_unix_socket_path=True, namespace=namespace)
+        state_db.connect(state_db.STATE_DB, False)
+        fields = [('rx', 'PORT_INGRESS_SAMPLE_MIRROR_CAPABLE'),
+                  ('tx', 'PORT_EGRESS_SAMPLE_MIRROR_CAPABLE')]
+        unsupported = [direction for direction, field in fields
+                       if direction in directions and
+                       state_db.get(state_db.STATE_DB, 'SWITCH_CAPABILITY|switch', field) == 'false']
+        truncation_unsupported = truncate_size is not None and state_db.get(
+            state_db.STATE_DB, 'SWITCH_CAPABILITY|switch', 'SAMPLEPACKET_TRUNCATION_CAPABLE') == 'false'
+    except Exception as error:
+        ctx.fail(f'Unable to read sampled mirror capabilities: {error}')
+    if unsupported:
+        ctx.fail(f"Sampled mirror direction '{unsupported[0]}' is not supported by the ASIC")
+    if truncation_unsupported:
+        ctx.fail('Sampled mirror truncation is not supported by the ASIC')
+
+
+def lag_samples_hwsflow(ctx, namespace):
+    """SAI forbids member port sampling, in either direction, while the PortChannel samples."""
+    try:
+        state_db = SonicV2Connector(use_unix_socket_path=True, namespace=namespace)
+        state_db.connect(state_db.STATE_DB, False)
+        fields = ('LAG_INGRESS_SAMPLE_MIRROR_CAPABLE', 'LAG_EGRESS_SAMPLE_MIRROR_CAPABLE')
+        return any(state_db.get(state_db.STATE_DB, 'SWITCH_CAPABILITY|switch', field) == 'true'
+                   for field in fields)
+    except Exception as error:
+        ctx.fail(f'Unable to read sampled mirror capabilities: {error}')
+
+
+def validate_hwsflow_sample_source(ctx, namespace, database, port):
+    """Reject a PortChannel member port where the ASIC samples at the PortChannel."""
+    members = [port_mirror.binding_key(key) for key in database.get_keys('PORTCHANNEL_MEMBER')]
+    lag = next((lag for lag, member in members if member == port), None)
+    if lag is not None and lag_samples_hwsflow(ctx, namespace):
+        ctx.fail(f'{port} is a member of {lag}; bind {lag} instead.')
+
+
+def validate_hwsflow_portchannel_member(ctx, namespace, database, port):
+    """Reject a port with an HWSFLOW binding, enabled or not, where the ASIC samples at the PortChannel."""
+    for key, entry in database.get_table(port_mirror.SAMPLE_TABLE).items():
+        session = entry.get('mirror_session', '')
+        if port_mirror.binding_key(key)[0] != port:
+            continue
+        if database.get_entry('MIRROR_SESSION', session).get('type') != 'HWSFLOW':
+            continue
+        if lag_samples_hwsflow(ctx, namespace):
+            ctx.fail(f'{port} has an HWSFLOW binding to {session}; remove the binding first.')
+        return
+
+
+def resolve_mirror_sample_sources(ctx, databases, ports, removing=False):
+    """Resolve a comma-separated list and reject duplicate canonical sources."""
+    names = [name.strip() for name in ports.split(',')]
+    if not builtins.all(names):
+        ctx.fail('Source port list must not contain empty entries.')
+    sources = []
+    seen = set()
+    for name in names:
+        namespace, database, port = mirror_sample_source_database(ctx, databases, name, removing=removing)
+        key = (namespace, port)
+        if key in seen:
+            ctx.fail(f'Source interface {port} occurs more than once in the port list.')
+        seen.add(key)
+        sources.append((namespace, database, port))
+    return sources
+
+
+def validate_mirror_sample_source_overlap(ctx, database, port, directions, pending_keys=()):
+    """Prevent a logical LAG and its members from owning the same attachment."""
+    members = [port_mirror.binding_key(key) for key in database.get_keys('PORTCHANNEL_MEMBER')]
+    physical_ports = {member for lag, member in members if lag == port} or {port}
+    for key in list(database.get_keys(port_mirror.SAMPLE_TABLE)) + list(pending_keys):
+        source, direction = port_mirror.binding_key(key)
+        if direction not in directions:
+            continue
+        existing_ports = {member for lag, member in members if lag == source} or {source}
+        if source == port or physical_ports & existing_ports:
+            ctx.fail(f'Sampled mirror binding {source}|{direction} already owns this source/direction. '
+                     'Remove the existing binding first.')
+
+
+def apply_mirror_sample_bindings(ctx, database, namespace, entries, update=False):
+    """Submit all requested bindings in this namespace as one validated patch."""
+    try:
+        if device_info.is_yang_config_validation_enabled(database):
+            current = database.get_table(port_mirror.SAMPLE_TABLE)
+            target = dict(current)
+            operations = []
+            if not current and any(value is not None for _, value in entries):
+                operations.append({'op': 'add', 'path': '/' + port_mirror.SAMPLE_TABLE, 'value': {}})
+            for key, value in entries:
+                path = JsonPointer.from_parts([port_mirror.SAMPLE_TABLE, '|'.join(key)]).path
+                if update:
+                    for field, field_value in value.items():
+                        field_path = JsonPointer.from_parts(
+                            [port_mirror.SAMPLE_TABLE, '|'.join(key), field]).path
+                        operations.append({'op': 'add', 'path': field_path, 'value': field_value})
+                elif value is None:
+                    target.pop(key, None)
+                    target.pop('|'.join(key), None)
+                    operations.append({'op': 'remove', 'path': path})
+                else:
+                    target[key] = value
+                    operations.append({'op': 'add', 'path': path, 'value': value})
+            if not target:
+                operations = [{'op': 'remove', 'path': '/' + port_mirror.SAMPLE_TABLE}]
+            GenericUpdater(scope=namespace).apply_patch(
+                patch=jsonpatch.JsonPatch(operations), config_format=ConfigFormat.CONFIGDB,
+                verbose=False, dry_run=False, ignore_non_yang_tables=False,
+                ignore_paths=None, sort=True)
+        else:
+            # All requested keys and references have been checked before this loop.
+            for key, value in entries:
+                if update:
+                    database.mod_entry(port_mirror.SAMPLE_TABLE, key, value)
+                else:
+                    database.set_entry(port_mirror.SAMPLE_TABLE, key, value)
+    except (ValueError, jsonpatch.JsonPatchException, GenericConfigUpdaterError) as error:
+        ctx.fail(f'Invalid ConfigDB. Error: {error}')
+
+
+@mirror_session.group(cls=clicommon.AbbreviationGroup, name='sample')
+def sample():
+    """Configure per-port sampled mirror bindings."""
+
+
+@sample.command('add')
+@click.argument('session_name', metavar='<session_name>')
+@click.argument('port', metavar='<source_ports>')
+@click.argument('direction', type=click.Choice(['rx', 'tx', 'both']))
+@click.option('--sample_rate', type=int, callback=validate_sample_rate, default=None,
+              help='Sample one in every N packets.')
+@click.option('--truncate_size', type=int, callback=validate_truncate_size, default=None,
+              help='Truncation size in bytes.')
+@click.option('--disabled', is_flag=True, help='Create a disabled binding (admin_state=down).')
+@click.pass_context
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
+def sample_add(ctx, session_name, port, direction, sample_rate, truncate_size, disabled):
+    """Add sampled mirror bindings for one or more source ports."""
+    databases = port_mirror.config_databases()
+    sources = resolve_mirror_sample_sources(ctx, databases, port)
+    port_mirror.reject_sample_bindings_with_sflow_global(
+        ctx, {namespace: database for namespace, database, _ in sources})
+    directions = ['rx', 'tx'] if direction == 'both' else [direction]
+    value = {'mirror_session': session_name, 'admin_state': 'down' if disabled else 'up'}
+    if sample_rate is not None:
+        value['sample_rate'] = str(sample_rate)
+    if truncate_size is not None:
+        value['truncate_size'] = str(truncate_size)
+    grouped = {}
+    for namespace, database, source in sources:
+        if namespace not in grouped:
+            session = database.get_entry('MIRROR_SESSION', session_name)
+            if not session:
+                ctx.fail(f'Mirror session {session_name} does not exist in the source namespace.')
+            session_type = session.get('type', 'ERSPAN')
+            if session_type not in ('ERSPAN', 'HWSFLOW'):
+                ctx.fail('A sampled binding must reference a sampled mirror session.')
+            if session_type == 'HWSFLOW' and (sample_rate is not None or truncate_size is not None):
+                ctx.fail('An HWSFLOW session carries the sample rate and truncate size; '
+                         'do not set them on the binding.')
+            if session_type == 'ERSPAN' and sample_rate is None:
+                ctx.fail("Missing option '--sample_rate'.")
+            if 'src_port' in session:
+                ctx.fail('A sampled export session must not configure src_port.')
+            validate_mirror_sample_capabilities(ctx, namespace, directions, truncate_size)
+            grouped[namespace] = []
+        entries = grouped[namespace]
+        if database.get_entry('MIRROR_SESSION', session_name).get('type') == 'HWSFLOW':
+            validate_hwsflow_sample_source(ctx, namespace, database, source)
+        validate_mirror_sample_source_overlap(ctx, database, source, directions, [key for key, _ in entries])
+        entries.extend(((source, d), dict(value)) for d in directions)
+    # Validate every source, including cross-namespace requests, before writes.
+    for namespace, entries in grouped.items():
+        apply_mirror_sample_bindings(ctx, databases[namespace], namespace, entries)
+
+
+@sample.command('remove')
+@click.argument('session_name', metavar='<session_name>')
+@click.argument('port', metavar='<source_ports>')
+@click.argument('direction', type=click.Choice(['rx', 'tx', 'both']))
+@click.pass_context
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
+def sample_remove(ctx, session_name, port, direction):
+    """Remove sampled mirror bindings for one or more source ports."""
+    databases = port_mirror.config_databases()
+    # Use a stored canonical source name even if the interface was removed.
+    sources = resolve_mirror_sample_sources(ctx, databases, port, removing=True)
+    directions = ['rx', 'tx'] if direction == 'both' else [direction]
+    grouped = {}
+    for namespace, database, source in sources:
+        entries = []
+        for item in directions:
+            key = (source, item)
+            entry = database.get_entry(port_mirror.SAMPLE_TABLE, key)
+            if not entry:
+                continue
+            if entry.get('mirror_session') != session_name:
+                ctx.fail(f'Binding {source}|{item} references a different mirror session.')
+            entries.append((key, None))
+        if not entries:
+            ctx.fail(f'No matching sampled mirror binding exists for {source} {direction}.')
+        grouped.setdefault(namespace, []).extend(entries)
+    for namespace, entries in grouped.items():
+        apply_mirror_sample_bindings(ctx, databases[namespace], namespace, entries)
+
+
+def set_mirror_sample_admin_state(ctx, session_name, port, direction, admin_state):
+    """Validate all selected bindings before updating only their admin_state."""
+    databases = port_mirror.config_databases()
+    sources = resolve_mirror_sample_sources(ctx, databases, port, removing=admin_state == 'down')
+    port_mirror.reject_sample_bindings_with_sflow_global(
+        ctx, {namespace: database for namespace, database, _ in sources})
+    directions = ['rx', 'tx'] if direction == 'both' else [direction]
+    grouped = {}
+    for namespace, database, source in sources:
+        for item in directions:
+            key = (source, item)
+            entry = database.get_entry(port_mirror.SAMPLE_TABLE, key)
+            if not entry:
+                ctx.fail(f'No matching sampled mirror binding exists for {source} {item}.')
+            if entry.get('mirror_session') != session_name:
+                ctx.fail(f'Binding {source}|{item} references a different mirror session.')
+            if admin_state == 'up':
+                validate_mirror_sample_capabilities(ctx, namespace, [item], entry.get('truncate_size'))
+            if entry.get('admin_state', 'down') != admin_state:
+                grouped.setdefault(namespace, []).append((key, {'admin_state': admin_state}))
+    for namespace, entries in grouped.items():
+        apply_mirror_sample_bindings(ctx, databases[namespace], namespace, entries, update=True)
+
+
+@sample.command('enable')
+@click.argument('session_name', metavar='<session_name>')
+@click.argument('port', metavar='<source_ports>')
+@click.argument('direction', type=click.Choice(['rx', 'tx', 'both']))
+@click.pass_context
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
+def sample_enable(ctx, session_name, port, direction):
+    """Enable existing sampled mirror bindings without changing their policy."""
+    set_mirror_sample_admin_state(ctx, session_name, port, direction, 'up')
+
+
+@sample.command('disable')
+@click.argument('session_name', metavar='<session_name>')
+@click.argument('port', metavar='<source_ports>')
+@click.argument('direction', type=click.Choice(['rx', 'tx', 'both']))
+@click.pass_context
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
+def sample_disable(ctx, session_name, port, direction):
+    """Disable existing sampled mirror bindings without removing their configuration."""
+    set_mirror_sample_admin_state(ctx, session_name, port, direction, 'down')
+
+
 #
 # 'add' subgroup ('config mirror_session add ...')
 #
 
 @mirror_session.command('add')
 @click.argument('session_name', metavar='<session_name>', required=True)
-@click.argument('src_ip', metavar='<src_ip>', callback=validate_ipv4_address, required=True)
-@click.argument('dst_ip', metavar='<dst_ip>', callback=validate_ipv4_address, required=True)
+@click.argument('src_ip', metavar='<src_ip>', required=True)
+@click.argument('dst_ip', metavar='<dst_ip>', required=True)
 @click.argument('dscp', metavar='<dscp>', type=DSCP_RANGE, required=True)
 @click.argument('ttl', metavar='<ttl>', type=TTL_RANGE, required=True)
 @click.argument('gre_type', metavar='[gre_type]', callback=validate_gre_type, required=False)
 @click.argument('queue', metavar='[queue]', type=QUEUE_RANGE, required=False)
-@click.option('--policer')
-def add(session_name, src_ip, dst_ip, dscp, ttl, gre_type, queue, policer):
+@click.option("-l", "--label", "label", callback=validate_mirror_session_label,
+              help="Configures stable label to persist the hardware mirror slot across warm reboot")
+@click.option('--policer',
+              help="Policer used to control the rate at which frames are mirrored")
+def add(session_name, src_ip, dst_ip, dscp, ttl, gre_type, queue, label, policer):
     """ Add ERSPAN mirror session.(Legacy support) """
-    add_erspan(session_name, src_ip, dst_ip, dscp, ttl, gre_type, queue, policer)
+    add_erspan(session_name, src_ip, dst_ip, dscp, ttl,
+               gre_type=gre_type, queue=queue, label=label, policer=policer)
 
 @mirror_session.group(cls=clicommon.AbbreviationGroup, name='erspan')
 @click.pass_context
@@ -3425,32 +3787,28 @@ def erspan(ctx):
 
 @erspan.command('add')
 @click.argument('session_name', metavar='<session_name>', required=True)
-@click.argument('src_ip', metavar='<src_ip>', callback=validate_ipv4_address, required=True)
-@click.argument('dst_ip', metavar='<dst_ip>', callback=validate_ipv4_address,required=True)
+@click.argument('src_ip', metavar='<src_ip>', required=True)
+@click.argument('dst_ip', metavar='<dst_ip>', required=True)
 @click.argument('dscp', metavar='<dscp>', type=DSCP_RANGE, required=True)
 @click.argument('ttl', metavar='<ttl>', type=TTL_RANGE, required=True)
 @click.argument('gre_type', metavar='[gre_type]', callback=validate_gre_type, required=False)
 @click.argument('queue', metavar='[queue]', type=QUEUE_RANGE, required=False)
 @click.argument('src_port', metavar='[src_port]', required=False)
 @click.argument('direction', metavar='[direction]', required=False)
-@click.option('--policer')
-@click.option('--sample_rate', type=int, default=0, callback=validate_sample_rate,
-              help="Sampling rate (1-in-N), 2..4294967295. 0 disables sampling")
-@click.option('--truncate_size', type=int, default=0, callback=validate_truncate_size,
-              help="Truncation size in bytes, 64..9216. 0 disables truncation")
-def erspan_add(session_name, src_ip, dst_ip, dscp, ttl, gre_type, queue, policer, src_port, direction,
-               sample_rate, truncate_size):
+@click.option("-l", "--label", "label", callback=validate_mirror_session_label,
+              help="Configures stable label to persist the hardware mirror slot across warm reboot")
+@click.option('--policer',
+              help="Policer used to control the rate at which frames are mirrored")
+def erspan_add(session_name, src_ip, dst_ip, dscp, ttl, gre_type, queue, src_port, direction,
+               label, policer):
     """ Add ERSPAN mirror session """
-    add_erspan(session_name, src_ip, dst_ip, dscp, ttl, gre_type,
-               queue, policer, src_port, direction,
-               sample_rate, truncate_size)
+    add_erspan(session_name, src_ip, dst_ip, dscp, ttl,
+               gre_type=gre_type, queue=queue, src_port=src_port, direction=direction,
+               label=label, policer=policer)
 
 
-def gather_session_info(session_info, policer, queue, src_port, direction,
-                        sample_rate=0, truncate_size=0):
-    if policer:
-        session_info['policer'] = policer
-
+def gather_session_info(session_info, queue=None, src_port=None, direction=None,
+                        label=None, policer=None):
     if queue is not None:
         session_info['queue'] = queue
 
@@ -3460,18 +3818,29 @@ def gather_session_info(session_info, policer, queue, src_port, direction,
             direction = "both"
         session_info['direction'] = direction.upper()
 
-    if sample_rate:
-        session_info['sample_rate'] = str(sample_rate)
+    if label is not None:
+        session_info['label'] = label
 
-    if truncate_size:
-        session_info['truncate_size'] = str(truncate_size)
+    if policer is not None:
+        session_info['policer'] = policer
 
     return session_info
 
 
-def add_erspan(session_name, src_ip, dst_ip, dscp, ttl, gre_type, queue,
-               policer, src_port=None, direction=None,
-               sample_rate=0, truncate_size=0):
+def add_erspan(session_name, src_ip, dst_ip, dscp, ttl,
+               gre_type=None, queue=None, src_port=None, direction=None,
+               label=None, policer=None):
+    ctx = click.get_current_context()
+    try:
+        src_addr = ipaddress.ip_address(src_ip)
+        dst_addr = ipaddress.ip_address(dst_ip)
+    except ValueError as error:
+        ctx.fail(str(error))
+    if src_addr.version != dst_addr.version:
+        ctx.fail("src_ip and dst_ip must have the same IP version.")
+    if '%' in src_ip or '%' in dst_ip:
+        ctx.fail("ERSPAN endpoints must not include a zone identifier.")
+
     session_info = {
             "type" : "ERSPAN",
             "src_ip": src_ip,
@@ -3483,27 +3852,35 @@ def add_erspan(session_name, src_ip, dst_ip, dscp, ttl, gre_type, queue,
     if gre_type is not None:
         session_info['gre_type'] = gre_type
 
-    session_info = gather_session_info(session_info, policer, queue, src_port, direction,
-                                       sample_rate, truncate_size)
+    session_info = gather_session_info(session_info, queue=queue, src_port=src_port, direction=direction,
+                                       label=label, policer=policer)
     raw_src_port = session_info.get('src_port')
-    ctx = click.get_current_context()
 
     """
     For multi-npu platforms we need to program all front asic namespaces
     """
-    namespaces = multi_asic.get_all_namespaces()
+    namespaces = redis_all_namespaces()
     if not namespaces['front_ns']:
-        config_db = ValidatedConfigDBConnector(ConfigDBConnector())
+        config_db = ValidatedConfigDBConnector(ConfigDBConnector(use_unix_socket_path=True, authenticate=True))
         config_db.connect()
+        state_db = None
+        if label:
+            state_db = connect_mirror_session_state_db()
         if ADHOC_VALIDATION:
             if validate_mirror_session_config(config_db, session_name, None, raw_src_port, direction) is False:
                 return
+        # Capability and uniqueness are not part of validate_mirror_session_config:
+        # that helper runs only when ADHOC_VALIDATION is true. YANG covers label
+        # syntax, not ASIC label support or uniqueness in this namespace.
+        validate_mirror_session_label_capability(ctx, state_db)
+        validate_mirror_session_label_uniqueness(ctx, config_db, label)
         if raw_src_port:
             session_info['src_port'] = normalize_mirror_src_port(config_db, raw_src_port)
         try:
             config_db.set_entry("MIRROR_SESSION", session_name, session_info)
         except ValueError as e:
             ctx.fail("Invalid ConfigDB. Error: {}".format(e))
+        log_mirror_session_created(session_name, session_info)
 
     else:
         # Validate and write src_port only in the matching namespace
@@ -3523,11 +3900,15 @@ def add_erspan(session_name, src_ip, dst_ip, dscp, ttl, gre_type, queue,
                              if k not in ('src_port', 'direction')}
 
         per_npu_configdb = {}
+        per_npu_statedb = {}
         for front_asic_namespaces in namespaces['front_ns']:
             per_npu_configdb[front_asic_namespaces] = ValidatedConfigDBConnector(
-                ConfigDBConnector(use_unix_socket_path=True, namespace=front_asic_namespaces)
+                ConfigDBConnector(use_unix_socket_path=True, namespace=front_asic_namespaces, authenticate=True)
             )
             per_npu_configdb[front_asic_namespaces].connect()
+            per_npu_statedb[front_asic_namespaces] = None
+            if label:
+                per_npu_statedb[front_asic_namespaces] = connect_mirror_session_state_db(front_asic_namespaces)
 
         ns_session_infos = {}
         for front_asic_namespaces in namespaces['front_ns']:
@@ -3565,6 +3946,11 @@ def add_erspan(session_name, src_ip, dst_ip, dscp, ttl, gre_type, queue,
                         return
                 ns_session_info = dict(base_session_info)
 
+            # Capability and uniqueness are not part of validate_mirror_session_config:
+            # that helper runs only when ADHOC_VALIDATION is true. YANG covers label
+            # syntax, not ASIC label support or uniqueness in this namespace.
+            validate_mirror_session_label_capability(ctx, per_npu_statedb[front_asic_namespaces])
+            validate_mirror_session_label_uniqueness(ctx, per_npu_configdb[front_asic_namespaces], label)
             ns_session_infos[front_asic_namespaces] = ns_session_info
 
         for front_asic_namespaces in namespaces['front_ns']:
@@ -3576,6 +3962,111 @@ def add_erspan(session_name, src_ip, dst_ip, dscp, ttl, gre_type, queue,
                 )
             except ValueError as e:
                 ctx.fail("Invalid ConfigDB. Error: {}".format(e))
+        log_mirror_session_created(session_name, session_info)
+
+
+@mirror_session.group(cls=clicommon.AbbreviationGroup, name='hwsflow')
+@click.pass_context
+def hwsflow(ctx):
+    """ HWSFLOW mirror session """
+    pass
+
+
+#
+# 'add' subcommand
+#
+
+@hwsflow.command('add')
+@click.argument('session_name', metavar='<session_name>', required=True)
+@click.argument('src_ip', metavar='<src_ip>', callback=validate_ipv4_address, required=True)
+@click.argument('dst_ip', metavar='<dst_ip>', callback=validate_ipv4_address, required=True)
+@click.argument('dscp', metavar='<dscp>', type=DSCP_RANGE, required=True)
+@click.argument('ttl', metavar='<ttl>', type=TTL_RANGE, required=True)
+@click.option('--sample_rate', required=True, type=int, callback=validate_sample_rate,
+              help='Sample one in every N packets.')
+@click.option('--truncate_size', type=int, callback=validate_truncate_size, default=None,
+              help='Truncation size in bytes. Default: 128.')
+@click.option('--udp_src_port', type=UDP_PORT_RANGE,
+              help='UDP source port of the sFlow datagram. Default: 6343')
+@click.option('--udp_dst_port', type=UDP_PORT_RANGE,
+              help='UDP destination port of the sFlow datagram. Default: 6343')
+@click.pass_context
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
+def hwsflow_add(ctx, session_name, src_ip, dst_ip, dscp, ttl, sample_rate, truncate_size,
+                udp_src_port, udp_dst_port):
+    """ Add HWSFLOW mirror session """
+    session_info = {
+            "type": "HWSFLOW",
+            "src_ip": src_ip,
+            "dst_ip": dst_ip,
+            "dscp": dscp,
+            "ttl": ttl,
+            "sample_rate": sample_rate
+            }
+    for field, value in (('truncate_size', truncate_size), ('udp_src_port', udp_src_port),
+                         ('udp_dst_port', udp_dst_port)):
+        if value is not None:
+            session_info[field] = value
+
+    """
+    For multi-npu platforms we need to program all front asic namespaces
+    """
+    namespaces = redis_all_namespaces()
+    if not namespaces['front_ns']:
+        config_db = ValidatedConfigDBConnector(ConfigDBConnector())
+        config_db.connect()
+        if ADHOC_VALIDATION:
+            if validate_mirror_session_config(config_db, session_name, None, None, None) is False:
+                return
+        validate_hwsflow_session_capability(ctx, DEFAULT_NAMESPACE, truncate_size)
+        try:
+            config_db.set_entry("MIRROR_SESSION", session_name, session_info)
+        except ValueError as e:
+            ctx.fail("Invalid ConfigDB. Error: {}".format(e))
+    else:
+        per_npu_configdb = {}
+        for front_asic_namespaces in namespaces['front_ns']:
+            per_npu_configdb[front_asic_namespaces] = ValidatedConfigDBConnector(
+                ConfigDBConnector(use_unix_socket_path=True, namespace=front_asic_namespaces)
+            )
+            per_npu_configdb[front_asic_namespaces].connect()
+
+        for front_asic_namespaces in namespaces['front_ns']:
+            if ADHOC_VALIDATION:
+                if validate_mirror_session_config(per_npu_configdb[front_asic_namespaces], session_name,
+                                                  None, None, None) is False:
+                    return
+            validate_hwsflow_session_capability(ctx, front_asic_namespaces, truncate_size)
+
+        for front_asic_namespaces in namespaces['front_ns']:
+            try:
+                per_npu_configdb[front_asic_namespaces].set_entry("MIRROR_SESSION", session_name, session_info)
+            except ValueError as e:
+                ctx.fail("Invalid ConfigDB. Error: {}".format(e))
+    log_mirror_session_created(session_name, session_info)
+
+
+def validate_hwsflow_session_capability(ctx, namespace, truncate_size):
+    """Fail if STATE_DB reports a needed capability as false. A missing field passes; a read error fails."""
+    try:
+        state_db = SonicV2Connector(use_unix_socket_path=True, namespace=namespace)
+        state_db.connect(state_db.STATE_DB, False)
+
+        def unsupported(field):
+            return state_db.get(state_db.STATE_DB, 'SWITCH_CAPABILITY|switch', field) == 'false'
+
+        session_unsupported = unsupported('MIRROR_SESSION_HWSFLOW_CAPABLE')
+        rate_unsupported = unsupported('MIRROR_SESSION_SAMPLE_RATE_CAPABLE')
+        truncation_unsupported = truncate_size is not None and unsupported('MIRROR_SESSION_TRUNCATION_CAPABLE')
+    except Exception as error:
+        ctx.fail(f'Unable to read HWSFLOW mirror capabilities: {error}')
+    if session_unsupported:
+        ctx.fail('HWSFLOW mirror session is not supported by the ASIC')
+    if rate_unsupported:
+        ctx.fail('HWSFLOW mirror session sample rate is not supported by the ASIC')
+    if truncation_unsupported:
+        ctx.fail('HWSFLOW mirror session truncation is not supported by the ASIC')
+
 
 @mirror_session.group(cls=clicommon.AbbreviationGroup, name='span')
 @click.pass_context
@@ -3590,13 +4081,20 @@ def span(ctx):
 @click.argument('src_port', metavar='[src_port]', required=False)
 @click.argument('direction', metavar='[direction]', required=False)
 @click.argument('queue', metavar='[queue]', type=QUEUE_RANGE, required=False)
-@click.option('--policer')
-def span_add(session_name, dst_port, src_port, direction, queue, policer):
+@click.option("-l", "--label", "label", callback=validate_mirror_session_label,
+              help="Configures stable label to persist the hardware mirror slot across warm reboot")
+@click.option('--policer',
+              help="Policer used to control the rate at which frames are mirrored")
+def span_add(session_name, dst_port, src_port, direction, queue, label, policer):
     """ Add SPAN mirror session """
-    add_span(session_name, dst_port, src_port, direction, queue, policer)
+    add_span(session_name, dst_port,
+             src_port=src_port, direction=direction, queue=queue,
+             label=label, policer=policer)
 
 
-def add_span(session_name, dst_port, src_port, direction, queue, policer):
+def add_span(session_name, dst_port,
+             src_port=None, direction=None, queue=None,
+             label=None, policer=None):
     # Save original dst_port for namespace detection (before alias conversion)
     original_dst_port = dst_port
 
@@ -3611,26 +4109,36 @@ def add_span(session_name, dst_port, src_port, direction, queue, policer):
             "dst_port": dst_port,
             }
 
-    session_info = gather_session_info(session_info, policer, queue, src_port, direction)
+    session_info = gather_session_info(session_info, queue=queue, src_port=src_port, direction=direction,
+                                       label=label, policer=policer)
     raw_src_port = session_info.get('src_port')
     ctx = click.get_current_context()
 
     """
     For multi-npu platforms we need to program all front asic namespaces
     """
-    namespaces = multi_asic.get_all_namespaces()
+    namespaces = redis_all_namespaces()
     if not namespaces['front_ns']:
-        config_db = ValidatedConfigDBConnector(ConfigDBConnector())
+        config_db = ValidatedConfigDBConnector(ConfigDBConnector(use_unix_socket_path=True, authenticate=True))
         config_db.connect()
+        state_db = None
+        if label:
+            state_db = connect_mirror_session_state_db()
         if ADHOC_VALIDATION:
             if validate_mirror_session_config(config_db, session_name, dst_port, raw_src_port, direction) is False:
                 return
+        # Capability and uniqueness are not part of validate_mirror_session_config:
+        # that helper runs only when ADHOC_VALIDATION is true. YANG covers label
+        # syntax, not ASIC label support or uniqueness in this namespace.
+        validate_mirror_session_label_capability(ctx, state_db)
+        validate_mirror_session_label_uniqueness(ctx, config_db, label)
         if raw_src_port:
             session_info['src_port'] = normalize_mirror_src_port(config_db, raw_src_port)
         try:
             config_db.set_entry("MIRROR_SESSION", session_name, session_info)
         except ValueError as e:
             ctx.fail("Invalid ConfigDB. Error: {}".format(e))
+        log_mirror_session_created(session_name, session_info)
     else:
         # Auto-detect namespace from destination port
         dst_port_namespace = get_port_namespace(original_dst_port)
@@ -3654,11 +4162,14 @@ def add_span(session_name, dst_port, src_port, direction, queue, policer):
         per_npu_configdb = {}
         for front_asic_namespaces in namespaces['front_ns']:
             per_npu_configdb[front_asic_namespaces] = ValidatedConfigDBConnector(
-                ConfigDBConnector(use_unix_socket_path=True, namespace=front_asic_namespaces)
+                ConfigDBConnector(use_unix_socket_path=True, namespace=front_asic_namespaces, authenticate=True)
             )
             per_npu_configdb[front_asic_namespaces].connect()
 
         config_db = per_npu_configdb[dst_port_namespace]
+        state_db = None
+        if label:
+            state_db = connect_mirror_session_state_db(dst_port_namespace)
         if ADHOC_VALIDATION:
             if validate_mirror_session_config(
                 config_db,
@@ -3670,41 +4181,60 @@ def add_span(session_name, dst_port, src_port, direction, queue, policer):
                 front_asic_configdbs=per_npu_configdb
             ) is False:
                 return
+        # Capability and uniqueness are not part of validate_mirror_session_config:
+        # that helper runs only when ADHOC_VALIDATION is true. YANG covers label
+        # syntax, not ASIC label support or uniqueness in this namespace.
+        validate_mirror_session_label_capability(ctx, state_db)
+        validate_mirror_session_label_uniqueness(ctx, config_db, label)
         if raw_src_port:
             session_info['src_port'] = normalize_mirror_src_port(config_db, raw_src_port)
         try:
             config_db.set_entry("MIRROR_SESSION", session_name, session_info)
         except ValueError as e:
             ctx.fail("Invalid ConfigDB. Error: {}".format(e))
+        log_mirror_session_created(session_name, session_info)
 
 
 @mirror_session.command()
 @click.argument('session_name', metavar='<session_name>', required=True)
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def remove(session_name):
     """ Delete mirror session """
 
     """
     For multi-npu platforms we need to program all front asic namespaces
     """
-    namespaces = multi_asic.get_all_namespaces()
+    namespaces = redis_all_namespaces()
     ctx = click.get_current_context()
+    host_reader = None
+    if redis_socket_is_protected('CONFIG_DB'):
+        host_reader = ConfigDBConnector(use_unix_socket_path=True)
+        host_reader.connect()
+    port_mirror.validate_export_removal(
+        ctx, port_mirror.config_databases(host_db=host_reader, connector_factory=ConfigDBConnector), session_name)
     if not namespaces['front_ns']:
-        config_db = ValidatedConfigDBConnector(ConfigDBConnector())
+        config_db = ValidatedConfigDBConnector(ConfigDBConnector(use_unix_socket_path=True, authenticate=True))
         config_db.connect()
-        try:
-            config_db.set_entry("MIRROR_SESSION", session_name, None)
-        except JsonPatchConflict as e:
-            ctx.fail("Invalid ConfigDB. Error: {}".format(e))
+        if config_db.get_entry("MIRROR_SESSION", session_name):
+            try:
+                config_db.set_entry("MIRROR_SESSION", session_name, None)
+            except JsonPatchConflict as e:
+                ctx.fail("Invalid ConfigDB. Error: {}".format(e))
+            log_mirror_session_removed(session_name)
     else:
         per_npu_configdb = {}
+        session_removed = False
         for front_asic_namespaces in namespaces['front_ns']:
-            per_npu_configdb[front_asic_namespaces] = ValidatedConfigDBConnector(ConfigDBConnector(use_unix_socket_path=True, namespace=front_asic_namespaces))  # noqa: E501
+            per_npu_configdb[front_asic_namespaces] = ValidatedConfigDBConnector(ConfigDBConnector(use_unix_socket_path=True, namespace=front_asic_namespaces, authenticate=True))  # noqa: E501
             per_npu_configdb[front_asic_namespaces].connect()
             if per_npu_configdb[front_asic_namespaces].get_entry("MIRROR_SESSION", session_name):
                 try:
                     per_npu_configdb[front_asic_namespaces].set_entry("MIRROR_SESSION", session_name, None)
+                    session_removed = True
                 except JsonPatchConflict as e:
                     ctx.fail("Invalid ConfigDB. Error: {}".format(e))
+        if session_removed:
+            log_mirror_session_removed(session_name)
 
 #
 # 'pfcwd' group ('config pfcwd ...')
@@ -3844,7 +4374,7 @@ def reload(ctx, dry_run, json_data):
 
     _, hwsku_path = device_info.get_paths_to_platform_and_hwsku_dirs()
     sonic_version_file = device_info.get_sonic_version_file()
-    from_db = ['-d', '--write-to-db']
+    from_db = ['-d', '--redis-unix-socket', '--write-to-db']
     if dry_run:
         from_db = ['--additional-data'] + [str(json_data)] if json_data else []
 
@@ -3855,7 +4385,7 @@ def reload(ctx, dry_run, json_data):
     for ns in namespace_list:
         if ns is DEFAULT_NAMESPACE:
             asic_id_suffix = ""
-            config_db = ConfigDBConnector()
+            config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
         else:
             asic_id = multi_asic.get_asic_id_from_name(ns)
             if asic_id is None:
@@ -3868,7 +4398,7 @@ def reload(ctx, dry_run, json_data):
             asic_id_suffix = str(asic_id)
 
             config_db = ConfigDBConnector(
-                use_unix_socket_path=True, namespace=ns
+                use_unix_socket_path=True, namespace=ns, authenticate=True
             )
 
         config_db.connect()
@@ -3912,6 +4442,14 @@ def _update_buffer_calculation_model(config_db, model):
         config_db.set_entry('DEVICE_METADATA', 'localhost', device_metadata)
     return buffer_model_changed
 
+
+def _get_qos_hwsku_path():
+    hwsku = device_info.get_localhost_info('hwsku', use_tcp=False)
+    if not hwsku:
+        raise click.ClickException("Could not read HwSKU from local CONFIG_DB")
+    return os.path.join(device_info.get_path_to_platform_dir(), hwsku)
+
+
 @qos.command('reload')
 @click.pass_context
 @click.option('--ports', is_flag=False, required=False, help="List of ports that needs to be updated")
@@ -3935,12 +4473,12 @@ def reload(ctx, no_dynamic_buffer, no_delay, dry_run, json_data, ports, verbose)
         return
 
     log.log_info("'qos reload' executing...")
+    hwsku_path = _get_qos_hwsku_path()
     if not dry_run:
         status = _clear_qos(delay=not no_delay, verbose=verbose)
 
-    _, hwsku_path = device_info.get_paths_to_platform_and_hwsku_dirs()
     sonic_version_file = device_info.get_sonic_version_file()
-    from_db = ['-d']
+    from_db = ['-d', '--redis-unix-socket']
     if dry_run:
         from_db = ['--additional-data'] + [str(json_data)] if json_data else []
 
@@ -3949,12 +4487,12 @@ def reload(ctx, no_dynamic_buffer, no_delay, dry_run, json_data, ports, verbose)
         namespace_list = multi_asic.get_namespaces_from_linux()
 
     buffer_model_updated = False
-    vendors_supporting_dynamic_buffer = ["mellanox", "barefoot"]
+    vendors_supporting_dynamic_buffer = ["mellanox"]
 
     for ns in namespace_list:
         if ns is DEFAULT_NAMESPACE:
             asic_id_suffix = ""
-            config_db = ConfigDBConnector()
+            config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
         else:
             asic_id = multi_asic.get_asic_id_from_name(ns)
             if asic_id is None:
@@ -3967,7 +4505,7 @@ def reload(ctx, no_dynamic_buffer, no_delay, dry_run, json_data, ports, verbose)
             asic_id_suffix = str(asic_id)
 
             config_db = ConfigDBConnector(
-                use_unix_socket_path=True, namespace=ns
+                use_unix_socket_path=True, namespace=ns, authenticate=True
             )
 
         config_db.connect()
@@ -4024,7 +4562,7 @@ def reload(ctx, no_dynamic_buffer, no_delay, dry_run, json_data, ports, verbose)
 
 def _qos_update_ports(ctx, ports, dry_run, json_data):
     """Reload QoS configuration"""
-    _, hwsku_path = device_info.get_paths_to_platform_and_hwsku_dirs()
+    hwsku_path = _get_qos_hwsku_path()
     sonic_version_file = device_info.get_sonic_version_file()
 
     portlist = ports.split(',')
@@ -4049,7 +4587,7 @@ def _qos_update_ports(ctx, ports, dry_run, json_data):
     if json_data:
         from_db = ['--additional-data'] + [json_data] if json_data else []
     else:
-        from_db = ["-d"]
+        from_db = ["-d", "--redis-unix-socket"]
 
     items_to_update = {}
     config_dbs = {}
@@ -4057,7 +4595,7 @@ def _qos_update_ports(ctx, ports, dry_run, json_data):
     for ns in namespace_list:
         if ns is DEFAULT_NAMESPACE:
             asic_id_suffix = ""
-            config_db = ConfigDBConnector()
+            config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
         else:
             asic_id = multi_asic.get_asic_id_from_name(ns)
             if asic_id is None:
@@ -4065,7 +4603,7 @@ def _qos_update_ports(ctx, ports, dry_run, json_data):
                 raise click.Abort()
             asic_id_suffix = str(asic_id)
 
-            config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=ns)
+            config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=ns, authenticate=True)
 
         config_db.connect()
         config_dbs[ns] = config_db
@@ -4221,9 +4759,9 @@ def warm_restart(ctx, redis_unix_socket_path):
     ctx.obj["state_db"] = {}
     ctx.obj["config_db"] = {}
     for namespace in all_namespaces:
-        config_db = ConfigDBConnector(namespace=namespace, use_unix_socket_path=use_unix_socket_path)
+        config_db = ConfigDBConnector(namespace=namespace, use_unix_socket_path=True, authenticate=True)
         config_db.connect(wait_for_init=False)
-        state_db = SonicV2Connector(namespace=namespace, use_unix_socket_path=use_unix_socket_path)
+        state_db = SonicV2Connector(namespace=namespace, use_unix_socket_path=True, authenticate=True)
         state_db.connect(state_db.STATE_DB, False)
         ctx.obj["state_db"][namespace] = state_db
         ctx.obj["config_db"][namespace] = config_db
@@ -4391,7 +4929,7 @@ def vrf_delete_management_vrf(config_db):
 @click.pass_context
 def snmpagentaddress(ctx):
     """SNMP agent listening IP address, port, vrf configuration"""
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     config_db.connect()
     ctx.obj = {'db': config_db}
 
@@ -4475,7 +5013,7 @@ def del_snmp_agent_address(ctx, agentip, port, vrf):
 @click.pass_context
 def snmptrap(ctx):
     """SNMP Trap server configuration to send traps"""
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     config_db.connect()
     ctx.obj = {'db': config_db}
 
@@ -5213,13 +5751,13 @@ def all(verbose):
     namespaces = [DEFAULT_NAMESPACE]
 
     if multi_asic.is_multi_asic():
-        ns_list = multi_asic.get_all_namespaces()
+        ns_list = redis_all_namespaces()
         namespaces = ns_list['front_ns']
 
     # Connect to CONFIG_DB in linux host (in case of single ASIC) or CONFIG_DB in all the
     # namespaces (in case of multi ASIC) and do the specified "action" on the BGP neighbor(s)
     for namespace in namespaces:
-        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace)
+        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace, authenticate=True)
         config_db.connect()
         bgp_neighbor_ip_list = _get_all_neighbor_ipaddresses(config_db)
         for ipaddress in bgp_neighbor_ip_list:
@@ -5227,10 +5765,10 @@ def all(verbose):
 
 # 'neighbor' subcommand
 @shutdown.command()
-@click.argument('ipaddr_or_hostname', metavar='<ipaddr_or_hostname>', required=True)
+@click.argument('ipaddr_or_hostname', metavar='<ipaddr_or_interface_or_hostname>', required=True)
 @click.option('-v', '--verbose', is_flag=True, help="Enable verbose output")
 def neighbor(ipaddr_or_hostname, verbose):
-    """Shut down BGP session by neighbor IP address or hostname.
+    """Shut down BGP session by neighbor IP address, interface name or hostname.
        User can specify either internal or external BGP neighbor to shutdown
     """
     log.log_info("'bgp shutdown neighbor {}' executing...".format(ipaddr_or_hostname))
@@ -5238,13 +5776,13 @@ def neighbor(ipaddr_or_hostname, verbose):
     found_neighbor = False
 
     if multi_asic.is_multi_asic():
-        ns_list = multi_asic.get_all_namespaces()
+        ns_list = redis_all_namespaces()
         namespaces = ns_list['front_ns'] + ns_list['back_ns']
 
     # Connect to CONFIG_DB in linux host (in case of single ASIC) or CONFIG_DB in all the
     # namespaces (in case of multi ASIC) and do the specified "action" on the BGP neighbor(s)
     for namespace in namespaces:
-        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace)
+        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace, authenticate=True)
         config_db.connect()
         if _change_bgp_session_status(config_db, ipaddr_or_hostname, 'down', verbose):
             found_neighbor = True
@@ -5268,13 +5806,13 @@ def all(verbose):
     namespaces = [DEFAULT_NAMESPACE]
 
     if multi_asic.is_multi_asic():
-        ns_list = multi_asic.get_all_namespaces()
+        ns_list = redis_all_namespaces()
         namespaces = ns_list['front_ns']
 
     # Connect to CONFIG_DB in linux host (in case of single ASIC) or CONFIG_DB in all the
     # namespaces (in case of multi ASIC) and do the specified "action" on the BGP neighbor(s)
     for namespace in namespaces:
-        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace)
+        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace, authenticate=True)
         config_db.connect()
         bgp_neighbor_ip_list = _get_all_neighbor_ipaddresses(config_db)
         for ipaddress in bgp_neighbor_ip_list:
@@ -5282,24 +5820,24 @@ def all(verbose):
 
 # 'neighbor' subcommand
 @startup.command()
-@click.argument('ipaddr_or_hostname', metavar='<ipaddr_or_hostname>', required=True)
+@click.argument('ipaddr_or_hostname', metavar='<ipaddr_or_interface_or_hostname>', required=True)
 @click.option('-v', '--verbose', is_flag=True, help="Enable verbose output")
 def neighbor(ipaddr_or_hostname, verbose):
-    log.log_info("'bgp startup neighbor {}' executing...".format(ipaddr_or_hostname))
-    """Start up BGP session by neighbor IP address or hostname.
+    """Start up BGP session by neighbor IP address, interface name or hostname.
        User can specify either internal or external BGP neighbor to startup
     """
+    log.log_info("'bgp startup neighbor {}' executing...".format(ipaddr_or_hostname))
     namespaces = [DEFAULT_NAMESPACE]
     found_neighbor = False
 
     if multi_asic.is_multi_asic():
-        ns_list = multi_asic.get_all_namespaces()
+        ns_list = redis_all_namespaces()
         namespaces = ns_list['front_ns'] + ns_list['back_ns']
 
     # Connect to CONFIG_DB in linux host (in case of single ASIC) or CONFIG_DB in all the
     # namespaces (in case of multi ASIC) and do the specified "action" on the BGP neighbor(s)
     for namespace in namespaces:
-        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace)
+        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace, authenticate=True)
         config_db.connect()
         if _change_bgp_session_status(config_db, ipaddr_or_hostname, 'up', verbose):
             found_neighbor = True
@@ -5319,20 +5857,20 @@ def remove():
 @remove.command('neighbor')
 @click.argument('neighbor_ip_or_hostname', metavar='<neighbor_ip_or_hostname>', required=True)
 def remove_neighbor(neighbor_ip_or_hostname):
-    """Deletes BGP neighbor configuration of given hostname or ip from devices
+    """Deletes BGP neighbor configuration of given hostname, interface name or ip from devices
        User can specify either internal or external BGP neighbor to remove
     """
     namespaces = [DEFAULT_NAMESPACE]
     removed_neighbor = False
 
     if multi_asic.is_multi_asic():
-        ns_list = multi_asic.get_all_namespaces()
+        ns_list = redis_all_namespaces()
         namespaces = ns_list['front_ns'] + ns_list['back_ns']
 
     # Connect to CONFIG_DB in linux host (in case of single ASIC) or CONFIG_DB in all the
     # namespaces (in case of multi ASIC) and do the specified "action" on the BGP neighbor(s)
     for namespace in namespaces:
-        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace)
+        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace, authenticate=True)
         config_db.connect()
         if _remove_bgp_neighbor_config(config_db, neighbor_ip_or_hostname):
             removed_neighbor = True
@@ -5354,7 +5892,7 @@ def interface(ctx, namespace):
     # Set namespace to default_namespace if it is None.
     if namespace is None:
         namespace = DEFAULT_NAMESPACE
-    config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=str(namespace))
+    config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=str(namespace), authenticate=True)
     config_db.connect()
     ctx.obj = {'config_db': config_db, 'namespace': str(namespace)}
 
@@ -5433,7 +5971,7 @@ def fast_linkup(ctx, interface_name, mode, verbose):
         raise click.ClickException('Interface name is invalid. Please enter a valid interface name')
 
     # Read capability from STATE_DB for validation
-    db = Db()
+    db = Db(authenticate=True, use_tcp=False)
     state_db = db.db_clients.get(namespace, db.db)
     cap_tbl = state_db.get_all(state_db.STATE_DB, 'SWITCH_CAPABILITY|switch') or {}
     if cap_tbl.get('FAST_LINKUP_CAPABLE', 'false') != 'true':
@@ -5882,7 +6420,7 @@ def breakout(ctx, interface_name, mode, verbose, force_remove_dependencies, load
 def _get_all_mgmtinterface_keys():
     """Returns list of strings containing mgmt interface keys
     """
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     config_db.connect()
     return list(config_db.get_table('MGMT_INTERFACE').keys())
 
@@ -6397,6 +6935,7 @@ def remove(ctx, interface_name, ip_addr):
     table_name = get_interface_table_name(interface_name)
     if table_name == "":
         ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan/Loopback]")
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_ip', ip_address)
     interface_addresses = get_interface_ipaddresses(config_db, interface_name)
     # If we deleting the last IP entry of the interface, check whether a static route present for the RIF
     # before deleting the entry and also the RIF.
@@ -7169,6 +7708,7 @@ def bind(ctx, interface_name, vrf_name):
             if (config_db.get_entry(table_name, interface_name).get('vrf_name') == vrf_name):
                 return
 
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_vrf_bind')
     # Clean ip addresses if interface configured
     interface_addresses = get_interface_ipaddresses(config_db, interface_name)
     for ip_address in interface_addresses:
@@ -7185,9 +7725,9 @@ def bind(ctx, interface_name, vrf_name):
     config_db.set_entry(table_name, interface_name, None)
     # When config_db del entry and then add entry with same key, the DEL will lost.
     if ctx.obj['namespace'] is DEFAULT_NAMESPACE:
-        state_db = SonicV2Connector(use_unix_socket_path=True)
+        state_db = SonicV2Connector(use_unix_socket_path=True, authenticate=True)
     else:
-        state_db = SonicV2Connector(use_unix_socket_path=True, namespace=ctx.obj['namespace'])
+        state_db = SonicV2Connector(use_unix_socket_path=True, namespace=ctx.obj['namespace'], authenticate=True)
     state_db.connect(state_db.STATE_DB, False)
     _hash = '{}{}'.format('INTERFACE_TABLE|', interface_name)
     while state_db.exists(state_db.STATE_DB, _hash):
@@ -7231,6 +7771,7 @@ def unbind(ctx, interface_name):
 
     if is_interface_bind_to_vrf(config_db, interface_name) is False:
         return
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_vrf_unbind')
     if table_name == "VLAN_SUB_INTERFACE":
         subintf_entry = config_db.get_entry(table_name, interface_name)
         if 'vrf_name' in subintf_entry:
@@ -7246,9 +7787,10 @@ def unbind(ctx, interface_name):
         # recreate same with same config on default vrf
         if 'state_db' not in ctx.obj:
             if ctx.obj['namespace'] is DEFAULT_NAMESPACE:
-                state_db = SonicV2Connector(use_unix_socket_path=True)
+                state_db = SonicV2Connector(use_unix_socket_path=True, authenticate=True)
             else:
-                state_db = SonicV2Connector(use_unix_socket_path=True, namespace=ctx.obj['namespace'])
+                state_db = SonicV2Connector(
+                    use_unix_socket_path=True, namespace=ctx.obj['namespace'], authenticate=True)
             state_db.connect(state_db.STATE_DB, False)
         else:
             state_db = ctx.obj['state_db']
@@ -8241,7 +8783,7 @@ def vrf(ctx, namespace):
     # DB here for data-VRF subcommands; the mgmt-VRF path re-targets the
     # global DB and rejects -n at runtime.
     ns = namespace if namespace else DEFAULT_NAMESPACE
-    config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=str(ns))
+    config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=str(ns), authenticate=True)
     config_db.connect()
     ctx.obj = {}
     ctx.obj['config_db'] = config_db
@@ -8301,11 +8843,8 @@ def del_vrf(ctx, vrf_name):
         syslog_vrf = syslog_data.get("vrf")
         if syslog_vrf == syslog_vrf_dev:
             ctx.fail("Failed to remove VRF device: {} is in use by SYSLOG_SERVER|{}".format(syslog_vrf, syslog_entry))
-    # Dont proceed if the vrf is used in dhcpv4_relay
-    try:
-        check_dhcpv4_relay_dependencies(config_db, vrf_name, 'vrf')
-    except ValueError as e:
-        ctx.fail(str(e))
+    # Dont proceed if the vrf is used in dhcp_relay
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, vrf_name, 'vrf')
 
     if not is_vrf_exists(config_db, vrf_name):
         ctx.fail("VRF {} does not exist!".format(vrf_name))
@@ -8327,8 +8866,8 @@ def add_vrf_vni_map(ctx, vrfname, vni):
     if multi_asic.is_multi_asic() and ctx.obj['namespace'] is None:
         ctx.fail("-n/--namespace is required on multi-ASIC platforms.")
     config_db = ctx.obj['config_db']
-    found = 0
-    if vrfname not in config_db.get_table('VRF').keys():
+    vrf_table = config_db.get_table('VRF')
+    if vrfname != 'default' and vrfname not in vrf_table:
         ctx.fail("vrf {} doesn't exist".format(vrfname))
     if not vni.isdigit():
         ctx.fail("Invalid VNI {}. Only valid VNI is accepted".format(vni))
@@ -8336,6 +8875,14 @@ def add_vrf_vni_map(ctx, vrfname, vni):
     if clicommon.vni_id_is_valid(int(vni)) is False:
         ctx.fail("Invalid VNI {}. Valid range [1 to 16777215].".format(vni))
 
+    current_vni = vrf_table.get(vrfname, {}).get('vni')
+    if current_vni is not None and str(current_vni) != '0':
+        if str(current_vni) == vni:
+            return
+        ctx.fail("VRF {} is already mapped to VNI {}. Delete the existing mapping before assigning VNI {}"
+                 .format(vrfname, current_vni, vni))
+
+    found = 0
     vxlan_table = config_db.get_table('VXLAN_TUNNEL_MAP')
     vxlan_keys = vxlan_table.keys()
     if vxlan_keys is not None:
@@ -8348,11 +8895,11 @@ def add_vrf_vni_map(ctx, vrfname, vni):
         ctx.fail("VLAN VNI not mapped. Please create VLAN VNI map entry first")
 
     found = 0
-    vrf_table = config_db.get_table('VRF')
     vrf_keys = vrf_table.keys()
     if vrf_keys is not None:
         for vrf_key in vrf_keys:
-            if ('vni' in vrf_table[vrf_key] and vrf_table[vrf_key]['vni'] == vni):
+            if (vrf_key != vrfname and 'vni' in vrf_table[vrf_key] and
+                    str(vrf_table[vrf_key]['vni']) == vni):
                 found = 1
                 break
 
@@ -8368,10 +8915,22 @@ def del_vrf_vni_map(ctx, vrfname):
     if multi_asic.is_multi_asic() and ctx.obj['namespace'] is None:
         ctx.fail("-n/--namespace is required on multi-ASIC platforms.")
     config_db = ctx.obj['config_db']
-    if vrfname not in config_db.get_table('VRF').keys():
+    vrf_table = config_db.get_table('VRF')
+    if vrfname != 'default' and vrfname not in vrf_table:
         ctx.fail("vrf {} doesn't exist".format(vrfname))
 
-    config_db.mod_entry('VRF', vrfname, {"vni": 0})
+    current_vni = vrf_table.get(vrfname, {}).get('vni')
+    if current_vni is None or str(current_vni) == '0':
+        ctx.fail("VRF {} has no VNI mapping".format(vrfname))
+
+    if vrfname == 'default':
+        # The default VRF exists independently of CONFIG_DB. Its VRF row is a
+        # logical entry used only to carry the L3VNI mapping, so remove the row
+        # when the mapping is deleted. Named VRF rows must remain present and
+        # continue to use vni=0 to remove only their mapping.
+        config_db.mod_entry('VRF', vrfname, None)
+    else:
+        config_db.mod_entry('VRF', vrfname, {"vni": 0})
 
 #
 # 'route' group ('config route ...')
@@ -8390,7 +8949,7 @@ def route(db, ctx, namespace):
     if db.cfgdb_clients:
         config_db = db.cfgdb_clients[namespace]
     else:
-        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=str(namespace))
+        config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=str(namespace), authenticate=True)
         config_db.connect()
     # Preserve ctx.obj if it's already set (e.g., in tests or when called from other commands)
     if not isinstance(ctx.obj, dict):
@@ -8599,7 +9158,7 @@ def add():
 
 
 def get_acl_bound_ports(namespace=None):
-    config_db = ConfigDBConnector(namespace=namespace)
+    config_db = ConfigDBConnector(namespace=namespace, use_unix_socket_path=True)
     config_db.connect()
 
     ports = set()
@@ -8627,7 +9186,7 @@ def expand_vlan_ports(port_name, namespace=None):
     If the provided interface is not a VLAN, then this method will return a list with only
     the provided interface in it.
     """
-    config_db = ConfigDBConnector(namespace=namespace)
+    config_db = ConfigDBConnector(namespace=namespace, use_unix_socket_path=True, authenticate=True)
     config_db.connect()
 
     if port_name not in config_db.get_keys("VLAN"):
@@ -8690,7 +9249,9 @@ def add_table(ctx, table_name, table_type, description, ports, stage, namespace)
     """
     Add ACL table
     """
-    config_db = ConfigDBConnector(namespace=namespace)
+    if namespace is None:
+        namespace = multi_asic.get_current_namespace() or DEFAULT_NAMESPACE
+    config_db = ConfigDBConnector(namespace=namespace, use_unix_socket_path=True, authenticate=True)
     config_db.connect()
 
     try:
@@ -8723,7 +9284,9 @@ def remove_table(table_name, namespace):
     """
     Remove ACL table
     """
-    config_db = ConfigDBConnector(namespace=namespace)
+    if namespace is None:
+        namespace = multi_asic.get_current_namespace() or DEFAULT_NAMESPACE
+    config_db = ConfigDBConnector(namespace=namespace, use_unix_socket_path=True, authenticate=True)
     config_db.connect()
     config_db.set_entry("ACL_TABLE", table_name, None)
 
@@ -9085,7 +9648,7 @@ def priority(ctx, interface_name, priority, status, namespace):
 @click.pass_context
 def buffer(ctx):
     """Configure buffer_profile"""
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     config_db.connect()
 
     if not is_dynamic_buffer_enabled(config_db):
@@ -9336,6 +9899,10 @@ def size(db, size):
 def platform():
     """Platform-related configuration tasks"""
 
+
+uefi_cli.attach(platform)
+
+
 # 'firmware' subgroup ("config platform firmware ...")
 @platform.group(cls=clicommon.AbbreviationGroup)
 def firmware():
@@ -9482,7 +10049,7 @@ def loopback(ctx, redis_unix_socket_path):
     kwargs = {}
     if redis_unix_socket_path:
         kwargs['unix_socket_path'] = redis_unix_socket_path
-    config_db = ConfigDBConnector(**kwargs)
+    config_db = ConfigDBConnector(**kwargs, use_unix_socket_path=True, authenticate=True)
     config_db.connect(wait_for_init=False)
     ctx.obj = {'db': config_db}
 
@@ -9520,11 +10087,8 @@ def del_loopback(ctx, loopback_name):
         if loopback_name not in lo_intfs:
             ctx.fail("{} does not exist".format(loopback_name))
 
-    # Dont proceed if the loopback is used in dhcpv4_relay
-    try:
-        check_dhcpv4_relay_dependencies(config_db, loopback_name, 'interface')
-    except ValueError as e:
-        ctx.fail(str(e))
+    # Dont proceed if the loopback is used in dhcp_relay
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, loopback_name, 'interface')
 
     ips = [ k[1] for k in lo_config_db if type(k) == tuple and k[0] == loopback_name ]
     for ip in ips:
@@ -9580,7 +10144,7 @@ def ntp(ctx):
     # This is checking to see if ctx.obj is a dictionary, to differentiate it
     # between unit test scenario and runtime scenario.
     if not isinstance(ctx.obj, dict):
-        config_db = ConfigDBConnector()
+        config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
         config_db.connect()
         ctx.obj = {'db': config_db}
 
@@ -9614,11 +10178,6 @@ def add_ntp_server(ctx, ntp_ip_address, association_type, iburst, version):
         except ValueError as e:
             ctx.fail("Invalid ConfigDB. Error: {}".format(e))
         click.echo("NTP server {} added to configuration".format(ntp_ip_address))
-        try:
-            click.echo("Restarting chrony service...")
-            clicommon.run_command(['systemctl', 'restart', 'chrony'], display_cmd=False)
-        except SystemExit as e:
-            ctx.fail("Restart service chrony failed with error {}".format(e))
 
 @ntp.command('del')
 @click.argument('ntp_ip_address', metavar='<ntp_ip_address>', required=True)
@@ -9635,11 +10194,6 @@ def del_ntp_server(ctx, ntp_ip_address):
         click.echo("NTP server {} removed from configuration".format(ntp_ip_address))
     else:
         ctx.fail("NTP server {} is not configured.".format(ntp_ip_address))
-    try:
-        click.echo("Restarting chrony service...")
-        clicommon.run_command(['systemctl', 'restart', 'chrony'], display_cmd=False)
-    except SystemExit as e:
-        ctx.fail("Restart service chrony failed with error {}".format(e))
 
 #
 # 'sflow' group ('config sflow ...')
@@ -9648,7 +10202,7 @@ def del_ntp_server(ctx, ntp_ip_address):
 @click.pass_context
 def sflow(ctx):
     """sFlow-related configuration tasks"""
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     config_db.connect()
     ctx.obj = {'db': config_db}
 
@@ -9657,8 +10211,10 @@ def sflow(ctx):
 #
 @sflow.command()
 @click.pass_context
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def enable(ctx):
     """Enable sFlow"""
+    port_mirror.reject_sflow_global_with_sample_bindings(ctx, ctx.obj['db'])
     config_db = ValidatedConfigDBConnector(ctx.obj['db'])
     sflow_tbl = config_db.get_table('SFLOW')
 
@@ -9688,8 +10244,10 @@ def enable(ctx):
 #
 @sflow.command()
 @click.pass_context
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def disable(ctx):
     """Disable sFlow"""
+    port_mirror.reject_sflow_global_with_sample_bindings(ctx, ctx.obj['db'])
     config_db = ValidatedConfigDBConnector(ctx.obj['db'])
     sflow_tbl = config_db.get_table('SFLOW')
 
@@ -9710,8 +10268,10 @@ def disable(ctx):
 @click.argument('interval',  metavar='<polling_interval>', required=True,
                 type=int)
 @click.pass_context
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def polling_int(ctx, interval):
     """Set polling-interval for counter-sampling (0 to disable)"""
+    port_mirror.reject_sflow_global_with_sample_bindings(ctx, ctx.obj['db'])
     if ADHOC_VALIDATION:
         if interval not in range(5, 301) and interval != 0:
             ctx.fail("Polling interval must be between 5-300 (0 to disable)")
@@ -9741,8 +10301,10 @@ def is_port_egress_sflow_supported():
 @sflow.command('sample-direction')
 @click.argument('direction',  metavar='<sample_direction>', required=True, type=str)
 @click.pass_context
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def global_sample_direction(ctx, direction):
     """Set sampling direction """
+    port_mirror.reject_sflow_global_with_sample_bindings(ctx, ctx.obj['db'])
     if ADHOC_VALIDATION:
         if direction:
             if direction not in ['rx', 'tx', 'both']:
@@ -9778,8 +10340,10 @@ def is_sflow_mirror_on_drop_supported():
 @sflow.command('drop-monitor-limit')
 @click.argument('limit', metavar='<packet_per_second>', required=True, type=int)
 @click.pass_context
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def drop_monitor_limit(ctx, limit):
     """Enable and rate limit dropped packet notifications. (1-500, 0 to disable)"""
+    port_mirror.reject_sflow_global_with_sample_bindings(ctx, ctx.obj['db'])
     if ADHOC_VALIDATION:
         if is_sflow_mirror_on_drop_supported() == 'false':
             ctx.fail("Drop monitor is not supported on this platform")
@@ -10038,8 +10602,10 @@ def agent_id(ctx):
 @agent_id.command()
 @click.argument('ifname', metavar='<interface_name>', required=True)
 @click.pass_context
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def add(ctx, ifname):
     """Add sFlow agent information"""
+    port_mirror.reject_sflow_global_with_sample_bindings(ctx, ctx.obj['db'])
     if ADHOC_VALIDATION:
         if ifname not in netifaces.interfaces():
             click.echo("Invalid interface name")
@@ -10066,6 +10632,7 @@ def add(ctx, ifname):
 #
 @agent_id.command('del')
 @click.pass_context
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def delete(ctx):
     """Delete sFlow agent information"""
     config_db = ValidatedConfigDBConnector(ctx.obj['db'])
@@ -10078,6 +10645,7 @@ def delete(ctx):
         click.echo("sFlow agent not configured.")
         return
 
+    port_mirror.reject_sflow_global_with_sample_bindings(ctx, ctx.obj['db'])
     sflow_tbl['global'].pop('agent_id')
     try:
         config_db.set_entry('SFLOW', 'global', sflow_tbl['global'])
@@ -10135,7 +10703,7 @@ def ipv6(ctx, namespace):
     """IPv6 configuration"""
     if namespace is None:
         namespace = DEFAULT_NAMESPACE
-    config_db = multi_asic.connect_config_db_for_ns(namespace)
+    config_db = multi_asic.connect_config_db_for_ns(namespace, use_tcp=False, authenticate=True)
     ctx.ensure_object(dict)
     ctx.obj['config_db'] = config_db
     ctx.obj['namespace'] = str(namespace)
@@ -10293,7 +10861,7 @@ def rate():
 @click.argument('rates_type', type=click.Choice(['all', 'port', 'rif', 'flowcnt-trap']), default='all')
 def smoothing_interval(interval, rates_type):
     """Set rates smoothing interval """
-    counters_db = SonicV2Connector()
+    counters_db = SonicV2Connector(use_unix_socket_path=True, authenticate=True)
     counters_db.connect('COUNTERS_DB')
 
     alpha = 2.0/(interval + 1)
@@ -10329,8 +10897,7 @@ def subinterface(ctx, namespace, redis_unix_socket_path):
     kwargs = {'namespace': str(namespace)}
     if redis_unix_socket_path:
         kwargs['unix_socket_path'] = redis_unix_socket_path
-        kwargs['use_unix_socket_path'] = True
-    config_db = ConfigDBConnector(**kwargs)
+    config_db = ConfigDBConnector(**kwargs, use_unix_socket_path=True, authenticate=True)
     config_db.connect(wait_for_init=False)
     ctx.obj = {'db': config_db, 'namespace': str(namespace)}
 
@@ -10492,7 +11059,7 @@ def timezone(timezone):
         click.echo(f'Timezone {timezone} does not conform format')
         sys.exit(1)
 
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     config_db.connect()
     config_db.mod_entry(swsscommon.CFG_DEVICE_METADATA_TABLE_NAME, 'localhost',
                         {'timezone': timezone})
@@ -10657,7 +11224,7 @@ def serial_console():
 def sysrq_capabilities(sysrq_capabilities):
     """Set serial console sysrq-capabilities state"""
 
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     config_db.connect()
     config_db.mod_entry("SERIAL_CONSOLE", 'POLICIES',
                         {'sysrq_capabilities': sysrq_capabilities})
@@ -10669,7 +11236,7 @@ def sysrq_capabilities(sysrq_capabilities):
 def inactivity_timeout_serial(inactivity_timeout):
     """Set serial console inactivity timeout"""
 
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     config_db.connect()
     config_db.mod_entry("SERIAL_CONSOLE", 'POLICIES',
                         {'inactivity_timeout': inactivity_timeout})
@@ -10690,7 +11257,7 @@ def ssh():
 def inactivity_timeout_ssh(inactivity_timeout):
     """Set ssh inactivity timeout"""
 
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     config_db.connect()
     config_db.mod_entry("SSH_SERVER", 'POLICIES',
                         {'inactivity_timeout': inactivity_timeout})
@@ -10702,7 +11269,7 @@ def inactivity_timeout_ssh(inactivity_timeout):
 def max_sessions(max_sessions):
     """Set max number of concurrent logins"""
 
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     config_db.connect()
     config_db.mod_entry("SSH_SERVER", 'POLICIES',
                         {'max_sessions': max_sessions})
@@ -10722,7 +11289,7 @@ def banner():
 def state(state):
     """Set banner feature state"""
 
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     config_db.connect()
     config_db.mod_entry(swsscommon.CFG_BANNER_MESSAGE_TABLE_NAME, 'global',
                         {'state': state})
@@ -10733,7 +11300,7 @@ def state(state):
 def login(message):
     """Set login message"""
 
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     config_db.connect()
     config_db.mod_entry(swsscommon.CFG_BANNER_MESSAGE_TABLE_NAME, 'global',
                         {'login': message})
@@ -10744,7 +11311,7 @@ def login(message):
 def logout(message):
     """Set logout message"""
 
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     config_db.connect()
     config_db.mod_entry(swsscommon.CFG_BANNER_MESSAGE_TABLE_NAME, 'global',
                         {'logout': message})
@@ -10755,10 +11322,45 @@ def logout(message):
 def motd(message):
     """Set message of the day"""
 
-    config_db = ConfigDBConnector()
+    config_db = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     config_db.connect()
     config_db.mod_entry(swsscommon.CFG_BANNER_MESSAGE_TABLE_NAME, 'global',
                         {'motd': message})
+
+
+#
+# 'fdb' group ('config fdb ...')
+#
+
+@config.group()
+@multi_asic_util.multi_asic_click_option_namespace(required=True)
+def fdb(namespace):
+    """FDB (MAC) configuration tasks"""
+    pass
+
+
+@fdb.command('mac-sync-mode')
+@click.argument('mode', metavar='<kernel|fpm>', required=True, type=click.Choice(['kernel', 'fpm']))
+@clicommon.pass_db
+@click.pass_context
+def mac_sync_mode(ctx, db, mode):
+    """Select how MAC (FDB) state is synchronized with FRR"""
+
+    # Each ASIC's fpmsyncd and fdbsyncd read the CONFIG_DB of their namespace.
+    namespace = multi_asic_util.get_namespace_from_ctx(default=DEFAULT_NAMESPACE)
+    cfgdb = db.cfgdb_clients[namespace]
+
+    metadata = cfgdb.get_entry('DEVICE_METADATA', 'localhost')
+    if mode == 'kernel' and metadata.get('subtype') == 'L3EvpnMH':
+        ctx.fail("An L3EvpnMH device synchronizes MACs over FPM only")
+
+    config_db = ValidatedConfigDBConnector(cfgdb)
+    try:
+        # Table name matches CFG_FDB_SYNC_TABLE_NAME in sonic-swss (fpmsyncd/macsync.h).
+        config_db.mod_entry('FDB_SYNC', 'global',
+                            {'mac_sync_mode': mode})
+    except (ValueError, JsonPatchConflict) as e:
+        ctx.fail("Failed to save to ConfigDB. Error: {}".format(e))
 
 
 #
@@ -10856,6 +11458,7 @@ def del_vnet(db, vnet_name):
     if not is_vnet_exists(config_db, vnet_name):
         ctx.fail("VNET {} does not exist!".format(vnet_name))
     else:
+        dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, vnet_name, 'vnet')
         del_interface_bind_to_vnet(config_db, vnet_name)
         del_route_bind_to_vnet(config_db, vnet_name)
 

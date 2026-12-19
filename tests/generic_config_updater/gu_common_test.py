@@ -274,11 +274,75 @@ class TestConfigWrapper(unittest.TestCase):
         load_count_after_validate = mock_sy.loadData.call_count
 
         # Second: find_ref_paths with same config should NOT call loadData again
-        path_addressing.find_ref_paths("/ACL_TABLE", config, reload_config=True)
+        path_addressing.find_ref_paths("/ACL_TABLE", config)
         load_count_after_find = mock_sy.loadData.call_count
 
         self.assertEqual(load_count_after_validate, load_count_after_find,
                          "find_ref_paths should skip loadData when validate already loaded same config")
+
+    def test_find_ref_paths__tree_destroyed_by_failed_load__reloads_anyway(self):
+        """
+        sonic_yang.loadData() sets root=None when a load fails, which the patch
+        sorter's DFS triggers routinely while backtracking over invalid intermediate
+        configs. find_ref_paths must notice that the shared tree was destroyed and
+        reload it, even though the cached hash still matches the requested config.
+        """
+        config_wrapper = gu_common.ConfigWrapper()
+        mock_sy = MagicMock()
+        mock_sy.root = MagicMock()
+        mock_sy.root.find_path = MagicMock(return_value=MagicMock(data=MagicMock(return_value=[])))
+        config_wrapper.sonic_yang_with_loaded_models = mock_sy
+
+        path_addressing = gu_common.PathAddressing(config_wrapper)
+        config = {"ACL_TABLE": {}}
+
+        # Load the config so the hash is recorded and the tree is live
+        path_addressing.find_ref_paths("/ACL_TABLE", config)
+        self.assertIsNotNone(config_wrapper._currently_loaded_hash)
+        load_count = mock_sy.loadData.call_count
+
+        # Something else fails to load and destroys the shared tree
+        mock_sy.root = None
+
+        # The cached hash still matches this config, but the tree backing it is gone
+        path_addressing.find_ref_paths("/ACL_TABLE", config)
+
+        self.assertEqual(load_count + 1, mock_sy.loadData.call_count,
+                         "find_ref_paths must reload when sy.root is None")
+
+    def test_find_ref_paths__failed_load__clears_cached_hash(self):
+        """
+        A loadData that raises leaves root=None. If the hash it was about to set
+        survived, a later caller could match it and skip the reload it needs.
+        """
+        config_wrapper = gu_common.ConfigWrapper()
+        mock_sy = MagicMock()
+        mock_sy.root = MagicMock()
+        mock_sy.root.find_path = MagicMock(return_value=MagicMock(data=MagicMock(return_value=[])))
+        config_wrapper.sonic_yang_with_loaded_models = mock_sy
+
+        path_addressing = gu_common.PathAddressing(config_wrapper)
+        config = {"ACL_TABLE": {}}
+
+        # Record the hash for this config the way a real caller would
+        path_addressing.find_ref_paths("/ACL_TABLE", config)
+        self.assertIsNotNone(config_wrapper._currently_loaded_hash)
+
+        # A load of some other config raises, which destroys the tree holding this one
+        mock_sy.loadData = MagicMock(side_effect=sonic_yang.SonicYangException("Data Loading Failed"))
+        with self.assertRaises(sonic_yang.SonicYangException):
+            path_addressing.find_ref_paths("/PORT", {"PORT": {}})
+
+        self.assertIsNone(config_wrapper._currently_loaded_hash,
+                          "a failed load must clear the cached hash")
+
+        # The consequence the clear exists for: the next caller for the original config
+        # must load again. root is left live here so this pins the hash clear on its own,
+        # independently of the sy.root check.
+        mock_sy.loadData = MagicMock()
+        path_addressing.find_ref_paths("/ACL_TABLE", config)
+        self.assertEqual(1, mock_sy.loadData.call_count,
+                         "a caller after a failed load must not match the cleared hash")
 
     def test_find_ref_paths__after_validate_different_config__loadData_called(self):
         """
@@ -301,7 +365,7 @@ class TestConfigWrapper(unittest.TestCase):
                              "validate_config_db_config should have set _currently_loaded_hash")
         load_count_after_validate = mock_sy.loadData.call_count
 
-        path_addressing.find_ref_paths("/ACL_TABLE", config_b, reload_config=True)
+        path_addressing.find_ref_paths("/ACL_TABLE", config_b)
         load_count_after_find = mock_sy.loadData.call_count
 
         self.assertEqual(load_count_after_find, load_count_after_validate + 1,
@@ -814,6 +878,218 @@ class TestPatchWrapper(unittest.TestCase):
 
         self.assertTrue(patch_wrapper.verify_same_json(after_update_config_db_cropped, after_update_sonic_yang_as_config_db))
 
+
+class TestRewritePatchEmptyingTables(unittest.TestCase):
+    def _ops(self, patch):
+        return [dict(op) for op in patch]
+
+    def test_rewrite__no_empty_tables__returns_original_patch(self):
+        patch = jsonpatch.JsonPatch(
+            [{"op": "remove", "path": "/VLAN/Vlan10"}])
+        current = {"VLAN": {"Vlan10": {}, "Vlan20": {}}}
+
+        actual = gu_common.rewrite_patch_emptying_tables(patch, current, [])
+
+        self.assertIs(actual, patch)
+
+    def test_rewrite__per_key_removes_empty_vlan_table__becomes_table_remove(self):
+        # An automation script only knows the VLAN set to delete, not whether the table empties.
+        patch = jsonpatch.JsonPatch([
+            {"op": "remove", "path": "/VLAN/Vlan10"},
+            {"op": "remove", "path": "/VLAN/Vlan20"},
+            {"op": "remove", "path": "/VLAN/Vlan52"},
+        ])
+        current = {
+            "VLAN": {
+                "Vlan10": {"vlanid": "10"},
+                "Vlan20": {"vlanid": "20"},
+                "Vlan52": {"vlanid": "52"},
+            }
+        }
+
+        actual = gu_common.rewrite_patch_emptying_tables(patch, current, ["VLAN"])
+
+        self.assertEqual([{"op": "remove", "path": "/VLAN"}], self._ops(actual))
+
+    def test_rewrite__mixed_patch__only_emptied_table_is_rewritten(self):
+        patch = jsonpatch.JsonPatch([
+            {"op": "remove", "path": "/VLAN/Vlan10"},
+            {"op": "replace", "path": "/PORT/Ethernet0/description", "value": "uplink"},
+        ])
+        current = {
+            "VLAN": {"Vlan10": {"vlanid": "10"}},
+            "PORT": {"Ethernet0": {"description": "old"}},
+        }
+
+        actual = gu_common.rewrite_patch_emptying_tables(patch, current, ["VLAN"])
+
+        # Table-level remove is emitted at the first rewritten key's position;
+        # unrelated operations keep their original relative order.
+        self.assertEqual(
+            [
+                {"op": "remove", "path": "/VLAN"},
+                {"op": "replace", "path": "/PORT/Ethernet0/description", "value": "uplink"},
+            ],
+            self._ops(actual),
+        )
+
+    def test_rewrite__already_table_level_remove__unchanged(self):
+        patch = jsonpatch.JsonPatch([{"op": "remove", "path": "/VLAN"}])
+        current = {"VLAN": {"Vlan10": {"vlanid": "10"}}}
+
+        actual = gu_common.rewrite_patch_emptying_tables(patch, current, ["VLAN"])
+
+        self.assertIs(actual, patch)
+
+    def test_rewrite__add_empty_table__unchanged(self):
+        patch = jsonpatch.JsonPatch(
+            [{"op": "add", "path": "/VLAN", "value": {}}])
+        current = {"PORT": {"Ethernet0": {}}}
+
+        actual = gu_common.rewrite_patch_emptying_tables(patch, current, ["VLAN"])
+
+        self.assertIs(actual, patch)
+
+    def test_rewrite__replace_table_with_empty_object__unchanged(self):
+        patch = jsonpatch.JsonPatch(
+            [{"op": "replace", "path": "/VLAN", "value": {}}])
+        current = {"VLAN": {"Vlan10": {"vlanid": "10"}}}
+
+        actual = gu_common.rewrite_patch_emptying_tables(patch, current, ["VLAN"])
+
+        self.assertIs(actual, patch)
+
+    def test_rewrite__multiple_emptied_tables__rewrites_each(self):
+        patch = jsonpatch.JsonPatch([
+            {"op": "remove", "path": "/VLAN/Vlan10"},
+            {"op": "remove", "path": "/ACL_TABLE/EVERFLOW"},
+        ])
+        current = {
+            "VLAN": {"Vlan10": {"vlanid": "10"}},
+            "ACL_TABLE": {"EVERFLOW": {"type": "MIRROR"}},
+        }
+
+        actual = gu_common.rewrite_patch_emptying_tables(
+            patch, current, ["VLAN", "ACL_TABLE"])
+
+        self.assertEqual(
+            [
+                {"op": "remove", "path": "/VLAN"},
+                {"op": "remove", "path": "/ACL_TABLE"},
+            ],
+            self._ops(actual),
+        )
+
+    def test_rewrite__whole_config_replace_with_empty_table__unchanged(self):
+        patch = jsonpatch.JsonPatch(
+            [{"op": "replace", "path": "", "value": {"VLAN": {}}}])
+        current = {"VLAN": {"Vlan10": {"vlanid": "10"}}}
+
+        actual = gu_common.rewrite_patch_emptying_tables(patch, current, ["VLAN"])
+
+        self.assertIs(actual, patch)
+
+    def test_rewrite__field_level_remove__unchanged(self):
+        patch = jsonpatch.JsonPatch(
+            [{"op": "remove", "path": "/VLAN/Vlan10/description"}])
+        current = {"VLAN": {"Vlan10": {"description": "old"}}}
+
+        actual = gu_common.rewrite_patch_emptying_tables(patch, current, ["VLAN"])
+
+        self.assertIs(actual, patch)
+
+    def test_rewrite__key_remove_mixed_with_replace_on_same_table__unchanged(self):
+        patch = jsonpatch.JsonPatch([
+            {"op": "remove", "path": "/VLAN/Vlan10"},
+            {"op": "replace", "path": "/VLAN", "value": {}},
+        ])
+        current = {"VLAN": {"Vlan10": {"vlanid": "10"}}}
+
+        actual = gu_common.rewrite_patch_emptying_tables(patch, current, ["VLAN"])
+
+        self.assertIs(actual, patch)
+
+    def test_rewrite__copy_from_emptied_table__unchanged(self):
+        # RFC 6902 copy names the source in "from". Rewriting key-removes to
+        # remove /VLAN would delete that source before the copy runs.
+        patch = jsonpatch.JsonPatch([
+            {"op": "remove", "path": "/VLAN/Vlan20"},
+            {"op": "copy", "from": "/VLAN/Vlan10", "path": "/OTHER/Y"},
+            {"op": "remove", "path": "/VLAN/Vlan10"},
+        ])
+        current = {
+            "VLAN": {
+                "Vlan10": {"vlanid": "10"},
+                "Vlan20": {"vlanid": "20"},
+            },
+            "OTHER": {},
+        }
+
+        actual = gu_common.rewrite_patch_emptying_tables(patch, current, ["VLAN"])
+
+        self.assertIs(actual, patch)
+
+    def test_rewrite__move_from_emptied_table__unchanged(self):
+        patch = jsonpatch.JsonPatch([
+            {"op": "remove", "path": "/VLAN/Vlan20"},
+            {"op": "move", "from": "/VLAN/Vlan10", "path": "/OTHER/Y"},
+        ])
+        current = {
+            "VLAN": {
+                "Vlan10": {"vlanid": "10"},
+                "Vlan20": {"vlanid": "20"},
+            },
+            "OTHER": {},
+        }
+
+        actual = gu_common.rewrite_patch_emptying_tables(patch, current, ["VLAN"])
+
+        self.assertIs(actual, patch)
+
+    def test_rewrite__copy_from_other_table__still_rewrites_emptied_table(self):
+        patch = jsonpatch.JsonPatch([
+            {"op": "remove", "path": "/VLAN/Vlan10"},
+            {"op": "copy", "from": "/PORT/Ethernet0", "path": "/OTHER/Y"},
+        ])
+        current = {
+            "VLAN": {"Vlan10": {"vlanid": "10"}},
+            "PORT": {"Ethernet0": {"speed": "100000"}},
+            "OTHER": {},
+        }
+
+        actual = gu_common.rewrite_patch_emptying_tables(patch, current, ["VLAN"])
+
+        self.assertEqual(
+            [
+                {"op": "remove", "path": "/VLAN"},
+                {"op": "copy", "from": "/PORT/Ethernet0", "path": "/OTHER/Y"},
+            ],
+            self._ops(actual),
+        )
+
+    def test_rewrite__ignored_from_on_remove__still_rewrites(self):
+        # JSON Patch ignores extra members on remove. A leftover from must not
+        # skip the key-remove rewrite or raise while parsing.
+        patch = jsonpatch.JsonPatch([
+            {"op": "remove", "path": "/VLAN/Vlan10", "from": "/VLAN/Vlan10"},
+        ])
+        current = {"VLAN": {"Vlan10": {"vlanid": "10"}}}
+
+        actual = gu_common.rewrite_patch_emptying_tables(patch, current, ["VLAN"])
+
+        self.assertEqual([{"op": "remove", "path": "/VLAN"}], self._ops(actual))
+
+    def test_rewrite__ignored_malformed_from_on_remove__still_rewrites(self):
+        patch = jsonpatch.JsonPatch([
+            {"op": "remove", "path": "/VLAN/Vlan10", "from": "not a pointer"},
+        ])
+        current = {"VLAN": {"Vlan10": {"vlanid": "10"}}}
+
+        actual = gu_common.rewrite_patch_emptying_tables(patch, current, ["VLAN"])
+
+        self.assertEqual([{"op": "remove", "path": "/VLAN"}], self._ops(actual))
+
+
 class TestPathAddressing(unittest.TestCase):
     def setUp(self):
         self.path_addressing = gu_common.PathAddressing(gu_common.ConfigWrapper())
@@ -899,6 +1175,8 @@ class TestPathAddressing(unittest.TestCase):
         # Arrange
         path = "/VLAN/Vlan1000"
         expected = [
+            "/VLAN_INTERFACE/Vlan1000",
+            "/VLAN_INTERFACE/Vlan1000|192.168.0.1~121",
             "/VLAN_MEMBER/Vlan1000|Ethernet0",
             "/VLAN_MEMBER/Vlan1000|Ethernet4",
             "/VLAN_MEMBER/Vlan1000|Ethernet8",
@@ -966,6 +1244,8 @@ class TestPathAddressing(unittest.TestCase):
             "/ACL_TABLE/EVERFLOWV6/ports/0",
             "/ACL_TABLE/EVERFLOWV6/ports/1",
             "/ACL_TABLE/NO-NSW-PACL-V4/ports/0",
+            "/VLAN_INTERFACE/Vlan1000",
+            "/VLAN_INTERFACE/Vlan1000|192.168.0.1~121",
             "/VLAN_MEMBER/Vlan1000|Ethernet0",
             "/VLAN_MEMBER/Vlan1000|Ethernet4",
             "/VLAN_MEMBER/Vlan1000|Ethernet8",

@@ -64,9 +64,9 @@ def get_config_db_as_json(scope=None):
 
 def get_config_db_as_text(scope=None):
     if scope is not None and scope != multi_asic.DEFAULT_NAMESPACE:
-        cmd = ['sonic-cfggen', '-d', '--print-data', '-n', scope]
+        cmd = ['sonic-cfggen', '-d', '--redis-unix-socket', '--print-data', '-n', scope]
     else:
-        cmd = ['sonic-cfggen', '-d', '--print-data']
+        cmd = ['sonic-cfggen', '-d', '--redis-unix-socket', '--print-data']
     result = subprocess.Popen(cmd, shell=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     text, err = result.communicate()
     return_code = result.returncode
@@ -131,6 +131,13 @@ class ConfigWrapper:
         config_db_as_json = self.convert_sonic_yang_to_config_db(sonic_yang_as_json)
 
         sy = self.create_sonic_yang_with_loaded_models()
+
+        # This loads a different config into the shared tree -- the round trip through
+        # convert_sonic_yang_to_config_db -- so once it runs, _currently_loaded_hash no
+        # longer describes what the tree holds. find_ref_paths treats that hash as the
+        # sole authority on whether a reload is needed, so clear it either way: on
+        # success the tree holds something else, on failure it holds nothing.
+        self._currently_loaded_hash = None
 
         try:
             # Loading data automatically does full validation
@@ -203,6 +210,7 @@ class ConfigWrapper:
                     raise IllegalPatchOperationError("Given patch operation is invalid. Operation: {} is illegal on field: {}".format(operation, field))
 
         self.illegal_dataacl_check(old_config, target_config)
+        self.illegal_hw_pfcwd_global_check(old_config, target_config)
 
         def _invoke_validating_function(cmd, jsonpatch_element):
             # cmd is in the format as <package/module name>.<method name>
@@ -277,6 +285,24 @@ class ConfigWrapper:
                         acl table type changed in {}".format(
                             key, modified_common_dacl_table
                     ))
+
+    def illegal_hw_pfcwd_global_check(self, old_config, target_config):
+        '''
+        Block adding or changing a PFC_WD|GLOBAL field when the PFC watchdog runs in hardware.
+        orchagent drops the GLOBAL row in that mode, and GCU refuses to remove it afterwards.
+        '''
+        old_global = old_config.get("PFC_WD", {}).get("GLOBAL", {})
+        target_global = target_config.get("PFC_WD", {}).get("GLOBAL", {})
+        changed = sorted(field for field, value in target_global.items() if old_global.get(field) != value)
+        if not changed:
+            return
+
+        from . import field_operation_validators
+        mechanism = field_operation_validators.read_statedb_entry(
+            self.scope, "PFC_WD_STATE_TABLE", "PFC_WD", "RECOVERY_MECHANISM")
+        if (mechanism or "").upper() == "HARDWARE":
+            raise IllegalPatchOperationError(
+                "PFC_WD|GLOBAL {} is not supported with hardware based PFC watchdog".format(", ".join(changed)))
 
     def validate_lanes(self, config_db):
         if "PORT" not in config_db:
@@ -435,6 +461,72 @@ def remove_empty_leaf_lists(config):
     return config
 
 
+def rewrite_patch_emptying_tables(patch, current_config, empty_tables, path_addressing=None):
+    """Rewrite key-level removes that empty a ConfigDB table into a table-level remove.
+
+    ConfigDB cannot store empty tables. Automation scripts may emit per-key
+    removes (for example /VLAN/Vlan10) without knowing whether those keys are
+    the last remaining entries. When every operation on an emptied table is a
+    key-level remove, replace those ops with {"op": "remove", "path": "/TABLE"}.
+
+    Any other operation (add, replace, table-level remove, field-level remove,
+    whole-config update) is left unchanged so existing apply-patch behavior is
+    preserved. RFC 6902 copy/move name their source in "from"; tables
+    referenced that way are not rewritten so later copy/move still have a
+    source. Extra "from" on other ops is ignored, matching JSON Patch.
+    """
+    if not empty_tables:
+        return patch
+
+    if path_addressing is None:
+        path_addressing = PathAddressing()
+
+    empty_tables = set(empty_tables)
+    parsed_ops = []
+    ops_by_table = {table: [] for table in empty_tables}
+    from_tables = set()
+
+    for operation in patch:
+        path = operation.get(OperationWrapper.PATH_KEYWORD, "")
+        tokens = path_addressing.get_path_tokens(path) if path else []
+        parsed_ops.append((operation, tokens))
+        if tokens and tokens[0] in empty_tables:
+            ops_by_table[tokens[0]].append((operation, tokens))
+
+        if operation.get(OperationWrapper.OP_KEYWORD) in ("copy", "move"):
+            from_path = operation.get(OperationWrapper.FROM_KEYWORD)
+            if from_path:
+                from_tokens = path_addressing.get_path_tokens(from_path)
+                if from_tokens and from_tokens[0] in empty_tables:
+                    from_tables.add(from_tokens[0])
+
+    tables_to_rewrite = set()
+    for table, table_ops in ops_by_table.items():
+        if table not in current_config or not table_ops or table in from_tables:
+            continue
+        if all(op.get(OperationWrapper.OP_KEYWORD) == "remove" and len(tokens) == 2
+               for op, tokens in table_ops):
+            tables_to_rewrite.add(table)
+
+    if not tables_to_rewrite:
+        return patch
+
+    new_ops = []
+    rewritten_tables = set()
+    for operation, tokens in parsed_ops:
+        if tokens and tokens[0] in tables_to_rewrite:
+            if tokens[0] not in rewritten_tables:
+                new_ops.append({
+                    OperationWrapper.OP_KEYWORD: "remove",
+                    OperationWrapper.PATH_KEYWORD: path_addressing.create_path([tokens[0]]),
+                })
+                rewritten_tables.add(tokens[0])
+            continue
+        new_ops.append(dict(operation))
+
+    return jsonpatch.JsonPatch(new_ops)
+
+
 class PatchWrapper:
     def __init__(self, config_wrapper=None, scope=multi_asic.DEFAULT_NAMESPACE):
         self.scope = scope
@@ -507,6 +599,7 @@ class OperationWrapper:
     OP_KEYWORD = "op"
     PATH_KEYWORD = "path"
     VALUE_KEYWORD = "value"
+    FROM_KEYWORD = "from"
 
     def create(self, operation_type, path, value=None):
         op_type = operation_type.name.lower()
@@ -556,7 +649,7 @@ class PathAddressing:
     def _create_sonic_yang_with_loaded_models(self):
         return self.config_wrapper.create_sonic_yang_with_loaded_models()
 
-    def find_ref_paths(self, paths, config, reload_config: bool = True):
+    def find_ref_paths(self, paths, config):
         """
         Finds the paths referencing any line under the given 'path' within the given 'config'.
         Example:
@@ -596,18 +689,46 @@ class PathAddressing:
         # TODO: Also fetch references by must statement (check similar statements)
         sy = self._create_sonic_yang_with_loaded_models()
 
-        if reload_config:
-            _config_hash = hashlib.md5(
-                json.dumps(config, sort_keys=True).encode()
-            ).hexdigest()
-            already_loaded = (
-                self.config_wrapper is not None and
-                self.config_wrapper._currently_loaded_hash == _config_hash
-            )
-            if not already_loaded:
+        # NOTE: this used to take a reload_config flag, by which a caller claimed
+        # "I already loaded this config, skip the reload". That claim could not be
+        # relied on, so the flag was removed. The sonic_yang instance and its data
+        # tree are shared, and loadData() sets self.root = None when a load fails;
+        # the patch sorter's DFS loads invalid intermediate configs constantly
+        # while backtracking, which is normal and expected. So the tree a caller
+        # loaded is routinely destroyed before that caller reads it again, and
+        # trusting the flag meant dereferencing it.
+        #
+        # The tree's own state is the only sound basis for the decision, and it is
+        # also the cheap one: hashing a 61KB config measures ~0.5ms against ~23ms
+        # for the loadData it avoids. Skipping redundant loads is what the flag
+        # was trying to buy, and the hash buys it correctly.
+        _config_hash = hashlib.md5(
+            json.dumps(config, sort_keys=True).encode()
+        ).hexdigest()
+        # The hash alone is not enough, and this is the load-bearing part: it
+        # keeps matching a config whose tree a later failed load has already
+        # destroyed, which is exactly the case described above. Requiring a live
+        # sy.root is what makes a hash hit mean "loaded, and still there".
+        already_loaded = (
+            self.config_wrapper is not None and
+            self.config_wrapper._currently_loaded_hash == _config_hash and
+            sy.root is not None
+        )
+        if not already_loaded:
+            try:
                 sy.loadData(config)
+            except Exception:
+                # Deliberately broader than the SonicYangException that
+                # validate_config_db_config catches: any failure here leaves the
+                # tree in a state we cannot confirm, and a hash outliving its
+                # tree is the failure this change exists to prevent. Clear it so
+                # no later caller can match it and skip a reload it actually
+                # needs; re-raise so nothing is swallowed.
                 if self.config_wrapper is not None:
-                    self.config_wrapper._currently_loaded_hash = _config_hash
+                    self.config_wrapper._currently_loaded_hash = None
+                raise
+            if self.config_wrapper is not None:
+                self.config_wrapper._currently_loaded_hash = _config_hash
 
         # Force to be a list
         if not isinstance(paths, list):

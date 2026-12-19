@@ -1,6 +1,8 @@
+from utilities_common.redis_transport import cli_uses_unix_socket
 import ipaddress
 import json
 import re
+import shutil
 import sys
 
 import click
@@ -39,7 +41,7 @@ def _canonical_neigh_ip(value):
 
 
 def is_bgp_neigh_present(neighbor_ip, namespace=multi_asic.DEFAULT_NAMESPACE, vrf_name=constants.DEFAULT_VRF):
-    config_db = multi_asic.connect_config_db_for_ns(namespace)
+    config_db = multi_asic.connect_config_db_for_ns(namespace, use_tcp=not cli_uses_unix_socket())
 
     neighbor_ip_canon = _canonical_neigh_ip(neighbor_ip)
 
@@ -104,7 +106,7 @@ def is_bgp_neigh_present(neighbor_ip, namespace=multi_asic.DEFAULT_NAMESPACE, vr
 
 
 def is_bgp_feature_state_enabled(namespace=multi_asic.DEFAULT_NAMESPACE):
-    config_db = multi_asic.connect_config_db_for_ns(namespace)
+    config_db = multi_asic.connect_config_db_for_ns(namespace, use_tcp=not cli_uses_unix_socket())
     bgp= config_db.get_entry("FEATURE","bgp")
     if "state" in bgp:
         if bgp["state"] == "enabled":
@@ -172,7 +174,7 @@ def get_bgp_neighbors_dict(namespace=multi_asic.DEFAULT_NAMESPACE):
     :return:
     """
     dynamic_neighbors = {}
-    config_db = multi_asic.connect_config_db_for_ns(namespace)
+    config_db = multi_asic.connect_config_db_for_ns(namespace, use_tcp=not cli_uses_unix_socket())
     static_neighbors = get_neighbor_dict_from_table(config_db, 'BGP_NEIGHBOR')
     static_internal_neighbors = get_neighbor_dict_from_table(config_db, 'BGP_INTERNAL_NEIGHBOR')
     static_neighbors.update(static_internal_neighbors)
@@ -189,7 +191,7 @@ def get_external_bgp_neighbors_dict(namespace=multi_asic.DEFAULT_NAMESPACE):
     Uses config_db to get the external bgp neighbors and names in dictionary format
     :return: dictionary of external bgp neighbors
     """
-    config_db = multi_asic.connect_config_db_for_ns(namespace)
+    config_db = multi_asic.connect_config_db_for_ns(namespace, use_tcp=not cli_uses_unix_socket())
     external_neighbors = get_neighbor_dict_from_table(config_db, 'BGP_NEIGHBOR')
     bgp_monitors = get_neighbor_dict_from_table(config_db, 'BGP_MONITORS')
     external_neighbors.update(bgp_monitors)
@@ -295,8 +297,20 @@ def run_bgp_command(vtysh_cmd, bgp_namespace=multi_asic.DEFAULT_NAMESPACE,
     return output
 
 
+def get_vtysh_shell_cmd():
+    # RVTYSH is a routing-stack-aware wrapper that execs into the nested "bgp"
+    # docker container on a real SONiC device. On single-container images such
+    # as docker-sonic-vs (cSONiC neighbors in the KVM testbed) the wrapper does
+    # not exist, so fall back to the plain vtysh binary to avoid failing with
+    # "sudo: rvtysh: command not found".
+    vtysh_shell_cmd = constants.RVTYSH_COMMAND
+    if shutil.which(vtysh_shell_cmd) is None:
+        vtysh_shell_cmd = constants.VTYSH_COMMAND
+    return vtysh_shell_cmd
+
+
 def run_bgp_show_command(vtysh_cmd, bgp_namespace=multi_asic.DEFAULT_NAMESPACE, exit_on_fail=True):
-    output = run_bgp_command(vtysh_cmd, bgp_namespace, constants.RVTYSH_COMMAND, exit_on_fail)
+    output = run_bgp_command(vtysh_cmd, bgp_namespace, get_vtysh_shell_cmd(), exit_on_fail)
     # handle the the alias mode in the following code
     if output is not None:
         if clicommon.get_interface_naming_mode() == "alias" and re.search("show ip|ipv6 route", vtysh_cmd):

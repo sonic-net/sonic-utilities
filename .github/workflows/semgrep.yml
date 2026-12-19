@@ -2,6 +2,8 @@ name: Semgrep
 
 on:
   pull_request: {}
+  merge_group:
+    types: [checks_requested]
   push:
     branches:
       - master
@@ -10,12 +12,13 @@ on:
 
 jobs:
   semgrep:
+    if: github.event_name != 'merge_group'
     name: Semgrep
     runs-on: ubuntu-latest
     container:
       image: returntocorp/semgrep
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: semgrep ci
         env:
            SEMGREP_RULES: "p/default r/python.lang.security.audit.dangerous-system-call-audit.dangerous-system-call-audit .semgrep/"

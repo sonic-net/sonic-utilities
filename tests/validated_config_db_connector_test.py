@@ -31,14 +31,15 @@ class TestValidatedConfigDBConnector(TestCase):
         Test Class for validated_config_db_connector.py
 
     '''
-    def test_validated_set_entry_empty_table(self):
-        mock_generic_updater = mock.Mock()
-        mock_generic_updater.apply_patch = mock.Mock(side_effect=EmptyTableError)
-        with mock.patch('validated_config_db_connector.GenericUpdater', return_value=mock_generic_updater):
-            try:
-                remove_entry_success = validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry(mock.Mock(), SAMPLE_TABLE, SAMPLE_KEY, SAMPLE_VALUE_EMPTY)
-            except Exception as ex:
-                assert False, "Exception {} thrown unexpectedly".format(ex)
+    def test_validated_set_entry_remove_key(self):
+        connector = ValidatedConfigDBConnector(ConfigDBConnector())
+        with mock.patch('validated_config_db_connector.GenericUpdater') as mock_generic_updater:
+            connector.validated_set_entry(SAMPLE_TABLE, SAMPLE_KEY, SAMPLE_VALUE_EMPTY)
+
+        mock_generic_updater.return_value.apply_patch.assert_called_once()
+        _, kwargs = mock_generic_updater.return_value.apply_patch.call_args
+        assert list(kwargs['patch']) == [{"op": "remove", "path": "/VLAN/Vlan1000"}]
+        assert kwargs['sort'] is False
 
     def test_validated_mod_entry(self):
         mock_generic_updater = mock.Mock()
@@ -75,10 +76,35 @@ class TestValidatedConfigDBConnector(TestCase):
 
     def test_apply_patch(self):
         mock_generic_updater = mock.Mock()
-        mock_generic_updater.apply_patch = mock.Mock(side_effect=EmptyTableError)
+        connector = mock.Mock()
         with mock.patch('validated_config_db_connector.GenericUpdater', return_value=mock_generic_updater):
-            with mock.patch('validated_config_db_connector.ValidatedConfigDBConnector.validated_delete_table', return_value=True):
-                try:
-                    validated_config_db_connector.ValidatedConfigDBConnector.apply_patch(mock.Mock(), SAMPLE_PATCH, SAMPLE_TABLE)
-                except Exception as ex:
-                    assert False, "Exception {} thrown unexpectedly".format(ex)
+            ValidatedConfigDBConnector.apply_patch(connector, SAMPLE_PATCH, SAMPLE_TABLE)
+
+        mock_generic_updater.apply_patch.assert_called_once()
+        connector.validated_delete_table.assert_not_called()
+
+    def test_apply_patch_propagates_empty_table_error(self):
+        # The emptying-table rewrite happens inside GenericUpdater.apply_patch; there is no
+        # second table-delete attempt here.
+        mock_generic_updater = mock.Mock()
+        mock_generic_updater.apply_patch = mock.Mock(side_effect=EmptyTableError)
+        connector = mock.Mock()
+        with mock.patch('validated_config_db_connector.GenericUpdater', return_value=mock_generic_updater):
+            with self.assertRaises(EmptyTableError):
+                ValidatedConfigDBConnector.apply_patch(connector, SAMPLE_PATCH, SAMPLE_TABLE)
+
+        connector.validated_delete_table.assert_not_called()
+
+    def test_patch_goes_to_the_connector_namespace(self):
+        # GenericUpdater defaults to the host; a connector for asic0 must validate and write there.
+        for namespace, scope in (('asic0', 'asic0'), ('', ''), (None, '')):
+            connector = mock.Mock()
+            connector.namespace = namespace
+            with mock.patch('validated_config_db_connector.device_info.is_yang_config_validation_enabled',
+                            return_value=True), \
+                    mock.patch('validated_config_db_connector.GenericUpdater') as mock_generic_updater:
+                validated_connector = ValidatedConfigDBConnector(connector)
+                validated_connector.apply_patch(jsonpatch.JsonPatch(SAMPLE_PATCH), SAMPLE_TABLE)
+                validated_connector.validated_delete_table(SAMPLE_TABLE)
+
+            assert mock_generic_updater.call_args_list == [mock.call(scope=scope)] * 2, namespace

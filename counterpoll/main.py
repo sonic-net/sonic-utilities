@@ -5,6 +5,7 @@ import utilities_common.multi_asic as multi_asic_util
 from utilities_common.llr import is_llr_capable
 from tabulate import tabulate
 from flow_counter_util.route import exit_if_route_flow_counter_not_support
+from utilities_common.redis_transport import cli_uses_unix_socket
 from swsscommon.swsscommon import ConfigDBConnector, SonicDBConfig
 from swsscommon.swsscommon import CFG_FLEX_COUNTER_TABLE_NAME as CFG_FLEX_COUNTER_TABLE
 
@@ -40,7 +41,7 @@ def connect_to_db(namespace):
     else:
         if not SonicDBConfig.isGlobalInit():
             SonicDBConfig.initializeGlobalConfig()
-    configdb = ConfigDBConnector(use_unix_socket_path=True, namespace=str(namespace))
+    configdb = ConfigDBConnector(use_unix_socket_path=True, namespace=str(namespace), authenticate=True)
     configdb.connect()
     return configdb
 
@@ -571,7 +572,7 @@ def eni_disable(ctx):
 @click.pass_context
 def ha_set(ctx):
     """ HA set counter commands """
-    ctx.obj = ConfigDBConnector()
+    ctx.obj = ConfigDBConnector(use_unix_socket_path=True, authenticate=True)
     ctx.obj.connect()
 
 
@@ -874,6 +875,7 @@ def show(namespace):
     tunnel_info = configdb.get_entry('FLEX_COUNTER_TABLE', 'TUNNEL')
     trap_info = configdb.get_entry('FLEX_COUNTER_TABLE', 'FLOW_CNT_TRAP')
     route_info = configdb.get_entry('FLEX_COUNTER_TABLE', 'FLOW_CNT_ROUTE')
+    copp_stats_info = configdb.get_entry('FLEX_COUNTER_TABLE', 'COPP_STATS')
     eni_info = configdb.get_entry('FLEX_COUNTER_TABLE', ENI)
     ha_set_info = configdb.get_entry('FLEX_COUNTER_TABLE', HA_SET)
     wred_queue_info = configdb.get_entry('FLEX_COUNTER_TABLE', 'WRED_ECN_QUEUE')
@@ -913,6 +915,9 @@ def show(namespace):
     if route_info:
         data.append(["FLOW_CNT_ROUTE_STAT", route_info.get("POLL_INTERVAL", DEFLT_10_SEC),
                      route_info.get("FLEX_COUNTER_STATUS", DISABLE)])
+    if copp_stats_info:
+        data.append(["COPP_STAT", copp_stats_info.get("POLL_INTERVAL", DEFLT_10_SEC),
+                     copp_stats_info.get("FLEX_COUNTER_STATUS", DISABLE)])
     if wred_queue_info:
         data.append(["WRED_ECN_QUEUE_STAT", wred_queue_info.get("POLL_INTERVAL", DEFLT_10_SEC),
                     wred_queue_info.get("FLEX_COUNTER_STATUS", DISABLE)])
@@ -961,7 +966,7 @@ def register_dynamic_commands(cmds):
     Dynamically register commands based on condition callback.
     """
     try:
-        db = ConfigDBConnector()
+        db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket())
         db.connect()
     except RuntimeError as e:
         # Runs at import time. swsscommon raises RuntimeError when CONFIG_DB is

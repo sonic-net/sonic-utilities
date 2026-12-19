@@ -72,7 +72,7 @@ def import_ssd_api(diskdev):
 
     # try to load platform specific module
     try:
-        platform_path, _ = device_info.get_paths_to_platform_and_hwsku_dirs()
+        platform_path = device_info.get_path_to_platform_dir()
         platform_plugins_path = os.path.join(platform_path, "plugins")
         sys.path.append(os.path.abspath(platform_plugins_path))
         from ssd_util import SsdUtil

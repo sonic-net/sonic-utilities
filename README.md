@@ -80,6 +80,24 @@ sudo pip install YOUR_WHEEL_PACKAGE
 ```
 Note: Don't use "--force-reinstall".
 
+#### Route consistency checks during churn
+
+`route_check.py` reconciles APPL_DB/ASIC_DB snapshots with ASIC_DB notifications
+over a one-second observation window. On all device types, a remaining database
+mismatch receives one fresh comparison after a two-second delay. Only the same
+prefix and mismatch category in the same namespace in both comparisons are
+reported as persistent. A mismatch first seen in the confirmation sample is
+deferred to subsequent monitoring, not treated as persistence of a different
+prefix. Clean first comparisons incur no confirmation delay. This applies to
+both single-ASIC and multi-ASIC devices.
+
+The confirmation does not repeat FRR checks or mitigation actions, change
+Monit thresholds, or reset the invocation timeout. Selector/database errors
+remain failures. FRR mitigation is gated on the latest database comparison,
+not the reporting intersection: a newly observed route mismatch still blocks
+an offload-success notification. The two-second delay is a bounded confirmation
+policy, not a guarantee that route programming has converged.
+
 ### sonic-utilities-data
 
 A Debian package, containing data files needed by the utilities (bash_completion files, Jinja2 templates, etc.)
@@ -95,6 +113,33 @@ Instructions for building the sonic-utilities-data package can be found in [soni
 Please read the [contributor guide](https://github.com/sonic-net/SONiC/wiki/Becoming-a-contributor) for more details on how to contribute.
 
 All contributors must sign an [Individual Contributor License Agreement (ICLA)](https://docs.linuxfoundation.org/lfx/easycla/v2-current/contributors/individual-contributor) before contributions can be accepted. This process is now automated via a GitHub bot when submitting new pull request. If the contributor has not yet signed a CLA, the bot will create a comment on the pull request containing a link to electronically sign the CLA.
+
+### Merge queue CI
+
+For `master` merge-queue branches, Azure runs the existing `Pretest` stage but
+skips `Build` and `BuildData`, including pytest, coverage, and package builds.
+PR builds and their 80% diff-coverage requirement remain unchanged. There is
+no separately required coverage-app check.
+
+The `Merge queue` workflow reuses the existing Bazel wheel and native data-package
+validation on the combined queue commit. Its `Bazel merge queue` check requires
+that build to succeed. On ordinary PRs it skips the reusable build and reports
+success immediately, leaving the separate PR Bazel workflow optional.
+Semgrep still runs normally on PRs; its job reports skipped on queue events,
+satisfying the existing required check without repeating the scan.
+
+After merging this configuration, a repository administrator must keep the
+existing required checks (`Azure.sonic-utilities`, `EasyCLA`, and `Semgrep`) and
+add **`Bazel merge queue`**, selecting GitHub Actions as its source. Do not require
+the separate `Bazel wheels (AMD64)` PR check. Confirm EasyCLA has its merge-queue
+read permission, then enable **Require merge queue** for `master`. Start with
+build concurrency 1, merge limits 1, and a 90-minute status timeout to allow the
+40-minute Bazel job plus runner scheduling and the lightweight checks.
+
+Enqueue a test PR and verify Azure reports its overall result with only `Pretest`
+executed, Semgrep reports skipped, EasyCLA passes, and `Bazel merge queue` passes
+only after the queue commit's Bazel build succeeds. These settings are not
+changed by merging a workflow PR.
 
 ### GitHub Workflow
 

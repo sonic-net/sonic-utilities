@@ -71,6 +71,25 @@ EMPTY_DOM_VALUES = """        ChannelMonitorValues:
 
 """
 
+
+@pytest.fixture
+def pluggable_port_mapping(monkeypatch):
+    """Initialize port selection for callbacks invoked without their parent CLI."""
+    names = ("Ethernet0", "Ethernet4", "Ethernet8", "Ethernet12", "Ethernet16",
+             "Ethernet28", "Ethernet36", "Ethernet40", "Ethernet44")
+    physical_ports = {name: [index] for index, name in enumerate(names, start=1)}
+    ports = MagicMock()
+    ports.logical = list(names)
+    ports.is_logical_port.side_effect = lambda name: name in physical_ports
+    ports.get_logical_to_physical.side_effect = physical_ports.get
+    chassis = MagicMock()
+    chassis.get_cpo.return_value = None
+    monkeypatch.setattr(sfputil, "platform_sfputil", ports)
+    monkeypatch.setattr(sfputil, "platform_chassis", chassis)
+    monkeypatch.setattr(sfputil_debug.platform_sfputil_helper, "platform_sfputil", ports)
+    monkeypatch.setattr(sfputil_debug.platform_sfputil_helper, "platform_chassis", chassis)
+
+
 class TestSfputil(object):
     def test_format_dict_value_to_string(self):
         sorted_key_table = [
@@ -417,6 +436,8 @@ class TestSfputil(object):
             'CPO',
             True,
             {
+                'temperature': '42.0',
+                'RLM1Laser1Power': '7.0mW',
                 'els_temperature': '16.16',
                 'els_voltage': '3.396',
                 'els_temphighalarm': '80.0',
@@ -438,25 +459,8 @@ class TestSfputil(object):
         ChannelMonitorValues:
         ChannelThresholdValues:
         ModuleMonitorValues:
+                Temperature: 42.0C
         ModuleThresholdValues:
-        ELSMonitorValues:
-                ELS Temperature: 16.16C
-                ELS Vcc: 3.396Volts
-        ELSThresholdValues:
-                ELS TempHighAlarm: 80.0C
-                ELS TempHighWarning: 70.0C
-                ELS TempLowAlarm: -5.0C
-                ELS TempLowWarning: 0.0C
-                ELS TxBiasHighAlarm: 162.5mA
-                ELS TxBiasHighWarning: 156.248mA
-                ELS TxPowerHighAlarm: 7.0mW
-                ELS TxPowerHighWarning: 4.0mW
-                ELS TxPowerLowAlarm: -6.9mW
-                ELS TxPowerLowWarning: -2.9mW
-                ELS VccHighAlarm: 3.63Volts
-                ELS VccHighWarning: 3.465Volts
-                ELS VccLowAlarm: 2.97Volts
-                ELS VccLowWarning: 3.135Volts
 '''
         )])
     def test_convert_dom_to_output_string(self, sfp_type, is_sfp_cmis, dom_info_dict, expected_output):
@@ -479,7 +483,7 @@ class TestSfputil(object):
         assert result.output.rstrip() == 'sfputil version {}'.format(sfputil.VERSION)
 
     @patch('sfputil.main.is_port_type_rj45', MagicMock(return_value=False))
-    def test_error_status_from_db(self):
+    def test_error_status_from_db(self, pluggable_port_mapping):
         db = Db()
         expected_output = [['Ethernet0', 'Blocking Error|High temperature'],
                            ['Ethernet4', 'OK'],
@@ -498,7 +502,7 @@ class TestSfputil(object):
         assert output == expected_output_ethernet0
 
     @patch('sfputil.main.is_port_type_rj45', MagicMock(return_value=True))
-    def test_error_status_from_db_RJ45(self):
+    def test_error_status_from_db_RJ45(self, pluggable_port_mapping):
         db = Db()
         expected_output = [['Ethernet0', 'N/A'],
                            ['Ethernet4', 'N/A'],
@@ -1743,6 +1747,7 @@ EEPROM hexdump for port Ethernet4
         result = runner.invoke(sfputil.cli.commands['firmware'].commands['commit'], ["Ethernet0"])
         assert result.exit_code == 0
 
+    @pytest.mark.parametrize('protected', [False, True])
     @pytest.mark.parametrize(
         "port_name, first_subport, physical_port, namespaces, transceiver_info, expected_calls, expected_logs",
         [
@@ -1783,7 +1788,7 @@ EEPROM hexdump for port Ethernet4
     )
     @patch("sfputil.main.get_first_subport")
     @patch("sfputil.main.logical_port_to_physical_port_index")
-    @patch("sfputil.main.multi_asic.get_front_end_namespaces")
+    @patch("sfputil.main.redis_front_end_namespaces")
     @patch('sfputil.main.platform_chassis')
     @patch("sfputil.main.SonicV2Connector")
     def test_update_firmware_info_to_state_db(
@@ -1800,7 +1805,9 @@ EEPROM hexdump for port Ethernet4
         transceiver_info,
         expected_calls,
         expected_logs,
+        protected,
         capsys,
+        monkeypatch,
     ):
         # Mock get_first_subport
         mock_get_first_subport.return_value = first_subport
@@ -1821,6 +1828,7 @@ EEPROM hexdump for port Ethernet4
         mock_state_db.STATE_DB = "STATE_DB"
         mock_state_db.connect = MagicMock()
         mock_sonic_v2_connector.return_value = mock_state_db
+        monkeypatch.setattr(sfputil, 'redis_socket_is_protected', lambda db, ns: protected)
 
         # Call the function
         sfputil.update_firmware_info_to_state_db(port_name)
@@ -1832,6 +1840,10 @@ EEPROM hexdump for port Ethernet4
 
         # Verify database updates
         if first_subport or transceiver_info:
+            auth = {'authenticate': True} if protected else {}
+            mock_sonic_v2_connector.assert_called_once_with(
+                use_unix_socket_path=protected, namespace=namespaces[0], **auth,
+            )
             mock_state_db.connect.assert_called_once_with(mock_state_db.STATE_DB)
             for call in expected_calls:
                 mock_state_db.set.assert_any_call(mock_state_db.STATE_DB, *call)
@@ -2134,11 +2146,11 @@ EEPROM hexdump for port Ethernet4
         assert result.output == 'Target Mode set failed!\n'
         assert result.exit_code == EXIT_FAIL
 
-    @patch('sfputil.main.multi_asic.is_multi_asic')
+    @patch('sonic_py_common.multi_asic.is_multi_asic')
     @patch('sfputil.main.platform_sfputil', MagicMock())
-    @patch('sfputil.main.device_info.get_paths_to_platform_and_hwsku_dirs',
-        MagicMock(return_value=(None, None)))
-    @patch('sfputil.main.device_info.get_path_to_port_config_file', MagicMock(return_value=('')))
+    @patch('sonic_py_common.device_info.get_path_to_platform_dir', MagicMock(return_value='/tmp/platform'))
+    @patch('sonic_py_common.device_info.get_hwsku', MagicMock(return_value='test-sku'))
+    @patch('sonic_py_common.device_info.get_path_to_port_config_file', MagicMock(return_value=''))
     def test_load_port_config(self, mock_is_multi_asic):
         mock_is_multi_asic.return_value = True
         assert sfputil.load_port_config() == True
@@ -2304,7 +2316,8 @@ EEPROM hexdump for port Ethernet4
 
     @patch('sfputil.debug.get_logical_list')
     @patch('sfputil.debug.get_sfp_object')
-    def test_debug_loopback_capability_all_ports(self, mock_get_sfp_object, mock_get_logical_list):
+    def test_debug_loopback_capability_all_ports(
+            self, mock_get_sfp_object, mock_get_logical_list, pluggable_port_mapping):
         mock_get_logical_list.return_value = ['Ethernet0', 'Ethernet4', 'Ethernet8', 'Ethernet12']
         runner = CliRunner()
         cmd = sfputil.cli.commands['debug'].commands['loopback-capability']
@@ -2428,7 +2441,8 @@ EEPROM hexdump for port Ethernet4
 
     @patch('sfputil.debug.get_logical_list')
     @patch('sfputil.debug.get_sfp_object')
-    def test_debug_loopback_status_all_ports(self, mock_get_sfp_object, mock_get_logical_list):
+    def test_debug_loopback_status_all_ports(
+            self, mock_get_sfp_object, mock_get_logical_list, pluggable_port_mapping):
         mock_get_logical_list.return_value = ['Ethernet0', 'Ethernet4', 'Ethernet8', 'Ethernet12']
         runner = CliRunner()
         cmd = sfputil.cli.commands['debug'].commands['loopback-status']
