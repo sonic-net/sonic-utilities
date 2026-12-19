@@ -3,6 +3,7 @@ import traceback
 from unittest import mock
 from mock import patch
 
+import pytest
 from click.testing import CliRunner
 from jsonpatch import JsonPatchConflict
 
@@ -248,6 +249,48 @@ class TestConfigIP(object):
         print(result.exit_code, result.output)
         assert result.exit_code != 0
         assert ERROR_MSG in result.output
+
+    @pytest.fixture
+    def gateway_config_db(self):
+        cfgdb = Db().cfgdb
+        existing_keys = [('eth0', '192.0.2.10/24'), ('eth0', '2001:db8::10/64')]
+        with mock.patch.object(config, '_get_all_mgmtinterface_keys', return_value=existing_keys), \
+             mock.patch.object(cfgdb, 'set_entry') as set_entry:
+            yield cfgdb, set_entry
+
+    @pytest.mark.parametrize('interface, prefix, gateway, error', [
+        ('Ethernet0', '192.0.2.5/24', '192.0.2.1',
+         'Default gateway can only be specified for eth0'),
+        ('eth0', '192.0.2.5/24', 'not-an-ip',
+         'Default gateway IP address is not valid'),
+        ('eth0', '192.0.2.5/24', '2001:db8::1',
+         'Default gateway IP address family must match interface IP address'),
+        ('eth0', '2001:db8::5/64', '192.0.2.1',
+         'Default gateway IP address family must match interface IP address'),
+    ], ids=['data-port', 'invalid-ip', 'ipv6-gateway-for-ipv4', 'ipv4-gateway-for-ipv6'])
+    def test_interface_ip_add_rejects_invalid_gateway(self, gateway_config_db, interface, prefix, gateway, error):
+        cfgdb, set_entry = gateway_config_db
+        result = CliRunner().invoke(config.add_interface_ip, [interface, prefix, gateway],
+                                    obj={'config_db': cfgdb})
+
+        assert result.exit_code == 2
+        assert error in result.output
+        set_entry.assert_not_called()
+
+    @pytest.mark.parametrize('old_prefix, new_prefix, gateway', [
+        ('192.0.2.10/24', '192.0.2.5/24', '192.0.2.1'),
+        ('2001:db8::10/64', '2001:db8::5/64', '2001:db8::1'),
+    ], ids=['ipv4', 'ipv6'])
+    def test_interface_ip_add_accepts_management_gateway(self, gateway_config_db, old_prefix, new_prefix, gateway):
+        cfgdb, set_entry = gateway_config_db
+        result = CliRunner().invoke(config.add_interface_ip, ['eth0', new_prefix, gateway],
+                                    obj={'config_db': cfgdb})
+
+        assert result.exit_code == 0, result.output
+        assert set_entry.call_args_list == [
+            mock.call('MGMT_INTERFACE', ('eth0', old_prefix), None),
+            mock.call('MGMT_INTERFACE', ('eth0', new_prefix), {'gwaddr': gateway}),
+        ]
 
     def test_add_interface_ipv4_invalid_mask(self):
         db = Db()
