@@ -301,3 +301,39 @@ class TestSyslogRateLimitMultiAsic:
         cfg_db = db.cfgdb_clients['asic0']
         data = cfg_db.get_entry('LOGGER', 'component')
         assert data.get('LOGLEVEL') == 'DEBUG'
+
+    @mock.patch('config.syslog.clicommon.run_command')
+    def test_config_log_level_namespace_without_container(self, mock_run, setup_cmd_module):
+        _, config = setup_cmd_module
+        db = Db()
+        runner = CliRunner()
+        cfg_db = db.cfgdb_clients['asic0']
+        cfg_db.set_entry('LOGGER', 'refresh1', {'require_manual_refresh': 'true'})
+        mock_run.return_value = ('something', 0)
+
+        # No --container/--program/--pid: only CONFIG_DB is updated, no signal is sent
+        result = runner.invoke(
+            config.config.commands["syslog"].commands["level"],
+            ['-i', 'refresh1', '-l', 'DEBUG', '-n', 'asic0'], obj=db
+        )
+        assert result.exit_code == 0, result.output
+        assert cfg_db.get_entry('LOGGER', 'refresh1').get('LOGLEVEL') == 'DEBUG'
+        mock_run.assert_not_called()
+
+        # --pid only: SIGHUP goes to the PID, not to a "None0" container
+        result = runner.invoke(
+            config.config.commands["syslog"].commands["level"],
+            ['-i', 'refresh1', '-l', 'INFO', '-n', 'asic0', '--pid', '123'], obj=db
+        )
+        assert result.exit_code == 0, result.output
+        mock_run.assert_called_once_with(['kill', '-s', 'SIGHUP', '123'], return_cmd=True)
+
+        # --container still gets the ASIC suffix
+        mock_run.reset_mock()
+        result = runner.invoke(
+            config.config.commands["syslog"].commands["level"],
+            ['-i', 'refresh1', '-l', 'INFO', '-n', 'asic0', '--container', 'swss', '--pid', '123'], obj=db
+        )
+        assert result.exit_code == 0, result.output
+        mock_run.assert_called_once_with(
+            ['docker', 'exec', '-i', 'swss0', 'kill', '-s', 'SIGHUP', '123'], return_cmd=True)
