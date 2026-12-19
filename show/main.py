@@ -2849,8 +2849,10 @@ def bfd():
               help='Namespace name or all', callback=multi_asic_util.multi_asic_namespace_validation_callback)
 def summary(db, namespace):
     """Show bfd session information"""
-    bfd_headers = ["Peer Addr", "Interface", "Vrf", "State", "Type", "Local Addr",
-                "TX Interval", "RX Interval", "Multiplier", "Multihop", "Local Discriminator"]
+    bfd_headers = [
+        "Peer Addr", "Interface", "Vrf", "State", "Type", "Local Addr",
+        "TX Interval", "RX Interval", "Multiplier", "Multihop",
+        "Local Discriminator", "Flaps", "Last Flap"]
 
     if namespace is None:
         if multi_asic.is_multi_asic():
@@ -2872,8 +2874,14 @@ def summary(db, namespace):
             values = db.db_clients[ns].get_all(db.db.STATE_DB, key)
             if "local_discriminator" not in values.keys():
                 values["local_discriminator"] = "NA"
-            bfd_body.append([key_values[3], key_values[2], key_values[1], values["state"], values["type"], values["local_addr"],
-                                values["tx_interval"], values["rx_interval"], values["multiplier"], values["multihop"], values["local_discriminator"]])
+            bfd_body.append([
+                key_values[3], key_values[2], key_values[1],
+                values["state"], values["type"], values["local_addr"],
+                values["tx_interval"], values["rx_interval"],
+                values["multiplier"], values["multihop"],
+                values["local_discriminator"],
+                values.get("flap_count", "0"),
+                values.get("last_flap_time", "NA")])
 
     click.echo("Total number of BFD sessions: {}".format(total_bfd_sessions))
     click.echo(tabulate(bfd_body, bfd_headers))
@@ -2887,8 +2895,10 @@ def summary(db, namespace):
               help='Namespace name or all', callback=multi_asic_util.multi_asic_namespace_validation_callback)
 def peer(db, peer_ip, namespace):
     """Show bfd session information for BFD peer"""
-    bfd_headers = ["Peer Addr", "Interface", "Vrf", "State", "Type", "Local Addr",
-                "TX Interval", "RX Interval", "Multiplier", "Multihop", "Local Discriminator"]
+    bfd_headers = [
+        "Peer Addr", "Interface", "Vrf", "State", "Type", "Local Addr",
+        "TX Interval", "RX Interval", "Multiplier", "Multihop",
+        "Local Discriminator", "Flaps", "Last Flap"]
 
     if namespace is None:
         namespace = constants.DEFAULT_NAMESPACE
@@ -2909,8 +2919,14 @@ def peer(db, peer_ip, namespace):
             values = db.db_clients[namespace].get_all(db.db.STATE_DB, key)
             if "local_discriminator" not in values.keys():
                 values["local_discriminator"] = "NA"
-            bfd_body.append([key_values[3], key_values[2], key_values[1], values.get("state"), values.get("type"), values.get("local_addr"),
-                                values.get("tx_interval"), values.get("rx_interval"), values.get("multiplier"), values.get("multihop"), values.get("local_discriminator")])
+            bfd_body.append([
+                key_values[3], key_values[2], key_values[1],
+                values.get("state"), values.get("type"), values.get("local_addr"),
+                values.get("tx_interval"), values.get("rx_interval"),
+                values.get("multiplier"), values.get("multihop"),
+                values.get("local_discriminator"),
+                values.get("flap_count", "0"),
+                values.get("last_flap_time", "NA")])
 
     click.echo(tabulate(bfd_body, bfd_headers))
 
