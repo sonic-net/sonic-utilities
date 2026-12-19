@@ -164,7 +164,10 @@ class TestValidatedConfigDBConnectorYangValidation(TestCase):
         with mock.patch('generic_config_updater.gu_common.get_config_db_as_json',
                         side_effect=lambda scope=None: copy.deepcopy(config_db.data)), \
                 mock.patch('generic_config_updater.change_applier.get_config_db', return_value=config_db), \
-                mock.patch('generic_config_updater.change_applier.time.sleep'):
+                mock.patch('generic_config_updater.change_applier.time.sleep'), \
+                mock.patch.object(mclag, 'ADHOC_VALIDATION', False):
+            # Other test modules set mclag.ADHOC_VALIDATION to True and leave it set; pin the master
+            # default so that only the YANG validation can reject the command.
             result = CliRunner().invoke(mclag.mclag.commands['add'], args, obj={'db': config_db})
         return result, config_db
 
