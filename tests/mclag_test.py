@@ -11,6 +11,7 @@ import show.main as show
 from utilities_common.db import Db
 from mock import patch
 from jsonpatch import JsonPatchConflict
+from sonic_py_common import device_info
 
 MCLAG_DOMAIN_ID = "123"
 MCLAG_NONEXISTENT_DOMAIN_ID = "234"
@@ -729,7 +730,89 @@ class TestMclag(object):
         with mock.patch('validated_config_db_connector.device_info.is_yang_config_validation_enabled', return_value=True):
             result = runner.invoke(config.config.commands["mclag"].commands["del"], [MCLAG_DOMAIN_ID], obj=obj)
             assert "Invalid ConfigDB. Error" in result.output
-    
+
+    def add_mclag_domain_with_members_and_unique_ip(self, db):
+        db.cfgdb.set_entry("MCLAG_DOMAIN", MCLAG_DOMAIN_ID,
+                           {"source_ip": MCLAG_SRC_IP, "peer_ip": MCLAG_PEER_IP, "peer_link": MCLAG_PEER_LINK})
+        db.cfgdb.set_entry('MCLAG_INTERFACE', (MCLAG_DOMAIN_ID, MCLAG_MEMBER_PO), {'if_type': "PortChannel"})
+        db.cfgdb.set_entry('MCLAG_INTERFACE', (MCLAG_DOMAIN_ID, MCLAG_MEMBER_PO2), {'if_type': "PortChannel"})
+        db.cfgdb.set_entry('MCLAG_UNIQUE_IP', MCLAG_UNIQUE_IP_VLAN, {'unique_ip': "enable"})
+        db.cfgdb.set_entry('MCLAG_UNIQUE_IP', "Vlan200", {'unique_ip': "enable"})
+
+    @patch.object(mclag, "ADHOC_VALIDATION", False)
+    @patch.object(device_info, "is_yang_config_validation_enabled", mock.Mock(return_value=False))
+    def test_del_mclag_domain_deletes_unique_ip(self):
+        runner = CliRunner()
+        db = Db()
+        self.add_mclag_domain_with_members_and_unique_ip(db)
+
+        result = runner.invoke(config.config.commands["mclag"].commands["del"], [MCLAG_DOMAIN_ID],
+                               obj={'db': db.cfgdb})
+        assert result.exit_code == 0, result.output
+        assert "MCLAG unique IP on {}, Vlan200".format(MCLAG_UNIQUE_IP_VLAN) in result.output
+        assert db.cfgdb.get_table('MCLAG_UNIQUE_IP') == {}
+        assert db.cfgdb.get_table('MCLAG_INTERFACE') == {}
+        assert db.cfgdb.get_table('MCLAG_DOMAIN') == {}
+
+    @patch.object(mclag, "ADHOC_VALIDATION", False)
+    @patch.object(device_info, "is_yang_config_validation_enabled", mock.Mock(return_value=True))
+    def test_del_mclag_domain_deletes_unique_ip_yang_validation(self):
+        runner = CliRunner()
+        db = Db()
+        self.add_mclag_domain_with_members_and_unique_ip(db)
+
+        def yang_validated_set_entry(table, key, value):
+            # The YANG model rejects MCLAG_UNIQUE_IP entries without an MCLAG domain.
+            if table == 'MCLAG_DOMAIN' and value is None and db.cfgdb.get_table('MCLAG_UNIQUE_IP'):
+                raise ValueError("Given patch will produce invalid config. Error: mclag not configured")
+            db.cfgdb.set_entry(table, key, value)
+
+        with patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry",
+                   mock.Mock(side_effect=yang_validated_set_entry)):
+            result = runner.invoke(config.config.commands["mclag"].commands["del"], [MCLAG_DOMAIN_ID],
+                                   obj={'db': db.cfgdb})
+        assert result.exit_code == 0, result.output
+        assert db.cfgdb.get_table('MCLAG_UNIQUE_IP') == {}
+        assert db.cfgdb.get_table('MCLAG_INTERFACE') == {}
+        assert db.cfgdb.get_table('MCLAG_DOMAIN') == {}
+
+    @patch.object(mclag, "ADHOC_VALIDATION", False)
+    @patch.object(device_info, "is_yang_config_validation_enabled", mock.Mock(return_value=True))
+    @patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry",
+           mock.Mock(side_effect=ValueError("Given patch will produce invalid config")))
+    def test_del_mclag_domain_yang_rejection_fails_cleanly(self):
+        runner = CliRunner()
+        db = Db()
+        db.cfgdb.set_entry("MCLAG_DOMAIN", MCLAG_DOMAIN_ID,
+                           {"source_ip": MCLAG_SRC_IP, "peer_ip": MCLAG_PEER_IP, "peer_link": MCLAG_PEER_LINK})
+
+        result = runner.invoke(config.config.commands["mclag"].commands["del"], [MCLAG_DOMAIN_ID],
+                               obj={'db': db.cfgdb})
+        assert result.exit_code == 2, result.output
+        assert isinstance(result.exception, SystemExit)
+        assert "Invalid ConfigDB. Error: MCLAG_DOMAIN {} failed to be deleted".format(MCLAG_DOMAIN_ID) in result.output
+
+        db.cfgdb.set_entry('MCLAG_UNIQUE_IP', MCLAG_UNIQUE_IP_VLAN, {'unique_ip': "enable"})
+        result = runner.invoke(config.config.commands["mclag"].commands["del"], [MCLAG_DOMAIN_ID],
+                               obj={'db': db.cfgdb})
+        assert result.exit_code == 2, result.output
+        assert "MCLAG unique IP on {} failed to be deleted".format(MCLAG_UNIQUE_IP_VLAN) in result.output
+        assert MCLAG_DOMAIN_ID in db.cfgdb.get_table('MCLAG_DOMAIN')
+        assert MCLAG_UNIQUE_IP_VLAN in db.cfgdb.get_table('MCLAG_UNIQUE_IP')
+
+    @patch.object(mclag, "ADHOC_VALIDATION", False)
+    @patch.object(device_info, "is_yang_config_validation_enabled", mock.Mock(return_value=False))
+    def test_del_other_mclag_domain_keeps_unique_ip(self):
+        runner = CliRunner()
+        db = Db()
+        self.add_mclag_domain_with_members_and_unique_ip(db)
+
+        result = runner.invoke(config.config.commands["mclag"].commands["del"], [MCLAG_NONEXISTENT_DOMAIN_ID],
+                               obj={'db': db.cfgdb})
+        assert "unique IP" not in result.output
+        assert set(db.cfgdb.get_table('MCLAG_UNIQUE_IP')) == {MCLAG_UNIQUE_IP_VLAN, "Vlan200"}
+        assert len(db.cfgdb.get_table('MCLAG_INTERFACE')) == 2
+        assert MCLAG_DOMAIN_ID in db.cfgdb.get_table('MCLAG_DOMAIN')
 
     def test_mclag_keepalive_for_non_existent_domain(self):
         runner = CliRunner()
