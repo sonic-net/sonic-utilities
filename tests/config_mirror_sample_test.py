@@ -122,7 +122,7 @@ def test_invalid_references(database, session, port, expected):
 @pytest.fixture
 def hwsflow_database(database, monkeypatch):
     """Route the session writes of hwsflow add to the isolated ConfigDB."""
-    monkeypatch.setattr(config.multi_asic, 'get_all_namespaces', lambda: {'front_ns': []})
+    monkeypatch.setattr(config, 'redis_all_namespaces', lambda: {'front_ns': []})
     monkeypatch.setattr(config, 'ConfigDBConnector', lambda **kwargs: mock.Mock())
     monkeypatch.setattr(config, 'ValidatedConfigDBConnector', lambda connector: database)
     monkeypatch.setattr(config, 'validate_mirror_session_config', lambda *args, **kwargs: True)
@@ -131,6 +131,33 @@ def hwsflow_database(database, monkeypatch):
 
 
 HWSFLOW_ADD = ['hwsflow', 'add', 'hws1', '10.1.0.32', '10.0.0.3', '8', '64']
+
+
+@pytest.mark.parametrize('namespaces', [[], ['asic0', 'asic2']])
+def test_hwsflow_add_uses_authenticated_namespace_writers(database, monkeypatch, namespaces):
+    targets = namespaces or [config.DEFAULT_NAMESPACE]
+    writers = {namespace: mock.Mock() for namespace in targets}
+    connector = mock.Mock(side_effect=lambda **kwargs: writers[kwargs.get('namespace', config.DEFAULT_NAMESPACE)])
+    capability = mock.Mock()
+    discover = mock.Mock(return_value={'front_ns': namespaces, 'back_ns': ['asic1']})
+    monkeypatch.setattr(config, 'redis_all_namespaces', discover)
+    monkeypatch.setattr(config, 'ConfigDBConnector', connector)
+    monkeypatch.setattr(config, 'ValidatedConfigDBConnector', lambda db: db)
+    monkeypatch.setattr(config, 'validate_mirror_session_config', lambda *args: True)
+    monkeypatch.setattr(config, 'validate_hwsflow_session_capability', capability)
+
+    result = invoke(HWSFLOW_ADD + ['--sample_rate', '1024'])
+
+    assert result.exit_code == 0, result.output
+    discover.assert_called_once_with()
+    expected = [mock.call(use_unix_socket_path=True, namespace=ns, authenticate=True) for ns in namespaces]
+    assert connector.call_args_list == (expected or [mock.call(use_unix_socket_path=True, authenticate=True)])
+    assert [call.args[1] for call in capability.call_args_list] == targets
+    for writer in writers.values():
+        writer.connect.assert_called_once_with()
+        writer.set_entry.assert_called_once()
+        table, name, fields = writer.set_entry.call_args.args
+        assert (table, name, fields['type']) == ('MIRROR_SESSION', 'hws1', 'HWSFLOW')
 
 
 @pytest.mark.parametrize('options,fields', [
@@ -627,7 +654,7 @@ def test_export_delete_rejects_acl_references(database, field):
 
 
 def test_database_discovery_includes_host_and_front_asics(monkeypatch):
-    monkeypatch.setattr(port_mirror.multi_asic, 'get_all_namespaces', lambda: {'front_ns': ['asic0', 'asic1']})
+    monkeypatch.setattr(port_mirror, 'redis_all_namespaces', lambda: {'front_ns': ['asic0', 'asic1']})
     factory = mock.Mock(side_effect=[mock.Mock(), mock.Mock(), mock.Mock()])
     databases = port_mirror.config_databases(connector_factory=factory)
     assert list(databases) == ['', 'asic0', 'asic1']
@@ -718,6 +745,30 @@ def test_ambiguous_source_namespace_is_rejected(database, monkeypatch):
     assert result.exit_code != 0
     assert 'must identify one' in result.output
     assert not database.writes and not other.writes
+
+
+@pytest.mark.parametrize('protected', [False, True])
+def test_export_removal_uses_separate_host_reader_and_writer(monkeypatch, protected):
+    reader = mock.Mock()
+    reader.get_table.return_value = {}
+    writer = mock.Mock()
+    writer.get_entry.return_value = {'type': 'ERSPAN'}
+    connector = mock.Mock(side_effect=[reader, writer])
+    monkeypatch.setattr(config, 'ConfigDBConnector', connector)
+    monkeypatch.setattr(config, 'ValidatedConfigDBConnector', lambda db: db)
+    monkeypatch.setattr(config, 'redis_socket_is_protected', lambda db: protected)
+    monkeypatch.setattr(config, 'log_mirror_session_removed', mock.Mock())
+    monkeypatch.setattr(port_mirror, 'redis_all_namespaces', lambda: {'front_ns': []})
+
+    result = invoke(['remove', 'export1'])
+
+    assert result.exit_code == 0, result.output
+    read_call = mock.call(use_unix_socket_path=True) if protected else mock.call()
+    assert connector.call_args_list == [read_call, mock.call(use_unix_socket_path=True, authenticate=True)]
+    reader.connect.assert_called_once_with()
+    reader.set_entry.assert_not_called()
+    writer.connect.assert_called_once_with()
+    writer.set_entry.assert_called_once_with('MIRROR_SESSION', 'export1', None)
 
 
 def test_export_removal_checks_all_namespaces_before_writes(database, monkeypatch):

@@ -17,6 +17,7 @@ from urllib.request import urlopen, urlretrieve
 
 import click
 from sonic_py_common import logger
+from utilities_common.helper import get_sonic_environment_keys, is_sonic_environment_safe
 from swsscommon.swsscommon import SonicV2Connector
 from sonic_py_common.general import getstatusoutput_noshell_pipe
 from .bootloader import get_bootloader
@@ -213,7 +214,7 @@ def get_container_image_id_all(image_name):
 
 
 def hget_warm_restart_table(db_name, table_name, warm_app_name, key):
-    db = SonicV2Connector()
+    db = SonicV2Connector(use_unix_socket_path=True)
     db.connect(db_name, False)
     _hash = table_name + db.get_db_separator(db_name) + warm_app_name
     client = db.get_redis_client(db_name)
@@ -221,7 +222,7 @@ def hget_warm_restart_table(db_name, table_name, warm_app_name, key):
 
 
 def hdel_warm_restart_table(db_name, table_name, warm_app_name, key):
-    db = SonicV2Connector()
+    db = SonicV2Connector(use_unix_socket_path=True, authenticate=True)
     db.connect(db_name, False)
     _hash = table_name + db.get_db_separator(db_name) + warm_app_name
     client = db.get_redis_client(db_name)
@@ -296,11 +297,27 @@ def update_sonic_environment(bootloader, binary_image_version):
             sonic_env = run_command_or_raise([
                     "sonic-cfggen",
                     "-d",
+                    "--redis-unix-socket",
                     "-y",
                     next_sonic_version_yml_file,
                     "-t",
                     next_sonic_env_template_file,
             ])
+
+            # Keys come from the template of the image being installed, so a new
+            # image adding a variable still gets its environment written.
+            allowed_keys = get_sonic_environment_keys(next_sonic_env_template_file)
+            if not is_sonic_environment_safe(sonic_env, allowed_keys):
+                # Leave the new image without the file: its start scripts fall
+                # back to machine.conf and CONFIG_DB, and validate there too.
+                echo_and_log(
+                    "Warning: refusing to write SONiC environment for the new image: "
+                    "rendered content has an unsafe PLATFORM/HWSKU/DEVICE_TYPE or a line "
+                    "that is not an assignment. Check DEVICE_METADATA in CONFIG_DB.",
+                    LOG_ERR, fg="red"
+                )
+                return
+
             os.mkdir(env_dir, 0o755)
             with open(env_file, "w+") as ef:
                 print(sonic_env, file=ef)
