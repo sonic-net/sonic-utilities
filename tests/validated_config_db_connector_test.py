@@ -117,6 +117,7 @@ class InMemoryConfigDB(object):
     def __init__(self, config):
         self.namespace = ''
         self.data = copy.deepcopy(config)
+        self.writes = []
 
     @staticmethod
     def _key(key):
@@ -130,6 +131,7 @@ class InMemoryConfigDB(object):
 
     def set_entry(self, table, key, data):
         key = self._key(key)
+        self.writes.append((table, key, copy.deepcopy(data)))
         if data is None:
             self.data.get(table, {}).pop(key, None)
             if not self.data.get(table, True):
@@ -196,8 +198,11 @@ class TestValidatedConfigDBConnectorYangValidation(TestCase):
 
     def test_cli_new_entry_in_new_table_is_applied(self):
         # The patch is add /MCLAG_DOMAIN {}, add /MCLAG_DOMAIN/100 {}, add /MCLAG_DOMAIN/100 {...}.
+        # Applied op by op, it fails with JsonPointerException on jsonpatch >= 1.34; on 1.32/1.33,
+        # which keep the op values by reference, it writes the entry three times (full, empty, full).
         result, config_db = self.run_mclag_add(['100', '12.1.1.1', '12.1.1.2', 'PortChannel0001'],
                                                with_domain=False)
 
         assert result.exit_code == 0, result.output
         assert config_db.data['MCLAG_DOMAIN'] == {'100': MCLAG_DOMAIN_1}
+        assert config_db.writes == [('MCLAG_DOMAIN', '100', MCLAG_DOMAIN_1)]

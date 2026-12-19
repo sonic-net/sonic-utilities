@@ -170,7 +170,8 @@ class PatchApplier:
                 raise ValueError(f"Given patch will produce invalid config. Error: {error}")
             self.logger.log_notice(f"{scope}: converting patch to JsonChange.")
             # One change: ChangeApplier drops empty tables from the config it returns, so a later
-            # change could not add a key to a table created by an earlier "add /TABLE {}".
+            # change could not add a key to a table created by an earlier "add /TABLE {}". It also
+            # writes each key once instead of once per op.
             changes = [JsonChange(jsonpatch.JsonPatch(list(patch)))]
 
         changes_len = len(changes)
