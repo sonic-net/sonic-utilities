@@ -213,6 +213,11 @@ def read_statedb_entry(scope, table, key, field):
     return tbl.hget(key, field)[1]
 
 
+def read_statedb_fields(scope, table, key):
+    state_db = swsscommon.DBConnector(STATE_DB_NAME, REDIS_TIMEOUT_MSECS, True, scope)
+    return dict(swsscommon.Table(state_db, table).get(key)[1])
+
+
 def port_config_update_validator(scope, patch_element):
 
     def _validate_field(field, port, value):
