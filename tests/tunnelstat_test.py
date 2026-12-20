@@ -1,5 +1,6 @@
 import sys
 import os
+import subprocess
 import traceback
 
 from unittest import mock
@@ -133,6 +134,12 @@ class TestTunnelstat(object):
         assert 'IPINIP_TUNNEL' in result.output
         assert '226 packets' in result.output
 
+    def test_plain_tunnelstat_has_no_type_column(self):
+        output = subprocess.check_output([os.path.join(scripts_path, 'tunnelstat')], text=True)
+        print(output)
+        assert 'TYPE' not in output
+        assert 'vtep1' in output
+
     @classmethod
     def teardown_class(cls):
         print("TEARDOWN")
@@ -169,10 +176,11 @@ class TestTunnelstatMultiAsic(object):
         assert result.exit_code == 0
         cmds = self._cmds(mock_run)
         # tunnelstat is run once per namespace, wrapped in 'ip netns exec'
-        assert ["sudo", "ip", "netns", "exec", "asic0", "tunnelstat"] in cmds
-        assert ["sudo", "ip", "netns", "exec", "asic1", "tunnelstat"] in cmds
+        assert ["sudo", "ip", "netns", "exec", "asic0", "tunnelstat", "--show-type"] in cmds
+        assert ["sudo", "ip", "netns", "exec", "asic1", "tunnelstat", "--show-type"] in cmds
         assert len(cmds) == 2
 
+    @patch("show.tunnel.cli_uses_unix_socket", mock.Mock(return_value=True))
     @patch("show.tunnel.clicommon.run_command")
     @patch("show.tunnel.SonicV2Connector")
     @patch("show.tunnel.multi_asic_util.multi_asic_get_ns_list",
@@ -188,6 +196,10 @@ class TestTunnelstatMultiAsic(object):
         result = runner.invoke(show.cli.commands["tunnel"].commands["counters"],
                                ["IPINIP_TUNNEL"])
         assert result.exit_code == 0
+        # the lookup follows the CLI's Redis transport selection
+        assert mock_conn.call_count == 2
+        for call in mock_conn.call_args_list:
+            assert call.kwargs["use_unix_socket_path"] is True
         # only asic1 (which has the tunnel) is queried
         assert self._cmds(mock_run) == [["sudo", "ip", "netns", "exec", "asic1",
                                          "tunnelstat", "-i", "IPINIP_TUNNEL"]]

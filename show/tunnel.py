@@ -3,6 +3,7 @@ from sonic_py_common import multi_asic
 import utilities_common.cli as clicommon
 import utilities_common.multi_asic as multi_asic_util
 from swsscommon.swsscommon import SonicV2Connector
+from utilities_common.redis_transport import cli_uses_unix_socket
 
 
 #
@@ -36,7 +37,7 @@ def counters(tunnel_name, period, tunnel_type, verbose):
     if multi_asic.is_multi_asic() and namespace is None and tunnel_name is not None:
         filtered = []
         for ns in ns_list:
-            db = SonicV2Connector(use_unix_socket_path=False, namespace=ns)
+            db = SonicV2Connector(use_unix_socket_path=cli_uses_unix_socket(), namespace=ns)
             db.connect(db.COUNTERS_DB)
             name_map = db.get_all(db.COUNTERS_DB, 'COUNTERS_TUNNEL_NAME_MAP')
             if name_map and tunnel_name in name_map:
@@ -53,6 +54,8 @@ def counters(tunnel_name, period, tunnel_type, verbose):
         cmd = ['tunnelstat']
         if tunnel_type is not None:
             cmd += ['-T', tunnel_type]
+        elif tunnel_name is None:
+            cmd += ['--show-type']
         if period is not None:
             cmd += ['-p', str(period)]
         if tunnel_name is not None:

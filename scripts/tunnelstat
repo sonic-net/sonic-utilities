@@ -134,8 +134,6 @@ class Tunnelstat(object):
                 print("Mismtch in tunnel type. Requested type %s actual type %s" % (
                       counter_types[tun_type], counter_tunnel_type_map[counter_tunnel_name_map[tunnel]]))
                 sys.exit(2)
-            self.tunnel_types[tunnel] = tunnel_type_names.get(
-                counter_tunnel_type_map.get(counter_tunnel_name_map[tunnel]), STATUS_NA)
             cnstat_dict[tunnel] = get_counters(counter_tunnel_name_map[tunnel])
             ratestat_dict[tunnel] = get_rates(counter_tunnel_name_map[tunnel])
             return cnstat_dict, ratestat_dict
@@ -261,7 +259,9 @@ def main():
     parser.add_argument('-i', '--tunnel', type=str, help='Show stats for a single tunnel', required=False)
     parser.add_argument('-p', '--period', type=int, help='Display stats over a specified period (in seconds).', default=0)
     parser.add_argument('-v', '--version', action='version', version='%(prog)s 1.0')
-    parser.add_argument('-T', '--type', type=str, help ='Display stats for a tunnel type (vxlan, ipinip)', required=False)
+    parser.add_argument('-T', '--type', type=str, required=False,
+                        help='Display stats for a tunnel type (vxlan, ipinip)')
+    parser.add_argument('--show-type', action='store_true', help='Add a TYPE column when showing all tunnels')
     args = parser.parse_args()
 
     save_fresh_stats = args.clear
@@ -273,7 +273,7 @@ def main():
     tunnel_name = args.tunnel if args.tunnel else ""
     tunnel_type = args.type if args.type else ""
     # The TYPE column is only meaningful in the unfiltered, all-tunnel view
-    show_type = (not tunnel_name) and (not tunnel_type)
+    show_type = args.show_type and not tunnel_name and not tunnel_type
 
     cache = UserCache(tag=tag_name)
 
