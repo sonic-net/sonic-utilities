@@ -4273,6 +4273,34 @@ def pfcwd():
     """Configure pfc watchdog """
     pass
 
+
+@pfcwd.group('global')
+def pfcwd_global():
+    """Configure switch-level PFC watchdog timers and action."""
+
+
+@pfcwd_global.command('set')
+@click.option('--detection-time', type=click.IntRange(20, 7500))
+@click.option('--restoration-time', type=click.IntRange(20, 60000))
+@click.option('--action', type=click.Choice(['drop', 'forward']))
+@click.option('--verbose', is_flag=True)
+def set_global(detection_time, restoration_time, action, verbose):
+    """Set switch-level PFC watchdog timers and action."""
+    cmd = ['pfcwd', 'global', 'set']
+    for flag, value in (('--detection-time', detection_time),
+                        ('--restoration-time', restoration_time), ('--action', action)):
+        if value is not None:
+            cmd.extend([flag, str(value)])
+    clicommon.run_command(cmd, display_cmd=verbose)
+
+
+@pfcwd_global.command('remove')
+@click.option('--verbose', is_flag=True)
+def remove_global(verbose):
+    """Remove switch-level PFC watchdog timers and action."""
+    clicommon.run_command(['pfcwd', 'global', 'remove'], display_cmd=verbose)
+
+
 @pfcwd.command()
 @click.option('--action', '-a', type=click.Choice(['drop', 'forward', 'alert']))
 @click.option('--restoration-time', '-r', type=click.IntRange(100, 60000))

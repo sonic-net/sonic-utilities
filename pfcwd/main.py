@@ -79,6 +79,7 @@ CONFIG_DB_PFC_WD_TABLE_NAME = 'PFC_WD'
 STATE_DB_PFC_WD_STATE_TABLE = 'PFC_WD_STATE_TABLE'
 STATE_DB_PFC_WD_STORM_HISTORY_TABLE = 'PFC_WD_STORM_HISTORY'
 STATE_DB_PFC_WD_HW_STATE_TABLE = 'PFC_WD_HW_STATE'
+UNAVAILABLE_REASON = 'The GLOBAL SAI capability check prevented PFC watchdog initialization.'
 PORT_QOS_MAP =  "PORT_QOS_MAP"
 
 
@@ -329,6 +330,8 @@ class PfcwdCli(object):
         self.json_ports = {}
         self.json_globals = {}
         self.json_output_mode = False
+        self.global_display = []
+        self.storm_status_unavailable = False
 
     @property
     def state_db(self):
@@ -338,6 +341,9 @@ class PfcwdCli(object):
     def collect_stats(self, empty, queues):
         table = []
 
+        if self.hw_capable() == 'UNAVAILABLE':
+            self.storm_status_unavailable = True
+            return
         if len(queues) == 0:
             queues = get_all_queues(
                 self.db,
@@ -374,12 +380,20 @@ class PfcwdCli(object):
 
     def show_stats(self, empty, queues, check_storm=False):
         del self.table[:]
-        self.collect_stats(empty, queues)
+        self.storm_status_unavailable = False
+        self.collect_stats(empty or check_storm, queues)
 
         if check_storm:
             # Check for storms and exit accordingly - no output needed
             storms_detected = any(row[1] == 'stormed' for row in self.table if len(row) > 1)
-            sys.exit(1 if storms_detected else 0)
+            if storms_detected:
+                sys.exit(1)
+            sys.exit(2 if self.storm_status_unavailable else 0)
+
+        if self.storm_status_unavailable:
+            click.echo("PFC watchdog unavailable. " + UNAVAILABLE_REASON)
+            if not self.table:
+                return
 
         click.echo(tabulate(
             self.table, STATS_HEADER, stralign='right', numalign='right',
@@ -546,6 +560,10 @@ class PfcwdCli(object):
 
     @_run_on_reader_asics
     def collect_config(self, ports):
+        if self.hw_capable() == 'UNAVAILABLE':
+            self.json_globals.update(mode='unavailable', HW_CAPABLE='UNAVAILABLE', reason=UNAVAILABLE_REASON)
+            self.global_display.append('Recovery mode: unavailable. ' + UNAVAILABLE_REASON)
+            return
         table = []
 
         if len(ports) == 0:
@@ -562,6 +580,9 @@ class PfcwdCli(object):
         glob_entry = self.config_db.get_entry(
             CONFIG_DB_PFC_WD_TABLE_NAME, 'GLOBAL'
         )
+        if self.is_global_mode():
+            self.collect_global_config(ports, glob_entry, hw_limits)
+            return
         for key, field in (('poll_interval', 'POLL_INTERVAL'),
                            ('big_red_switch', 'BIG_RED_SWITCH')):
             if self.multi_asic.is_multi_asic:
@@ -605,6 +626,15 @@ class PfcwdCli(object):
                 port_json['hw_status'] = hw_state.get('status')
             self.json_ports[port] = port_json
 
+        if not hw_mode and 'detection_time' in glob_entry:
+            self.json_globals['global'] = {field: glob_entry.get(field) for field in
+                                           ('detection_time', 'restoration_time', 'action')}
+        if not hw_mode and not self.json_output_mode and 'detection_time' in glob_entry:
+            self.global_display.append(
+                "Global: detection time {}ms, restoration time {}ms, action {} (not used on this platform)".format(
+                    glob_entry.get('detection_time'), glob_entry.get('restoration_time'),
+                    glob_entry.get('action', DEFAULT_ACTION)))
+
         poll_interval = glob_entry.get('POLL_INTERVAL')
 
         current_ns = self.multi_asic.current_namespace
@@ -636,6 +666,7 @@ class PfcwdCli(object):
         self.json_ports = {}
         self.json_globals = {}
         self.json_output_mode = json_output
+        self.global_display = []
         self.collect_config(ports)
         if json_output:
             result = {
@@ -648,6 +679,8 @@ class PfcwdCli(object):
         if self.is_hardware_mode:
             # Hardware values are shown by --json only
             click.echo("Recovery mode: hardware")
+        for line in self.global_display:
+            click.echo(line)
         click.echo(tabulate(
             self.table, CONFIG_HEADER, stralign='right', numalign='right',
             tablefmt='simple'
@@ -720,6 +753,10 @@ class PfcwdCli(object):
     def start_cmd(self, action, restoration_time, ports, detection_time, pfc_stat_history):
         if os.geteuid() != 0:
             sys.exit("Root privileges are required for this operation")
+
+        if self.is_global_mode():
+            self.start_global_port(action, restoration_time, ports, detection_time, pfc_stat_history)
+            return
 
         hw_limits = self.get_hw_recovery_limits()
         hw_ranges = configurable_limits(hw_limits) if hw_limits is not None else {}
@@ -840,6 +877,111 @@ class PfcwdCli(object):
             )
             sys.exit(1)
 
+    def get_pfcwd_state(self):
+        return self.state_db.get_all(
+            self.state_db.STATE_DB, STATE_DB_PFC_WD_STATE_TABLE + '|PFC_WD'
+        ) or {}
+
+    def hw_capable(self):
+        return self.get_pfcwd_state().get('HW_CAPABLE')
+
+    def is_global_mode(self):
+        return self.hw_capable() == 'GLOBAL'
+
+    def start_global_port(self, action, restoration_time, ports, detection_time, history):
+        restoration_time = restoration_time if restoration_time is not None else 2 * detection_time
+        if not 100 <= detection_time <= 5000 or not 100 <= restoration_time <= 60000:
+            raise click.ClickException("Port timers must be within the software configuration ranges")
+        info = {'detection_time': detection_time, 'restoration_time': restoration_time}
+        if action is not None:
+            info['action'] = action
+        if history:
+            info['pfc_stat_history'] = 'enable'
+        click.echo("Warning: Port timers and action are not used. The GLOBAL timers and action are used.")
+        if action == 'alert':
+            click.echo("Warning: The GLOBAL action mitigates this port, including ports configured with alert.")
+        glob = self.config_db.get_entry(CONFIG_DB_PFC_WD_TABLE_NAME, 'GLOBAL')
+        if 'detection_time' not in glob or 'restoration_time' not in glob:
+            click.echo("Warning: No queue is watched until the GLOBAL timer is set.")
+        self.configure_ports(ports, info, overwrite=True)
+
+    @multi_asic_util.run_on_multi_asic
+    def global_config(self, detection_time, restoration_time, action, remove):
+        if os.geteuid() != 0:
+            sys.exit("Root privileges are required for this operation")
+        global_mode = self.is_global_mode()
+        entry = dict(self.config_db.get_entry(CONFIG_DB_PFC_WD_TABLE_NAME, 'GLOBAL') or {})
+        if remove:
+            if global_mode:
+                ports = get_all_ports(self.db, self.multi_asic.current_namespace, self.multi_asic.display_option)
+                if self.get_stormed_queues(ports):
+                    raise click.ClickException("Cannot remove the GLOBAL timer while queues are in stormed state")
+                click.echo("Warning: No queue is watched until the GLOBAL timer is set again.")
+            for field in ('detection_time', 'restoration_time', 'action'):
+                entry.pop(field, None)
+            self.config_db.set_entry(CONFIG_DB_PFC_WD_TABLE_NAME, 'GLOBAL', entry or None)
+            return
+        if self.hw_capable() == 'UNAVAILABLE':
+            raise click.ClickException(UNAVAILABLE_REASON)
+        if self.is_hw_mode() and not global_mode:
+            raise click.ClickException("GLOBAL timers are not supported on this hardware watchdog platform")
+        if (detection_time is None) != (restoration_time is None):
+            raise click.ClickException("Detection and restoration times must be set together")
+        if detection_time is None and action is None:
+            raise click.ClickException("Specify both timers or an action")
+        if action not in (None, 'drop', 'forward'):
+            raise click.ClickException("GLOBAL action must be drop or forward")
+        ranges = {'detection_time': (20, 7500), 'restoration_time': (20, 60000)}
+        if global_mode:
+            limits = self.get_hw_recovery_limits()
+            if limits is not None:
+                ranges.update(configurable_limits(limits, global_mode=True))
+        if detection_time is not None:
+            for field, value in (('detection_time', detection_time), ('restoration_time', restoration_time)):
+                low, high = ranges[field]
+                if not low <= value <= high:
+                    raise click.ClickException(
+                        "{} {}ms is outside supported range [{}-{}]ms".format(field, value, low, high)
+                    )
+                entry[field] = value
+        if action is not None:
+            entry['action'] = action
+        elif 'action' not in entry:
+            entry['action'] = DEFAULT_ACTION
+        if not global_mode:
+            click.echo("Warning: Only HW_CAPABLE GLOBAL uses the GLOBAL timers and action.")
+        self.config_db.mod_entry(CONFIG_DB_PFC_WD_TABLE_NAME, 'GLOBAL', entry)
+
+    def collect_global_config(self, ports, glob, limits):
+        self.is_hardware_mode = True
+        self.json_globals['HW_CAPABLE'] = 'GLOBAL'
+        self.json_globals['global'] = {field: glob.get(field) for field in
+                                       ('detection_time', 'restoration_time', 'action')}
+        state = self.get_hw_state() or {}
+        self.json_globals['DLR_PACKET_ACTION'] = state.get('DLR_PACKET_ACTION')
+        ranges = configurable_limits(limits, global_mode=True) if limits else {}
+        for field, _, _ in HW_TIMERS:
+            low, high = ranges.get(field, (None, None))
+            self.json_globals['hw_{}_ms'.format(field)] = {'min': low, 'max': high}
+        configured = 'detection_time' in glob and 'restoration_time' in glob
+        if configured:
+            self.global_display.append("Global: detection time {}ms, restoration time {}ms, action {}".format(
+                glob['detection_time'], glob['restoration_time'], glob.get('action', DEFAULT_ACTION)))
+        else:
+            self.global_display.append("Global: not set")
+        if ranges:
+            self.global_display.append("Hardware range: detection {}-{}ms, restoration {}-{}ms".format(
+                *ranges.get('detection_time', ('N/A', 'N/A')), *ranges.get('restoration_time', ('N/A', 'N/A'))))
+        else:
+            self.global_display.append("Hardware range: unavailable")
+        for port in ports:
+            config = self.config_db.get_entry(CONFIG_DB_PFC_WD_TABLE_NAME, port)
+            if not config:
+                continue
+            self.json_ports[port] = {field: config.get(field) for _, field, _ in CONFIG_DESCRIPTION}
+            row = [config.get(field, default) for _, field, default in CONFIG_DESCRIPTION[:3]]
+            self.table.append([port] + (row if configured else ['N/A'] * 3) + ['N/A'])
+
     def is_hw_mode(self):
         return self.get_hw_state() is not None
 
@@ -856,7 +998,7 @@ class PfcwdCli(object):
         entry = self.state_db.get_all(
             self.state_db.STATE_DB, STATE_DB_PFC_WD_STATE_TABLE + '|PFC_WD'
         ) or {}
-        if entry.get('RECOVERY_MECHANISM', '').upper() != 'HARDWARE':
+        if entry.get('HW_CAPABLE') == 'UNAVAILABLE' or entry.get('RECOVERY_MECHANISM', '').upper() != 'HARDWARE':
             return None
         return entry
 
@@ -996,11 +1138,13 @@ class PfcwdCli(object):
 
         port_num = count_pfc_enabled_ports(self.config_db, active_ports)
 
-        # one STATE_DB read for the mode and the limits, which swss.sh deletes on every start
-        hw_limits = self.get_hw_recovery_limits()
-        hw_mode = hw_limits is not None
+        # Use one STATE_DB snapshot for the mode and the per-port hardware limits.
+        state = self.get_pfcwd_state()
+        global_mode = state.get('HW_CAPABLE') == 'GLOBAL'
+        hw_limits = parse_hw_recovery_limits(state) if state.get('HW_CAPABLE') != 'UNAVAILABLE' else None
+        hw_mode = hw_limits is not None and not global_mode
 
-        # Hardware timers are per port, so they are not scaled by port count
+        # Only per-port hardware recovery clamps the port timers to the SAI limits.
         if hw_mode:
             self.check_hw_action(DEFAULT_ACTION, active_ports)
             # Move each default into the range the hardware supports
@@ -1031,10 +1175,11 @@ class PfcwdCli(object):
         for port in active_ports:
             self.verify_pfc_enable_status_per_port(port, dict(pfcwd_info), overwrite=True)
 
-        # The hardware watchdog ignores PFC_WD|GLOBAL
         if not hw_mode:
-            pfcwd_info = {}
-            pfcwd_info['POLL_INTERVAL'] = poll_interval
+            pfcwd_info = {'POLL_INTERVAL': poll_interval}
+            if global_mode:
+                pfcwd_info.update(detection_time=DEFAULT_DETECTION_TIME,
+                                  restoration_time=DEFAULT_RESTORATION_TIME, action=DEFAULT_ACTION)
             self.config_db.mod_entry(
                 CONFIG_DB_PFC_WD_TABLE_NAME, "GLOBAL", pfcwd_info
             )
@@ -1084,7 +1229,8 @@ class Show(object):
     @show.command()
     @multi_asic_util.multi_asic_click_options
     @click.option('-e', '--empty', is_flag=True)
-    @click.option('--check-storm', is_flag=True, help='Exit 1 if any storms detected, 0 otherwise')
+    @click.option('--check-storm', is_flag=True,
+                  help='Exit 0 for no storm, 1 for an active storm, or 2 if storm status is unavailable.')
     @click.option('--history', is_flag=True,
                   help='Show recent PFC storms, newest first: the 5 most recent on the switch, '
                        'or every stored storm of the given queues or ports')
@@ -1145,6 +1291,27 @@ class Start(object):
         PfcwdCli(db).start(
             action, restoration_time, ports, detection_time, pfc_stat_history
         )
+
+
+class Global(object):
+    @cli.group('global')
+    def global_config():
+        """Configure switch-level PFC watchdog timers and action."""
+
+    @global_config.command('set')
+    @click.option('--detection-time', type=click.IntRange(20, 7500))
+    @click.option('--restoration-time', type=click.IntRange(20, 60000))
+    @click.option('--action', type=click.Choice(['drop', 'forward']))
+    @_pass_writer_db
+    def set_values(db, detection_time, restoration_time, action):
+        """Set the timers or action."""
+        PfcwdCli(db).global_config(detection_time, restoration_time, action, False)
+
+    @global_config.command('remove')
+    @_pass_writer_db
+    def remove_values(db):
+        """Remove the timers and action."""
+        PfcwdCli(db).global_config(None, None, None, True)
 
 
 # Set WD poll interval
@@ -1208,6 +1375,7 @@ class PfcStatHistory(object):
 
 
 def get_pfcwd_clis():
+    cli.add_command(Global().global_config)
     cli.add_command(PfcStatHistory().pfc_stat_history)
     cli.add_command(BigRedSwitch().big_red_switch)
     cli.add_command(CounterPoll().counter_poll)

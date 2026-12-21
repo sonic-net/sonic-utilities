@@ -569,6 +569,13 @@ function backup_database()
                         end
                     end
                 end
+            elseif k == 'PFC_WD_STATE_TABLE|PFC_WD' and
+                (redis.call('hget', k, 'HW_CAPABLE') == 'GLOBAL' or
+                 redis.call('hget', k, 'HW_CAPABLE') == 'UNAVAILABLE') then
+                -- Keep the last mode for SW-to-HW counter cleanup on warm startup.
+                for _, field in ipairs(redis.call('hkeys', k)) do
+                    if field ~= 'RECOVERY_MECHANISM' then redis.call('hdel', k, field) end
+                end
             elseif not string.match(k, 'FDB_TABLE|') and not string.match(k, 'WARM_RESTART_TABLE|') \
                                           and not string.match(k, 'MIRROR_SESSION_TABLE|') \
                                           and not string.match(k, 'FG_ROUTE_TABLE|') \
@@ -842,13 +849,20 @@ function check_docker_container_exec()
 function check_pfc_storm_active()
 {
     debug "Checking for active PFC storms..."
+    local -a options=()
     if [[ -n $NETNS ]]; then
-        options+="-n $NETNS"
+        options=(-n "$NETNS")
     fi
 
-    if pfcwd show stats $options --check-storm >/dev/null 2>&1; then
+    if pfcwd show stats "${options[@]}" --check-storm >/dev/null 2>&1; then
         debug "No active PFC storms detected. Safe to proceed with $REBOOT_SCRIPT_NAME..."
     else
+        local status=$?
+        if [[ $status -eq 2 && $REBOOT_TYPE == warm-reboot ]] &&
+            [[ $(sonic-db-cli "${options[@]}" STATE_DB HGET 'PFC_WD_STATE_TABLE|PFC_WD' HW_CAPABLE) == UNAVAILABLE ]]; then
+            logger -t "$REBOOT_SCRIPT_NAME" -p user.warning "PFC storm status is unavailable. Continuing warm reboot checks."
+            return 0
+        fi
         error "PFC storm detected. Aborting $REBOOT_SCRIPT_NAME to prevent failure in recovery path..."
         exit ${EXIT_PFC_STORM_DETECTED}
     fi
