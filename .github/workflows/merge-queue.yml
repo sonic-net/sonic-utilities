@@ -1,0 +1,37 @@
+name: Merge queue
+
+on:
+  pull_request:
+    branches: [master]
+  merge_group:
+    branches: [master]
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+jobs:
+  bazel:
+    if: github.event_name == 'merge_group'
+    uses: ./.github/workflows/bazel-wheels.yml
+
+  result:
+    name: Bazel merge queue
+    needs: bazel
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require Bazel success only for queue commits
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BAZEL_RESULT: ${{ needs.bazel.result }}
+        run: |
+          if [[ "$EVENT_NAME" == "merge_group" ]]; then
+            if [[ "$BAZEL_RESULT" != "success" ]]; then
+              echo "::error::Bazel queue validation did not succeed: $BAZEL_RESULT"
+              exit 1
+            fi
+          else
+            echo "Bazel remains optional for pull requests."
+          fi

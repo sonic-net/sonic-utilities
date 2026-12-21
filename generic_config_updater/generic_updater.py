@@ -8,7 +8,8 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import IO, Optional
 from .gu_common import HOST_NAMESPACE, GenericConfigUpdaterError, EmptyTableError, ConfigWrapper, \
-                    DryRunConfigWrapper, JsonChange, PatchWrapper, genericUpdaterLogging
+                    DryRunConfigWrapper, JsonChange, PatchWrapper, genericUpdaterLogging, \
+                    PathAddressing, rewrite_patch_emptying_tables
 from .patch_sorter import StrictPatchSorter, NonStrictPatchSorter, ConfigSplitter, \
                         TablesWithoutYangConfigSplitter, IgnorePathsFromYangConfigSplitter
 from .change_applier import ChangeApplier, DryRunChangeApplier
@@ -56,7 +57,7 @@ def get_config_json():
     if multi_asic.is_multi_asic():
         scope_list.extend(multi_asic.get_namespace_list())
     for scope in scope_list:
-        command = ["sonic-cfggen", "-d", "--print-data"]
+        command = ["sonic-cfggen", "-d", "--redis-unix-socket", "--print-data"]
         if scope != multi_asic.DEFAULT_NAMESPACE:
             command += ["-n", scope]
 
@@ -104,7 +105,8 @@ class PatchApplier:
         self.patchsorter = patchsorter if patchsorter is not None else StrictPatchSorter(self.config_wrapper, self.patch_wrapper)
         self.changeapplier = changeapplier if changeapplier is not None else ChangeApplier(scope=self.scope)
 
-    def apply(self, patch, sort=True, trace_io: Optional[IO] = None):
+    def apply(self, patch, sort=True, trace_io: Optional[IO] = None,
+              rewrite_emptying_tables=False):
         scope = self.scope if self.scope else HOST_NAMESPACE
         self.logger.log_notice(f"{scope}: Patch application starting.")
         self.logger.log_notice(f"{scope}: Patch: {patch}")
@@ -118,9 +120,30 @@ class PatchApplier:
         target_config = self.patch_wrapper.simulate_config_db_patch(patch, old_config)
         port_mirror.validate_sampling_config(target_config)
 
-        # Validate all JsonPatch operations on specified fields
+        # Validate all JsonPatch operations on specified fields using the original
+        # simulated transition. Rewriting emptying key-removes to a table-level
+        # remove first would drop protected child paths (for example
+        # /LOOPBACK_INTERFACE/Loopback0) from the diff used by this check.
         self.logger.log_notice(f"{scope}: validating all JsonPatch operations are permitted on the specified fields")
         self.config_wrapper.validate_field_operation(old_config, target_config)
+
+        # ConfigDB cannot store empty tables, so key-level removes that empty a
+        # table (for example /VLAN/Vlan10) are rewritten to remove /TABLE. Every
+        # GenericUpdater.apply_patch caller opts in: config apply-patch, the
+        # YANG-validated config commands (ValidatedConfigDBConnector) and the
+        # sampling path in config/main.py. config replace and rollback keep the
+        # default and still fail with EmptyTableError before any write.
+        empty_tables = self.config_wrapper.get_empty_tables(target_config)
+        if empty_tables and rewrite_emptying_tables:
+            rewritten_patch = rewrite_patch_emptying_tables(
+                patch, old_config, empty_tables, PathAddressing())
+            if [dict(op) for op in rewritten_patch] != [dict(op) for op in patch]:
+                self.logger.log_notice(
+                    f"{scope}: key-level removes would empty table"
+                    f"{'s' if len(empty_tables) != 1 else ''} {', '.join(empty_tables)}; "
+                    f"rewriting to table-level remove. Rewritten patch: {rewritten_patch}")
+                patch = rewritten_patch
+                target_config = self.patch_wrapper.simulate_config_db_patch(patch, old_config)
 
         # Validate target config does not have empty tables since they do not show up in ConfigDb
         self.logger.log_notice(f"""{scope}: validating target config does not have empty tables,
@@ -424,8 +447,11 @@ class Decorator(PatchApplier, ConfigReplacer, FileSystemConfigRollbacker):
         self.decorated_config_replacer = decorated_config_replacer
         self.decorated_config_rollbacker = decorated_config_rollbacker
 
-    def apply(self, patch, sort=True, trace_io: Optional[IO] = None):
-        self.decorated_patch_applier.apply(patch, sort, trace_io=trace_io)
+    def apply(self, patch, sort=True, trace_io: Optional[IO] = None,
+              rewrite_emptying_tables=False):
+        self.decorated_patch_applier.apply(
+            patch, sort, trace_io=trace_io,
+            rewrite_emptying_tables=rewrite_emptying_tables)
 
     def replace(self, target_config, trace_io: Optional[IO] = None):
         self.decorated_config_replacer.replace(target_config, trace_io=trace_io)
@@ -455,9 +481,12 @@ class SonicYangDecorator(Decorator):
         self.patch_wrapper = patch_wrapper
         self.config_wrapper = config_wrapper
 
-    def apply(self, patch, sort=True, trace_io: Optional[IO] = None):
+    def apply(self, patch, sort=True, trace_io: Optional[IO] = None,
+              rewrite_emptying_tables=False):
         config_db_patch = self.patch_wrapper.convert_sonic_yang_patch_to_config_db_patch(patch)
-        Decorator.apply(self, config_db_patch, sort, trace_io=trace_io)
+        Decorator.apply(
+            self, config_db_patch, sort, trace_io=trace_io,
+            rewrite_emptying_tables=rewrite_emptying_tables)
 
     def replace(self, target_config, trace_io: Optional[IO] = None):
         config_db_target_config = self.config_wrapper.convert_sonic_yang_to_config_db(target_config)
@@ -478,8 +507,11 @@ class ConfigLockDecorator(Decorator):
                            scope=scope)
         self.config_lock = config_lock
 
-    def apply(self, patch, sort=True, trace_io: Optional[IO] = None):
-        self.execute_write_action(Decorator.apply, self, patch, sort, trace_io=trace_io)
+    def apply(self, patch, sort=True, trace_io: Optional[IO] = None,
+              rewrite_emptying_tables=False):
+        self.execute_write_action(
+            Decorator.apply, self, patch, sort, trace_io=trace_io,
+            rewrite_emptying_tables=rewrite_emptying_tables)
 
     def replace(self, target_config, trace_io: Optional[IO] = None):
         self.execute_write_action(Decorator.replace, self, target_config, trace_io=trace_io)
@@ -660,7 +692,8 @@ class GenericUpdater:
             ignore_non_yang_tables,
             ignore_paths,
         )
-        patch_applier.apply(patch, sort, trace_io=trace_io)
+        patch_applier.apply(patch, sort, trace_io=trace_io,
+                            rewrite_emptying_tables=True)
 
     def replace(
         self,

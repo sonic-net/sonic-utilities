@@ -114,6 +114,33 @@ Please read the [contributor guide](https://github.com/sonic-net/SONiC/wiki/Beco
 
 All contributors must sign an [Individual Contributor License Agreement (ICLA)](https://docs.linuxfoundation.org/lfx/easycla/v2-current/contributors/individual-contributor) before contributions can be accepted. This process is now automated via a GitHub bot when submitting new pull request. If the contributor has not yet signed a CLA, the bot will create a comment on the pull request containing a link to electronically sign the CLA.
 
+### Merge queue CI
+
+For `master` merge-queue branches, Azure runs the existing `Pretest` stage but
+skips `Build` and `BuildData`, including pytest, coverage, and package builds.
+PR builds and their 80% diff-coverage requirement remain unchanged. There is
+no separately required coverage-app check.
+
+The `Merge queue` workflow reuses the existing Bazel wheel and native data-package
+validation on the combined queue commit. Its `Bazel merge queue` check requires
+that build to succeed. On ordinary PRs it skips the reusable build and reports
+success immediately, leaving the separate PR Bazel workflow optional.
+Semgrep still runs normally on PRs; its job reports skipped on queue events,
+satisfying the existing required check without repeating the scan.
+
+After merging this configuration, a repository administrator must keep the
+existing required checks (`Azure.sonic-utilities`, `EasyCLA`, and `Semgrep`) and
+add **`Bazel merge queue`**, selecting GitHub Actions as its source. Do not require
+the separate `Bazel wheels (AMD64)` PR check. Confirm EasyCLA has its merge-queue
+read permission, then enable **Require merge queue** for `master`. Start with
+build concurrency 1, merge limits 1, and a 90-minute status timeout to allow the
+40-minute Bazel job plus runner scheduling and the lightweight checks.
+
+Enqueue a test PR and verify Azure reports its overall result with only `Pretest`
+executed, Semgrep reports skipped, EasyCLA passes, and `Bazel merge queue` passes
+only after the queue commit's Bazel build succeeds. These settings are not
+changed by merging a workflow PR.
+
 ### GitHub Workflow
 
 We're following basic GitHub Flow. If you have no idea what we're talking about, check out [GitHub's official guide](https://guides.github.com/introduction/flow/). Note that merge is only performed by the repository maintainer.

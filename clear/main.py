@@ -8,6 +8,9 @@ import utilities_common.multi_asic as multi_asic_util
 from sonic_py_common import multi_asic, device_info
 from flow_counter_util.route import exit_if_route_flow_counter_not_support
 from utilities_common import util_base
+from utilities_common.db import Db
+from utilities_common.redis_transport import RedisPolicyGroup, cli_uses_unix_socket
+from swsscommon.swsscommon import ConfigDBConnector
 from show.plugins.pbh import read_pbh_counters
 from config.plugins.pbh import serialize_pbh_counters
 from . import orchagent as orchagent_clear
@@ -37,8 +40,7 @@ class Config(object):
 _config = None
 
 
-
-class AliasedGroup(click.Group):
+class AliasedGroup(RedisPolicyGroup):
     """This subclass of click.Group supports abbreviations and
        looking up aliases in a config file with a bit of magic.
     """
@@ -179,9 +181,13 @@ from .bgp_frr_v6 import bgp as bgp_v6  # noqa: E402
 ipv6.add_command(bgp_v6)
 
 @cli.command()
-def counters():
+@multi_asic_util.multi_asic_click_option_namespace(
+    help='ASIC namespace to clear; omit to clear all ASICs')
+def counters(namespace):
     """Clear counters"""
     command = ["portstat", "-c"]
+    if namespace is not None:
+        command += ['-n', namespace]
     run_command(command)
 
 @cli.command()
@@ -707,15 +713,22 @@ def pbh():
     """ Clear the PBH info """
     pass
 
+
 # 'statistics' subcommand ("clear pbh statistics")
-@pbh.command()
-@clicommon.pass_db
-def statistics(db):
+@pbh.command("statistics")
+@click.pass_context
+def pbh_statistics(ctx):
     """ Clear PBH counters
         clear counters -- write current counters to file in /tmp
     """
 
-    pbh_rules = db.cfgdb.get_table("PBH_RULE")
+    db = ctx.find_object(Db)
+    if db is None:
+        config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket("CONFIG_DB"))
+        config_db.connect()
+    else:
+        config_db = db.cfgdb
+    pbh_rules = config_db.get_table("PBH_RULE")
     pbh_counters = read_pbh_counters(pbh_rules)
 
     serialize_pbh_counters(pbh_counters)

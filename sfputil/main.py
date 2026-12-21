@@ -22,7 +22,10 @@ from sfputil.port import filter_cpo_ports, is_cpo_port, reject_cpo_ports
 from sonic_platform_base.sfp_base import SfpBase
 from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector
 from natsort import natsorted
-from sonic_py_common import device_info, logger, multi_asic
+from sonic_py_common import logger
+from utilities_common.redis_transport import (
+    cli_uses_unix_socket, redis_front_end_namespaces, redis_socket_is_protected,
+)
 from utilities_common import platform_sfputil_helper
 from utilities_common.platform_sfputil_helper import (
     get_first_subport
@@ -573,16 +576,7 @@ def load_sfputilhelper():
 def load_port_config():
     load_db_config()
     try:
-        if multi_asic.is_multi_asic():
-            # For multi ASIC platforms we pass DIR of port_config_file_path and the number of asics
-            (platform_path, hwsku_path) = device_info.get_paths_to_platform_and_hwsku_dirs()
-
-            # Load platform module from source
-            platform_sfputil.read_all_porttab_mappings(hwsku_path, multi_asic.get_num_asics())
-        else:
-            # For single ASIC platforms we pass port_config_file_path and the asic_inst as 0
-            port_config_file_path = device_info.get_path_to_port_config_file()
-            platform_sfputil.read_porttab_mappings(port_config_file_path, 0)
+        platform_sfputil_helper.read_porttab_mappings(platform_sfputil)
     except Exception as e:
         log.log_error("Error reading port info ({})".format(str(e)), True)
         return False
@@ -1145,9 +1139,11 @@ def error_status(port, fetch_from_hardware):
     if fetch_from_hardware:
         output_table = fetch_error_status_from_platform_api(port)
     else:
-        namespaces = multi_asic.get_front_end_namespaces()
+        namespaces = redis_front_end_namespaces()
         for namespace in namespaces:
-            state_db = SonicV2Connector(use_unix_socket_path=False, namespace=namespace)
+            state_db = SonicV2Connector(
+                use_unix_socket_path=cli_uses_unix_socket('STATE_DB', namespace), namespace=namespace,
+            )
             if state_db is not None:
                 state_db.connect(state_db.STATE_DB)
                 output_table.extend(fetch_error_status_from_state_db(port, state_db))
@@ -1445,9 +1441,11 @@ def update_firmware_info_to_state_db(port_name):
         return
     physical_port = logical_port_to_physical_port_index(first_subport)
 
-    namespaces = multi_asic.get_front_end_namespaces()
+    namespaces = redis_front_end_namespaces()
     for namespace in namespaces:
-        state_db = SonicV2Connector(use_unix_socket_path=False, namespace=namespace)
+        protected = redis_socket_is_protected('STATE_DB', namespace)
+        options = {'authenticate': True} if protected else {}
+        state_db = SonicV2Connector(use_unix_socket_path=protected, namespace=namespace, **options)
         if state_db is not None:
             state_db.connect(state_db.STATE_DB)
             transceiver_firmware_info_dict = platform_chassis.get_sfp(physical_port).get_transceiver_info_firmware_versions()

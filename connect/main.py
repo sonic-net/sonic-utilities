@@ -4,6 +4,8 @@ import sys
 
 import click
 
+from utilities_common.redis_transport import RedisPolicyGroup
+
 
 # This is from the aliases example:
 # https://github.com/pallets/click/blob/57c6f09611fc47ca80db0bd010f05998b3c0aa95/examples/aliases/aliases.py
@@ -27,7 +29,7 @@ class Config(object):
 _config = None
 
 
-class AliasedGroup(click.Group):
+class AliasedGroup(RedisPolicyGroup):
     """This subclass of click.Group supports abbreviations and
        looking up aliases in a config file with a bit of magic.
     """

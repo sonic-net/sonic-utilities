@@ -58,6 +58,9 @@ class FakeStateDb:
         self.capability = {} if dldr_capable is None else {'PFC_DLDR_CAPABLE': dldr_capable}
         self.calls = 0  # reads of the watchdog's entry
 
+    def connect(self, db):
+        assert db == self.STATE_DB
+
     def get_all(self, db, key):
         if key == 'SWITCH_CAPABILITY|switch':
             return dict(self.capability)
@@ -82,13 +85,14 @@ class Box:
                 self.calls.append(name)
                 return result(*args)
             return call
+        connect_state = record('connect', self.state.__getitem__)
         patches = [
             mock.patch.object(hw_defaults, 'load_db_config', side_effect=record('load_db_config', lambda: None)),
             mock.patch.object(hw_defaults.multi_asic, 'get_namespace_list', return_value=list(self.cfg)),
             mock.patch.object(hw_defaults.multi_asic, 'connect_config_db_for_ns',
                               side_effect=record('connect', self.cfg.__getitem__)),
-            mock.patch.object(hw_defaults.multi_asic, 'connect_to_all_dbs_for_ns',
-                              side_effect=record('connect', self.state.__getitem__)),
+            mock.patch.object(hw_defaults, 'SonicV2Connector',
+                              side_effect=lambda **kwargs: connect_state(kwargs['namespace'])),
             mock.patch.object(hw_defaults, 'log', log),
             mock.patch.object(hw_defaults, 'POLL_SECONDS', 0.05),
             mock.patch.object(hw_defaults, 'RANGE_WAIT_SECONDS', 0.2),
@@ -109,6 +113,22 @@ class Box:
 
     def logged(self, text):
         return any(text in msg for _, msg in self.logs)
+
+
+def test_hw_defaults_use_protected_state_reader_and_config_writer(monkeypatch):
+    config = mock.Mock()
+    config_connect = mock.Mock(return_value=config)
+    state = FakeStateDb(HW)
+    state_connect = mock.Mock(return_value=state)
+    monkeypatch.setattr(hw_defaults, 'redis_socket_is_protected', lambda db, namespace: namespace == 'asic1')
+    monkeypatch.setattr(hw_defaults.multi_asic, 'connect_config_db_for_ns', config_connect)
+    monkeypatch.setattr(hw_defaults, 'SonicV2Connector', state_connect)
+
+    result = hw_defaults.hw_namespace('asic1', hw_defaults.time.monotonic())
+
+    assert result[0] is config
+    state_connect.assert_called_once_with(use_unix_socket_path=True, namespace='asic1')
+    config_connect.assert_called_once_with('asic1', use_tcp=False, authenticate=True)
 
 
 def single(pfcwd, state, **kw):
