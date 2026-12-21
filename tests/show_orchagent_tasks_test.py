@@ -12,6 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 from show import orchagent as show_orchagent
+from utilities_common import redis_protection
 
 
 SAMPLE_REPLY_FVS = [
@@ -62,11 +63,103 @@ def fake_swsscommon():
 
     # Default to single-ASIC: one default namespace, no ASIC column.
     with mock.patch.object(show_orchagent, "swsscommon", fake), \
+         mock.patch.object(show_orchagent, "redis_socket_is_protected", return_value=False), \
+         mock.patch.object(show_orchagent.os, "geteuid", return_value=0), \
          mock.patch.object(show_orchagent.multi_asic, "get_namespace_list",
                            return_value=['']), \
          mock.patch.object(show_orchagent.multi_asic, "is_multi_asic",
                            return_value=False):
         yield fake
+
+
+@pytest.mark.parametrize("namespace", [None, "asic0"])
+@pytest.mark.parametrize("status", [0, 1, 7])
+def test_ordinary_protected_tasks_runs_only_the_named_display(fake_swsscommon, namespace, status):
+    args = ["tasks"] + (["--namespace", namespace] if namespace else [])
+    expected = ["/usr/bin/sudo", "-n", "/usr/local/bin/show", "orchagent", "tasks"]
+    if namespace:
+        expected += ["--namespace", namespace]
+    with mock.patch.object(show_orchagent.os, "geteuid", return_value=65534), \
+         mock.patch.object(show_orchagent, "redis_socket_is_protected", return_value=True), \
+         mock.patch.object(show_orchagent.multi_asic, "is_multi_asic", return_value=bool(namespace)), \
+         mock.patch.object(show_orchagent.multi_asic, "get_namespace_list", return_value=[namespace or ""]), \
+         mock.patch.object(show_orchagent.subprocess, "call", return_value=status) as run:
+        result = CliRunner().invoke(show_orchagent.orchagent, args)
+    assert result.exit_code == status, result.output
+    run.assert_called_once_with(expected, close_fds=True)
+    fake_swsscommon.DBConnector.assert_not_called()
+
+
+def test_root_protected_tasks_connects_directly_without_sudo(fake_swsscommon):
+    with mock.patch.object(show_orchagent, "redis_socket_is_protected", return_value=True), \
+         mock.patch.object(show_orchagent.subprocess, "call", return_value=0) as run:
+        result = CliRunner().invoke(show_orchagent.orchagent, ["tasks"])
+    assert result.exit_code == 0, result.output
+    run.assert_not_called()
+    assert "RouteOrch" in result.output
+    fake_swsscommon.DBConnector.assert_called_once_with("APPL_DB", 0, False, "", True)
+
+
+def test_ordinary_tasks_does_not_connect_if_sudo_cannot_start(fake_swsscommon):
+    with mock.patch.object(show_orchagent.os, "geteuid", return_value=65534), \
+         mock.patch.object(show_orchagent, "redis_socket_is_protected", return_value=True), \
+         mock.patch.object(show_orchagent.subprocess, "call", side_effect=OSError("missing sudo")):
+        result = CliRunner().invoke(show_orchagent.orchagent, ["tasks"])
+    assert result.exit_code != 0
+    fake_swsscommon.DBConnector.assert_not_called()
+
+
+@pytest.mark.parametrize("namespace", [None, "asic0"])
+@pytest.mark.parametrize("policy", [None, '{"unix_socket":'], ids=["missing-policy", "malformed-policy"])
+def test_ordinary_legacy_tasks_connects_directly_without_sudo(
+    fake_swsscommon, namespace, policy, tmp_path, monkeypatch
+):
+    policy_path = tmp_path / "local.json"
+    if policy is not None:
+        policy_path.write_text(policy, encoding="utf-8")
+    monkeypatch.setattr(redis_protection, "REDIS_ENDPOINT_POLICY", policy_path)
+    monkeypatch.setattr(show_orchagent, "redis_socket_is_protected", redis_protection.redis_socket_is_protected)
+
+    args = ["tasks"] + (["--namespace", namespace] if namespace else [])
+    with mock.patch.object(show_orchagent.os, "geteuid", return_value=65534), \
+         mock.patch.object(show_orchagent.multi_asic, "is_multi_asic", return_value=bool(namespace)), \
+         mock.patch.object(show_orchagent.multi_asic, "get_namespace_list", return_value=[namespace or ""]), \
+         mock.patch.object(show_orchagent.subprocess, "call") as run:
+        result = CliRunner().invoke(show_orchagent.orchagent, args)
+    assert result.exit_code == 0, result.output
+    assert "RouteOrch" in result.output
+    run.assert_not_called()
+    fake_swsscommon.DBConnector.assert_called_once_with("APPL_DB", 0, True, namespace or "")
+
+
+def test_ordinary_tasks_delegates_a_query_spanning_a_protected_namespace(fake_swsscommon):
+    with mock.patch.object(show_orchagent.os, "geteuid", return_value=65534), \
+         mock.patch.object(show_orchagent.multi_asic, "get_namespace_list", return_value=["asic0", "asic1"]), \
+         mock.patch.object(show_orchagent, "redis_socket_is_protected",
+                           side_effect=lambda db, ns: ns == "asic1"), \
+         mock.patch.object(show_orchagent.subprocess, "call", return_value=0) as run:
+        result = CliRunner().invoke(show_orchagent.orchagent, ["tasks"])
+    assert result.exit_code == 0, result.output
+    run.assert_called_once_with(
+        ["/usr/bin/sudo", "-n", "/usr/local/bin/show", "orchagent", "tasks"], close_fds=True)
+    fake_swsscommon.DBConnector.assert_not_called()
+
+
+@pytest.mark.parametrize('command', ['orchagent', 'orch'])
+def test_root_show_entrypoint_reaches_ordinary_tasks_relay(fake_swsscommon, command):
+    from show import main as show
+
+    with mock.patch.object(show, 'Db', side_effect=PermissionError('reader socket denied')) as db, \
+         mock.patch.object(show, 'load_db_config'), \
+         mock.patch.object(show_orchagent.os, 'geteuid', return_value=65534), \
+         mock.patch.object(show_orchagent, 'redis_socket_is_protected', return_value=True), \
+         mock.patch.object(show_orchagent.subprocess, 'call', return_value=0) as run:
+        result = CliRunner().invoke(show.cli, [command, 'tasks'])
+    assert result.exit_code == 0, result.output
+    db.assert_not_called()
+    run.assert_called_once_with(
+        ['/usr/bin/sudo', '-n', '/usr/local/bin/show', 'orchagent', 'tasks'], close_fds=True)
+    fake_swsscommon.DBConnector.assert_not_called()
 
 
 def test_tasks_renders_table_sorted_by_total(fake_swsscommon):

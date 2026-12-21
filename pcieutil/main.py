@@ -49,7 +49,7 @@ def load_platform_pcieutil():
     global platform_path
 
     # Load platform module from source
-    platform_path, _ = device_info.get_paths_to_platform_and_hwsku_dirs()
+    platform_path = device_info.get_path_to_platform_dir()
     try:
         from sonic_platform.pcie import Pcie
         platform_pcieutil = Pcie(platform_path)
@@ -178,7 +178,7 @@ def pcie_aer_display(ctx, severity):
     pcie_dev_list = list()
     dev_found = False
 
-    statedb = SonicV2Connector()
+    statedb = SonicV2Connector(use_unix_socket_path=True)
     statedb.connect(statedb.STATE_DB)
 
     table = OrderedDict()

@@ -27,6 +27,7 @@ def fake_swsscommon():
 
     # Default to single-ASIC: one default namespace.
     with mock.patch.object(clear_orchagent, "swsscommon", fake), \
+         mock.patch.object(clear_orchagent, "redis_socket_is_protected", return_value=False), \
          mock.patch.object(clear_orchagent.multi_asic, "get_namespace_list",
                            return_value=['']), \
          mock.patch.object(clear_orchagent.multi_asic, "is_multi_asic",
@@ -69,7 +70,9 @@ def test_clear_multi_asic_clears_each_namespace(fake_swsscommon):
     with mock.patch.object(clear_orchagent.multi_asic, "get_namespace_list",
                            return_value=["asic0", "asic1"]), \
          mock.patch.object(clear_orchagent.multi_asic, "is_multi_asic",
-                           return_value=True):
+                           return_value=True), \
+         mock.patch.object(clear_orchagent, "redis_socket_is_protected",
+                           side_effect=lambda db, ns: ns == "asic1"):
         runner = CliRunner()
         result = runner.invoke(clear_orchagent.orchagent, ["tasks"])
     assert result.exit_code == 0, result.output
@@ -79,8 +82,9 @@ def test_clear_multi_asic_clears_each_namespace(fake_swsscommon):
     assert producer.send.call_count == 2
     assert all(c.args[0] == "clear" for c in producer.send.call_args_list)
 
-    # DBConnector opened per-namespace.
-    ns_args = [c.args[3] for c in fake_swsscommon.DBConnector.call_args_list
-               if len(c.args) >= 4]
-    assert "asic0" in ns_args and "asic1" in ns_args
+    timeout = clear_orchagent.REDIS_TIMEOUT_MSECS
+    assert fake_swsscommon.DBConnector.call_args_list == [
+        mock.call("APPL_DB", timeout, True, "asic0"),
+        mock.call("APPL_DB", timeout, False, "asic1", True),
+    ]
     assert "asic0" in result.output and "asic1" in result.output
