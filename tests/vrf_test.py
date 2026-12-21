@@ -242,8 +242,8 @@ Vrf103  Ethernet4
         # Attempt to delete the VRF in use by DHCPv4_RELAY ὀ~T should failfa
         result = runner.invoke(config.config.commands["vrf"].commands["del"], ["Vrf100"], obj=vrf_obj)
         assert result.exit_code != 0
-        assert "VRF 'Vrf100' is in use for dhcp_relay configurations for Vlan100, remove it first: " \
-               "config dhcpv4_relay del Vlan100 --server-vrf" in result.output
+        assert ("Cannot remove Vrf100. Remove these references first:\n"
+                "/DHCPV4_RELAY/Vlan100/server_vrf\n") in result.output
 
         # Clean up the DHCP config to allow VRF deletion
         db.cfgdb.set_entry("DHCPV4_RELAY", vlan, None)
@@ -288,8 +288,8 @@ Vrf103  Ethernet4
         print(result.exit_code)
         print(result.output)
         assert result.exit_code != 0
-        assert "VRF 'Vrf100' is in use for dhcp_relay configurations for Vlan1000, remove it first: " \
-               "config dhcpv4_relay del Vlan1000 --server-vrf" in result.output
+        assert ("Cannot remove Vrf100. Remove these references first:\n"
+                "/DHCPV4_RELAY/Vlan1000/server_vrf\n") in result.output
         assert "Vrf100" in db.cfgdb.get_table("VRF")
 
     def test_invalid_vrf_name(self):

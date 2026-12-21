@@ -1,6 +1,8 @@
 import os
 import traceback
 from unittest import mock
+
+import pytest
 from mock import patch
 
 from click.testing import CliRunner
@@ -528,6 +530,36 @@ class TestConfigIP(object):
         assert result.exit_code == 0
         assert ('Vlan1000', '10.0.0.1/24') not in db.cfgdb.get_table('VLAN_INTERFACE')
 
+    @pytest.mark.parametrize("operation,field,server,prefix", [
+        ("bind", "dhcp_servers", "192.0.2.10", None),
+        ("bind", "dhcpv6_servers", "2001:db8::10", None),
+        ("bind", "dhcp_servers", "192.0.2.10", "2001:db8::1/64"),
+        ("unbind", "dhcpv6_servers", "2001:db8::10", None),
+        ("del", "dhcp_servers", "192.0.2.10", None),
+    ])
+    def test_vrf_change_checks_missing_dhcp_address_family(self, empty_config_db, operation, field, server, prefix):
+        db = empty_config_db.cfgdb
+        db.set_entry("VRF", "Vrf1", {"NULL": "NULL"})
+        db.set_entry("VLAN", "Vlan100", {"vlanid": "100", field: [server]})
+        if operation != "bind":
+            db.set_entry("VLAN_INTERFACE", "Vlan100", {"vrf_name": "Vrf1"})
+        if prefix:
+            db.set_entry("VLAN_INTERFACE", "Vlan100", {"NULL": "NULL"})
+            db.set_entry("VLAN_INTERFACE", ("Vlan100", prefix), {"NULL": "NULL"})
+
+        vrf = config.config.commands["interface"].commands["vrf"]
+        command, args = {
+            "bind": (vrf.commands["bind"], ["Vlan100", "Vrf1"]),
+            "unbind": (vrf.commands["unbind"], ["Vlan100"]),
+            "del": (config.config.commands["vrf"].commands["del"], ["Vrf1"]),
+        }[operation]
+        with mock.patch.object(db, "set_entry") as write, mock.patch.object(config, "SonicV2Connector") as state:
+            state.return_value.exists.return_value = False
+            result = CliRunner().invoke(command, args, obj={"config_db": db, "namespace": ""})
+        assert result.exit_code == 2, result.output
+        assert f"config vlan dhcp_relay del 100 {server} --relay-type legacy" in result.output
+        write.assert_not_called()
+
     def test_vrf_bind_unbind_del_vlan_with_dhcp_servers(self):
         runner = CliRunner()
         db = Db()
@@ -574,8 +606,8 @@ class TestConfigIP(object):
                 "192.0.0.4 --relay-type legacy\n"
                 "Cannot leave interface Vlan1000 without an IPv6 address, legacy DHCP servers are still "
                 "configured, remove them first: config vlan dhcp_relay del 1000 fc02:2000::1 --relay-type legacy\n"
-                "VRF 'Vrf1' is in use for dhcp_relay configurations for Vlan2000, remove it first: "
-                "config dhcpv4_relay del Vlan2000 --server-vrf\n") in result.output
+                "Cannot remove Vrf1. Remove these references first:\n"
+                "/DHCPV4_RELAY/Vlan2000/server_vrf\n") in result.output
         assert 'Vrf1' in db.cfgdb.get_table('VRF')
         assert ('Vlan1000', '192.168.0.1/21') in db.cfgdb.get_table('VLAN_INTERFACE')
 
@@ -583,8 +615,7 @@ class TestConfigIP(object):
         db = Db()
         runner = CliRunner()
         obj = {'config_db': db.cfgdb, 'namespace': db.db.namespace}
-        error = ("Interface 'Loopback1' is in use by Vlan1000, remove it first: "
-                 "config dhcpv4_relay del Vlan1000 --source-interface")
+        error = "Remove these references first:\n/DHCPV4_RELAY/Vlan1000/source_interface\n"
         db.cfgdb.set_entry('LOOPBACK_INTERFACE', 'Loopback1', {})
         db.cfgdb.set_entry('LOOPBACK_INTERFACE', ('Loopback1', '10.10.10.10/32'), {})
         db.cfgdb.set_entry('DHCPV4_RELAY', 'Vlan1000', {'dhcpv4_servers': ['192.0.2.1'],
@@ -627,10 +658,13 @@ class TestConfigIP(object):
         assert result.exit_code == 0
         assert db.cfgdb.get_entry('LOOPBACK_INTERFACE', 'Loopback1').get('vrf_name') == 'Vrf2'
 
-    def test_vnet_del_vlan_with_dhcp_servers(self):
+    def test_vnet_del_vlan_with_dhcp_servers(self, empty_config_db):
         runner = CliRunner()
-        db = Db()
-        db.cfgdb.set_entry("VXLAN_TUNNEL", "tunnel1", {"src_ip": "10.1.0.1", "dst_port": "4789"})
+        db = empty_config_db
+        db.cfgdb.set_entry("VLAN", "Vlan1000", {"vlanid": "1000", "dhcp_servers": ["192.0.2.1"]})
+        db.cfgdb.set_entry("VLAN_INTERFACE", "Vlan1000", {"NULL": "NULL"})
+        db.cfgdb.set_entry("VLAN_INTERFACE", ("Vlan1000", "192.168.0.1/21"), {"NULL": "NULL"})
+        db.cfgdb.set_entry("VXLAN_TUNNEL", "tunnel1", {"src_ip": "10.1.0.1"})
         result = runner.invoke(config.config.commands["vnet"].commands["add"], ["Vnet_1000", "222", "tunnel1"], obj=db)
         assert result.exit_code == 0
         result = runner.invoke(config.config.commands["vnet"].commands["add-route"],
@@ -639,16 +673,20 @@ class TestConfigIP(object):
         db.cfgdb.mod_entry('VLAN_INTERFACE', 'Vlan1000', {'vnet_name': 'Vnet_1000'})
 
         route_key = ("Vnet_1000", "9.9.9.9/32")
+        db.cfgdb.set_entry("BGP_PEER_RANGE", ("Vnet_1000", "PEERS"), {"ip_range": ["192.0.2.0/24"]})
         result = runner.invoke(config.config.commands["vnet"].commands["del"], ["Vnet_1000"], obj=db)
         print(result.exit_code, result.output)
         assert result.exit_code != 0
         assert "Cannot leave interface Vlan1000 without an IPv4 address" in result.output
+        assert "/BGP_PEER_RANGE/Vnet_1000|PEERS" in result.output
+        assert "/VNET_ROUTE_TUNNEL/" not in result.output
         assert "Vnet_1000" in db.cfgdb.get_table('VNET')
         assert db.cfgdb.get_entry('VLAN_INTERFACE', 'Vlan1000').get('vnet_name') == 'Vnet_1000'
         assert ('Vlan1000', '192.168.0.1/21') in db.cfgdb.get_table('VLAN_INTERFACE')
         assert route_key in db.cfgdb.get_table('VNET_ROUTE_TUNNEL')
 
-        # Succeeds once the legacy DHCPv4 servers are removed
+        # Succeeds once both the YANG reference and the legacy DHCPv4 servers are removed.
+        db.cfgdb.set_entry("BGP_PEER_RANGE", ("Vnet_1000", "PEERS"), None)
         vlan = db.cfgdb.get_entry('VLAN', 'Vlan1000')
         vlan.pop('dhcp_servers')
         db.cfgdb.set_entry('VLAN', 'Vlan1000', vlan)
