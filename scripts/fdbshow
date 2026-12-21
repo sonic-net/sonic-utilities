@@ -94,9 +94,8 @@ class FdbShow(object):
             if not SonicDBConfig.isGlobalInit():
                 SonicDBConfig.load_sonic_global_db_config()
 
-            self.db = SonicV2Connector(use_unix_socket_path=True, namespace=namespace)
-        else:
-            self.db = SonicV2Connector(use_unix_socket_path=cli_uses_unix_socket(), host="127.0.0.1")
+        self.use_unix_socket = namespace is not None or cli_uses_unix_socket()
+        self.db = SonicV2Connector(use_unix_socket_path=self.use_unix_socket, namespace=namespace)
 
         self.if_name_map, \
         self.if_oid_map = port_util.get_interface_oid_map(self.db)
@@ -125,7 +124,8 @@ class FdbShow(object):
         """
         if self.nhg_members_tlb is None:
             keys = self.db.keys(self.db.ASIC_DB, self.NHG_MEMBER_KEY_PATTERN) or []
-            self.nhg_members_tlb = list(zip(keys, bulk_hgetall(self.db, 'ASIC_DB', keys)))
+            entries = bulk_hgetall(self.db, 'ASIC_DB', keys, use_unix_socket=self.use_unix_socket)
+            self.nhg_members_tlb = list(zip(keys, entries))
         return self.nhg_members_tlb
 
     def get_cached_entry(self, cache, key):
@@ -188,9 +188,9 @@ class FdbShow(object):
 
         # Read all FDB entries and the VLAN objects they refer to in bulk, instead of
         # one round trip (and one scan of the whole ASIC DB per bvid) for every entry.
-        fdb_ents = bulk_hgetall(self.db, 'ASIC_DB', [s for s, _ in fdb_keys])
-        bvid_tlb = get_vlan_id_map_from_bvids(self.db, {fdb["bvid"] for _, fdb in fdb_keys
-                                                       if 'vlan' not in fdb and 'bvid' in fdb})
+        fdb_ents = bulk_hgetall(self.db, 'ASIC_DB', [s for s, _ in fdb_keys], use_unix_socket=self.use_unix_socket)
+        bvids = {fdb["bvid"] for _, fdb in fdb_keys if 'vlan' not in fdb and 'bvid' in fdb}
+        bvid_tlb = get_vlan_id_map_from_bvids(self.db, bvids, use_unix_socket=self.use_unix_socket)
         oid_pfx = len("oid:0x")
         for (s, fdb), ent in zip(fdb_keys, fdb_ents):
             if not ent:

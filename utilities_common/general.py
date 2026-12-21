@@ -64,12 +64,11 @@ def is_copp_policer_stats_supported(namespace=None):
     return (val or "").lower() == "true"
 
 
-def _get_pipeline_client(db, db_name):
+def _get_pipeline_client(db, db_name, *, use_unix_socket):
     '''
     Return a redis-py client for <db_name> that supports pipelining.
     swsscommon's DBConnector has no pipeline, so open a redis-py connection to
-    the same Redis instance, using the same transport as the SonicV2Connector
-    callers: TCP for the default namespace, the unix socket for other namespaces.
+    the same Redis instance, using the caller's selected transport.
     '''
     client = db.get_redis_client(db_name)
     if hasattr(client, 'pipeline'):
@@ -80,7 +79,9 @@ def _get_pipeline_client(db, db_name):
     # a numeric DB id and socket path has an empty namespace, even for asicN.
     netns = db.getNamespace()
     db_id = swsscommon.SonicDBConfig.getDbId(db_name, netns)
-    if netns:
+    # Enforcement disables TCP for protected instances. Their default account
+    # can still read over the Unix socket without credentials.
+    if use_unix_socket:
         return redis.Redis(unix_socket_path=swsscommon.SonicDBConfig.getDbSock(db_name, netns),
                            db=db_id, decode_responses=True)
     return redis.Redis(host=swsscommon.SonicDBConfig.getDbHostname(db_name, netns),
@@ -88,7 +89,7 @@ def _get_pipeline_client(db, db_name):
                        db=db_id, decode_responses=True)
 
 
-def bulk_hgetall(db, db_name, keys, batch_size=BULK_READ_BATCH_SIZE):
+def bulk_hgetall(db, db_name, keys, *, use_unix_socket, batch_size=BULK_READ_BATCH_SIZE):
     '''
     HGETALL many keys using pipelined batches instead of one round-trip per key.
     Returns a list of dicts in the same order as <keys>; a missing key yields {}.
@@ -97,7 +98,7 @@ def bulk_hgetall(db, db_name, keys, batch_size=BULK_READ_BATCH_SIZE):
     if not keys:
         return []
 
-    client = _get_pipeline_client(db, db_name)
+    client = _get_pipeline_client(db, db_name, use_unix_socket=use_unix_socket)
     results = []
     for start in range(0, len(keys), batch_size):
         pipe = client.pipeline(transaction=False)
@@ -107,7 +108,7 @@ def bulk_hgetall(db, db_name, keys, batch_size=BULK_READ_BATCH_SIZE):
     return results
 
 
-def get_vlan_id_map_from_bvids(db, bvids):
+def get_vlan_id_map_from_bvids(db, bvids, *, use_unix_socket):
     '''
     Bulk equivalent of port_util.get_vlan_id_from_bvid(), without its per-call
     KEYS scan of the whole ASIC DB.
@@ -116,8 +117,8 @@ def get_vlan_id_map_from_bvids(db, bvids):
     '''
     bvids = list(bvids)
     vlan_keys = ["ASIC_STATE:SAI_OBJECT_TYPE_VLAN:" + bvid for bvid in bvids]
-    return {bvid: ent.get("SAI_VLAN_ATTR_VLAN_ID")
-            for bvid, ent in zip(bvids, bulk_hgetall(db, 'ASIC_DB', vlan_keys)) if ent}
+    vlan_entries = bulk_hgetall(db, 'ASIC_DB', vlan_keys, use_unix_socket=use_unix_socket)
+    return {bvid: ent.get("SAI_VLAN_ATTR_VLAN_ID") for bvid, ent in zip(bvids, vlan_entries) if ent}
 
 
 def get_optional_value_for_key_in_config_tbl(config_db, port, key, table):

@@ -71,9 +71,8 @@ class NbrBase(object):
             if not SonicDBConfig.isGlobalInit():
                 SonicDBConfig.load_sonic_global_db_config()
 
-            self.db = SonicV2Connector(use_unix_socket_path=True, namespace=namespace)
-        else:
-            self.db = SonicV2Connector(use_unix_socket_path=cli_uses_unix_socket(), host="127.0.0.1")
+        self.use_unix_socket = namespace is not None or cli_uses_unix_socket()
+        self.db = SonicV2Connector(use_unix_socket_path=self.use_unix_socket, namespace=namespace)
 
         self.fdb_port_map = {}
         self.cmd = cmd
@@ -108,8 +107,8 @@ class NbrBase(object):
             if fdb and fdb.get("mac") in macs:
                 fdb_keys.append((s, fdb))
 
-        bvid_tlb = get_vlan_id_map_from_bvids(self.db, {fdb["bvid"] for _, fdb in fdb_keys
-                                                       if 'vlan' not in fdb and 'bvid' in fdb})
+        bvids = {fdb["bvid"] for _, fdb in fdb_keys if 'vlan' not in fdb and 'bvid' in fdb}
+        bvid_tlb = get_vlan_id_map_from_bvids(self.db, bvids, use_unix_socket=self.use_unix_socket)
         matched = []
         for s, fdb in fdb_keys:
             if 'vlan' in fdb:
@@ -130,7 +129,7 @@ class NbrBase(object):
                 matched.append((s, vlan_mac))
 
         oid_pfx = len("oid:0x")
-        fdb_ents = bulk_hgetall(self.db, 'ASIC_DB', [s for s, _ in matched])
+        fdb_ents = bulk_hgetall(self.db, 'ASIC_DB', [s for s, _ in matched], use_unix_socket=self.use_unix_socket)
         for (_, vlan_mac), ent in zip(matched, fdb_ents):
             if "SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID" not in ent:
                 continue

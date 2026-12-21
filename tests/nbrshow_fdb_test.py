@@ -98,23 +98,29 @@ class TestBulkHgetall(object):
         db.get_redis_client.return_value = client
         return db
 
-    @pytest.mark.parametrize("namespace,expected_kwargs", [
-        ('', {'host': '127.0.0.1', 'port': 6379, 'db': 1, 'decode_responses': True}),
-        ('asic0', {'unix_socket_path': '/var/run/redis0/redis.sock', 'db': 1, 'decode_responses': True}),
+    @pytest.mark.parametrize("namespace,use_unix_socket,port,expected_kwargs", [
+        ('', False, 6379, {'host': '127.0.0.1', 'port': 6379, 'db': 1, 'decode_responses': True}),
+        ('', True, 0, {'unix_socket_path': '/var/run/redis/redis.sock', 'db': 1, 'decode_responses': True}),
+        ('asic0', True, 6379, {'unix_socket_path': '/var/run/redis0/redis.sock', 'db': 1, 'decode_responses': True}),
     ])
-    def test_swsscommon_connector_uses_redis_py_pipeline(self, namespace, expected_kwargs):
+    def test_swsscommon_connector_uses_redis_py_pipeline(self, namespace, use_unix_socket, port, expected_kwargs):
         config = mock.MagicMock()
         config.getDbId.return_value = 1
         config.getDbHostname.return_value = '127.0.0.1'
-        config.getDbPort.return_value = 6379
-        config.getDbSock.return_value = '/var/run/redis0/redis.sock'
+        config.getDbPort.return_value = port
+        config.getDbSock.side_effect = lambda db_name, netns: {
+            '': '/var/run/redis/redis.sock',
+            'asic0': '/var/run/redis0/redis.sock',
+        }[netns]
         keys = ['K{}'.format(i) for i in range(5)]
 
         with mock.patch.object(general.swsscommon, 'SonicDBConfig', config), \
                 mock.patch('redis.Redis') as redis_cls:
             pipe = redis_cls.return_value.pipeline.return_value
             pipe.execute.side_effect = [[{'a': '0'}, {'a': '1'}], [{}, {'a': '3'}], [{'a': '4'}]]
-            result = general.bulk_hgetall(self.swss_db(namespace), 'ASIC_DB', keys, batch_size=2)
+            result = general.bulk_hgetall(
+                self.swss_db(namespace), 'ASIC_DB', keys, use_unix_socket=use_unix_socket, batch_size=2,
+            )
 
         redis_cls.assert_called_once_with(**expected_kwargs)
         redis_cls.return_value.pipeline.assert_called_with(transaction=False)
@@ -123,5 +129,5 @@ class TestBulkHgetall(object):
 
     def test_no_keys(self):
         db = mock.MagicMock()
-        assert general.bulk_hgetall(db, 'ASIC_DB', []) == []
+        assert general.bulk_hgetall(db, 'ASIC_DB', [], use_unix_socket=True) == []
         db.get_redis_client.assert_not_called()
