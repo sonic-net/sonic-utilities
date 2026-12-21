@@ -310,15 +310,20 @@ class ConfigWrapper:
         Refuse a PFC_WD port row the patch adds or changes whose timer the hardware watchdog would
         reject. Timers are read, and ranges taken, as pfcwd/hw_range.py does for 'pfcwd start'.
         '''
+        old_table = old_config.get("PFC_WD", {})
+        changed = {port: row for port, row in target_config.get("PFC_WD", {}).items()
+                   if port != "GLOBAL" and old_table.get(port) != row}
+        if not changed:
+            return
         try:
             from pfcwd import hw_range
         except ImportError:
-            # a standalone GCU on a host whose sonic-utilities predates pfcwd/hw_range.py
+            # the standalone sonic-gcu wheel takes pfcwd from the host, which may predate hw_range.py
+            genericUpdaterLogging.get_logger(title="PFC_WD timer check").log_warning(
+                "pfcwd/hw_range.py not found; PFC_WD timers are not checked against the hardware range")
             return
         fields = [field for field, _, _ in hw_range.HW_TIMERS]
-        old_table = old_config.get("PFC_WD", {})
-        rows = {port: row for port, row in target_config.get("PFC_WD", {}).items()
-                if port != "GLOBAL" and old_table.get(port) != row and any(f in row for f in fields)}
+        rows = {port: row for port, row in changed.items() if any(f in row for f in fields)}
         if not rows:
             return
 

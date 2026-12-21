@@ -207,15 +207,17 @@ def buffer_profile_config_update_validator(scope, patch_element):
     return rdma_config_update_validator_common(scope, patch_element)
 
 
-def read_statedb_entry(scope, table, key, field):
+def _state_db_table(scope, table):
     state_db = swsscommon.DBConnector(STATE_DB_NAME, REDIS_TIMEOUT_MSECS, False, scope)
-    tbl = swsscommon.Table(state_db, table)
-    return tbl.hget(key, field)[1]
+    return swsscommon.Table(state_db, table)
+
+
+def read_statedb_entry(scope, table, key, field):
+    return _state_db_table(scope, table).hget(key, field)[1]
 
 
 def read_statedb_fields(scope, table, key):
-    state_db = swsscommon.DBConnector(STATE_DB_NAME, REDIS_TIMEOUT_MSECS, True, scope)
-    return dict(swsscommon.Table(state_db, table).get(key)[1])
+    return dict(_state_db_table(scope, table).get(key)[1])
 
 
 def port_config_update_validator(scope, patch_element):

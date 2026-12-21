@@ -790,21 +790,23 @@ class TestValidateFieldOperation:
                 patch("generic_config_updater.field_operation_validators.swsscommon.Table",
                       return_value=table) as table_class:
             assert fov.read_statedb_fields("asic0", "PFC_WD_STATE_TABLE", "PFC_WD") == expected
-        connector.assert_called_once_with("STATE_DB", fov.REDIS_TIMEOUT_MSECS, True, "asic0")
+        connector.assert_called_once_with("STATE_DB", fov.REDIS_TIMEOUT_MSECS, False, "asic0")
         table_class.assert_called_once_with(connector.return_value, "PFC_WD_STATE_TABLE")
         table.get.assert_called_once_with("PFC_WD")
 
     @patch("os.path.exists", mock.Mock(return_value=True))
     @patch("builtins.open", mock_open(read_data='{"tables": {}}'))
     def test_validate_field_operation_hw_pfcwd_timer_no_hw_range_module(self):
-        """A standalone GCU on a host without pfcwd/hw_range.py leaves the check to orchagent."""
+        """The standalone sonic-gcu wheel on a host without pfcwd/hw_range.py logs and skips the check."""
         old_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW)}}
         target_config = {"PFC_WD": {"Ethernet0": dict(self.OLD_ROW, detection_time="2000")}}
         config_wrapper = gu_common.ConfigWrapper()
         with patch.dict("sys.modules", {"pfcwd": None}), \
-                patch(self.STATEDB, return_value=dict(self.HW_PFCWD_STATE)) as read_state:
+                patch(self.STATEDB, return_value=dict(self.HW_PFCWD_STATE)) as read_state, \
+                patch.object(gu_common.TitledLogger, "log_warning") as log_warning:
             config_wrapper.validate_field_operation(old_config, target_config)
         read_state.assert_not_called()
+        log_warning.assert_called_once()
 
     @patch("sonic_py_common.device_info.get_sonic_version_info",
            mock.Mock(return_value={"build_version": "20241211.49"}))
