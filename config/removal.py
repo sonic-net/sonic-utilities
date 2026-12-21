@@ -4,6 +4,7 @@ import ipaddress
 
 import sonic_yang
 from generic_config_updater.gu_common import ConfigWrapper, PathAddressing
+from sonic_py_common import multi_asic
 from sonic_py_common.interface import get_interface_table_name
 from utilities_common import dhcp_relay_util
 
@@ -75,9 +76,11 @@ def check_config_removal(ctx, db, name, operation, ip_to_remove=None):
     after_removal, cleared_interfaces = _get_after_removal(config, name, operation, ip_to_remove)
 
     problems = dhcp_relay_util.check_dhcp_relay_dependencies(config, after_removal, cleared_interfaces)
-    if operation in ('LOOPBACK_INTERFACE', 'VNET'):
+    if operation not in ('VLAN', 'PORTCHANNEL'):
+        # Bind and unbind pass the raw connector, not a ValidatedConfigDBConnector.
+        scope = getattr(db, 'namespace', None) or multi_asic.DEFAULT_NAMESPACE
         try:
-            refs = check_removal_dependencies(config, after_removal, db.scope)
+            refs = check_removal_dependencies(config, after_removal, scope)
         except (sonic_yang.SonicYangException, KeyError, ValueError) as err:
             # An incomplete relay entry can itself prevent YANG loading. Still list its path.
             problems.append(f"Cannot remove {name}: failed to check YANG references: {err}")

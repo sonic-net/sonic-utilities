@@ -7795,6 +7795,8 @@ VLAN interface names take the form of `vlan<vlan_id>`. E.g., VLAN 100 will be na
 
 **config interface <interface_name> ip remove <ip_addr> (Versions <= 201811)**
 
+If removing an address also deletes the interface entry, remove its YANG references first. For example, a loopback used by NTP cannot lose its last address unless the loopback itself is retained. The check runs before the neighbor cache is flushed.
+
 - Usage:
 
   *Versions >= 201904*
@@ -8433,6 +8435,8 @@ Go Back To [Beginning of the document](#) or [Beginning of this section](#interf
 This command is used to bind a interface to a vrf as well as vnet.
 By default, all L3 interfaces will be in default vrf. Above vrf bind command will let users bind interface to a vrf/vnet.
 
+Binding removes the interface addresses but recreates the interface. References to the interface itself do not block the bind.
+
 - Usage:
   ```
   config interface vrf bind <interface_name> <vrf_name>
@@ -8442,6 +8446,8 @@ By default, all L3 interfaces will be in default vrf. Above vrf bind command wil
 
 This command is used to ubind a interface from a vrf/vnet.
 This will move the interface to default vrf/vnet.
+
+Unbinding removes the addresses and the interface entry, except that a subinterface is recreated. References to an entry that would disappear must be removed first.
 
 - Usage:
   ```
@@ -9672,6 +9678,8 @@ Note: vrf-name should always start with keyword "Vrf"
 **config vrf del <vrf-name>**
 
 This command deletes vrf with name vrf-name.
+
+Before removing a data VRF, the command checks for YANG references to the VRF and the interface entries and addresses it will delete. It lists any references that would remain, such as BGP configuration for that VRF. If the lookup fails, the command makes no changes.
 
 A VRF cannot be deleted while a `DHCPV4_RELAY` entry uses it as `server_vrf`, or uses a loopback interface bound to it as `source_interface`. The error lists the referencing CONFIG_DB paths. Deleting a VRF also removes the IP addresses of the VLANs bound to it, so it fails while such a VLAN has legacy DHCP servers (see `config interface ip remove`).
 

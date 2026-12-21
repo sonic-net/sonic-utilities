@@ -15,6 +15,7 @@ sys.path.insert(0, test_path)
 mock_db_path = os.path.join(test_path, "int_ip_input")
 
 
+@pytest.mark.usefixtures("no_yang_references")
 class TestIntIp(object):
     @pytest.fixture(scope="class", autouse=True)
     def setup_class(cls):

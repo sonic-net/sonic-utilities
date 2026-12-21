@@ -28,7 +28,7 @@ class TestVnet(object):
         time.sleep(0.5)
         db.delete(db_name, key)
 
-    def test_vnet_bind_unbind(self):
+    def test_vnet_bind_unbind(self, no_yang_references):
         from .mock_tables import dbconnector
         jsonfile_config = os.path.join(mock_db_path_vnet, "config_db")
         dbconnector.dedicated_dbs['CONFIG_DB'] = jsonfile_config

@@ -50,7 +50,7 @@ Vrf103  Ethernet4
         assert result.exit_code == 0
         assert result.output == expected_output
 
-    def test_vrf_bind_unbind(self):
+    def test_vrf_bind_unbind(self, no_yang_references):
         from .mock_tables import dbconnector
         jsonfile_config = os.path.join(mock_db_path, "config_db")
         dbconnector.dedicated_dbs['CONFIG_DB'] = jsonfile_config
@@ -212,9 +212,49 @@ Vrf103  Ethernet4
         assert result.exit_code == 0
         assert result.output == expected_output
 
-    def test_vrf_add_del(self):
+    def test_vrf_del_checks_references_before_unbinding(self, empty_config_db):
+        db = empty_config_db.cfgdb
+        db.set_entry("VRF", "Vrf1", {"NULL": "NULL"})
+        db.set_entry("VLAN", "Vlan100", {"vlanid": "100"})
+        db.set_entry("VLAN_INTERFACE", "Vlan100", {"vrf_name": "Vrf1"})
+        db.set_entry("VLAN_INTERFACE", ("Vlan100", "192.0.2.1/24"), {"NULL": "NULL"})
+        db.set_entry("BGP_GLOBALS", "Vrf1", {"local_asn": "65001"})
+        command = config.config.commands["vrf"].commands["del"]
+        obj = {"config_db": db, "namespace": ""}
+        with patch.object(db, "set_entry") as write:
+            result = CliRunner().invoke(command, ["Vrf1"], obj=obj)
+        assert result.exit_code == 2, result.output
+        assert "/BGP_GLOBALS/Vrf1" in result.output
+        assert "/VLAN_INTERFACE/" not in result.output
+        write.assert_not_called()
+
+        db.set_entry("BGP_GLOBALS", "Vrf1", None)
+        result = CliRunner().invoke(command, ["Vrf1"], obj=obj)
+        assert result.exit_code == 0, result.output
+        assert not db.get_keys("VRF")
+        assert not db.get_keys("VLAN_INTERFACE")
+        assert "Vlan100" in db.get_keys("VLAN")
+
+    def test_vrf_del_referenced_subinterface(self, empty_config_db):
+        db = empty_config_db.cfgdb
+        db.set_entry("VRF", "Vrf1", {"NULL": "NULL"})
+        db.set_entry("PORT", "Ethernet0", {"lanes": "0,1,2,3", "speed": "100000"})
+        db.set_entry("VLAN_SUB_INTERFACE", "Ethernet0.10", {"vrf_name": "Vrf1"})
+        db.set_entry("VLAN_SUB_INTERFACE", ("Ethernet0.10", "10.1.1.1/24"), {"NULL": "NULL"})
+        db.set_entry("BGP_GLOBALS", "default", {"local_asn": "65001"})
+        db.set_entry("BGP_NEIGHBOR", ("default", "Ethernet0.10"), {"asn": "65002"})
+        command = config.config.commands["vrf"].commands["del"]
+        with patch.object(db, "set_entry") as write:
+            result = CliRunner().invoke(command, ["Vrf1"], obj={"config_db": db, "namespace": ""})
+        assert result.exit_code == 2, result.output
+        assert "/BGP_NEIGHBOR/default|Ethernet0.10" in result.output
+        assert "/VLAN_SUB_INTERFACE/" not in result.output
+        write.assert_not_called()
+
+    def test_vrf_add_del(self, empty_config_db):
         runner = CliRunner()
-        db = Db()
+        db = empty_config_db
+        db.cfgdb.set_entry("VRF", "Vrf1", {"NULL": "NULL"})
         vrf_obj = {'config_db':db.cfgdb, 'namespace':db.db.namespace}
 
         result = runner.invoke(config.config.commands["vrf"].commands["add"], ["Vrf100"], obj=vrf_obj)
@@ -224,13 +264,14 @@ Vrf103  Ethernet4
         # Add dummy VLAN and DHCP relay config using the VRF
         vlan = "Vlan100"
         server_ip = "192.0.2.1"
-        db.cfgdb.mod_entry("VLAN", vlan, {})
+        db.cfgdb.set_entry("VLAN", vlan, {"vlanid": "100"})
 
         # Enable has_sonic_dhcpv4_relay flag
         db.cfgdb.set_entry("DEVICE_METADATA", "localhost", {"has_sonic_dhcpv4_relay": "True"})
 
         db.cfgdb.set_entry("DHCPV4_RELAY", vlan, {
             "dhcpv4_servers": [server_ip],
+            "source_interface": vlan,
             "server_vrf": "Vrf100",
             "link_selection": "enable",
             "vrf_selection": "enable",
@@ -267,17 +308,19 @@ Vrf103  Ethernet4
         assert ('Vrf200') not in db.cfgdb.get_table('VRF')
         assert "VRF Vrf200 does not exist!" in result.output
 
-    def test_vrf_del_in_use_by_dhcpv4_relay_with_sonic_relay_disabled(self):
+    def test_vrf_del_in_use_by_dhcpv4_relay_with_sonic_relay_disabled(self, empty_config_db):
         runner = CliRunner()
-        db = Db()
+        db = empty_config_db
         vrf_obj = {'config_db': db.cfgdb, 'namespace': db.db.namespace}
 
         result = runner.invoke(config.config.commands["vrf"].commands["add"], ["Vrf100"], obj=vrf_obj)
         assert result.exit_code == 0
 
         db.cfgdb.mod_entry("DEVICE_METADATA", "localhost", {"has_sonic_dhcpv4_relay": "False"})
+        db.cfgdb.set_entry("VLAN", "Vlan1000", {"vlanid": "1000"})
         db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan1000", {
             "dhcpv4_servers": ["192.0.2.1"],
+            "source_interface": "Vlan1000",
             "server_vrf": "Vrf100",
             "link_selection": "enable",
             "vrf_selection": "enable",
@@ -377,10 +420,10 @@ class TestVrfMultiAsic(object):
         assert result.exit_code == 0
         assert 'Vrf100' in db.cfgdb.get_table('VRF')
 
-    def test_vrf_del_multi_asic_with_namespace(self):
+    def test_vrf_del_multi_asic_with_namespace(self, empty_config_db):
         """Del VRF with namespace in context."""
         runner = CliRunner()
-        db = Db()
+        db = empty_config_db
         vrf_obj = {'config_db': db.cfgdb, 'namespace': 'asic0'}
 
         # Add then del (same db, so state is shared)

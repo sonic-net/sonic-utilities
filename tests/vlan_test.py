@@ -911,7 +911,7 @@ class TestVlan(object):
         db.cfgdb.set_entry('VLAN', vlan_name, vlan)
         db.cfgdb.set_entry('DHCP_RELAY', vlan_name, None)
 
-    def test_config_vlan_del_vlan(self, mock_restart_dhcp_relay_service):
+    def test_config_vlan_del_vlan(self, mock_restart_dhcp_relay_service, no_yang_references):
         runner = CliRunner()
         db = Db()
         obj = {'config_db': db.cfgdb}
@@ -1805,7 +1805,7 @@ class TestVlan(object):
         assert result.exit_code != 0
         assert "DHCPv6 relay config for Vlan1001 already exists" in result.output
 
-    def test_config_vlan_del_dhcp_relay_restart(self):
+    def test_config_vlan_del_dhcp_relay_restart(self, no_yang_references):
         runner = CliRunner()
         db = Db()
         obj = {"config_db": db.cfgdb}

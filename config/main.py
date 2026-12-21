@@ -1729,21 +1729,6 @@ def update_sonic_environment():
             if os.path.isfile(tmp_path):
                 os.remove(tmp_path)
 
-def remove_router_interface_ip_address(config_db, interface_name, ipaddress_to_remove):
-    table_name = get_interface_table_name(interface_name)
-    keys = config_db.get_keys(table_name)
-
-    for key in keys:
-        if not isinstance(key, tuple) or len(key) != 2:
-            continue
-
-        iface, ipaddress_string = key
-        if iface != interface_name:
-            continue
-
-        if ipaddress.ip_interface(ipaddress_string) == ipaddress_to_remove:
-            config_db.set_entry(table_name, (interface_name, ipaddress_string), None)
-
 def validate_ipv4_address(ctx, param, ip_addr):
     """Helper function to validate ipv4 address
     """
@@ -6966,7 +6951,6 @@ def remove(ctx, interface_name, ip_addr):
     table_name = get_interface_table_name(interface_name)
     if table_name == "":
         ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan/Loopback]")
-    check_config_removal(ctx, config_db, interface_name, 'interface_ip', ip_address)
     interface_addresses = get_interface_ipaddresses(config_db, interface_name)
     # If we deleting the last IP entry of the interface, check whether a static route present for the RIF
     # before deleting the entry and also the RIF.
@@ -6994,16 +6978,19 @@ def remove(ctx, interface_name, ip_addr):
                         "Cannot remove the last IP entry of interface {}."
                         " A static {} route is still bound to the RIF."
                         .format(interface_name, ip_ver))
+    after_removal = check_config_removal(ctx, config_db, interface_name, 'interface_ip', ip_address)
     if multi_asic.is_multi_asic():
         command = ['sudo', 'ip', 'netns', 'exec', str(ctx.obj['namespace']), 'ip', 'neigh', 'flush', 'dev', str(interface_name), str(ip_address)]
     else:
         command = ['ip', 'neigh', 'flush', 'dev', str(interface_name), str(ip_address)]
     clicommon.run_command(command)
-    remove_router_interface_ip_address(config_db, interface_name, ip_address)
-    interface_addresses = get_interface_ipaddresses(config_db, interface_name)
-    if len(interface_addresses) == 0 and is_interface_bind_to_vrf(config_db, interface_name) is False and get_intf_ipv6_link_local_mode(ctx, interface_name, table_name) != "enable":
-        if table_name != "VLAN_SUB_INTERFACE":
-            config_db.set_entry(table_name, interface_name, None)
+    parent = (table_name, interface_name)
+    _delete_interface_rows(config_db, after_removal - {parent})
+    # Retain the interface if an address or binding appeared since the check.
+    if (parent in after_removal and not get_interface_ipaddresses(config_db, interface_name) and
+            not is_interface_bind_to_vrf(config_db, interface_name) and
+            get_intf_ipv6_link_local_mode(ctx, interface_name, table_name) != "enable"):
+        config_db.set_entry(table_name, interface_name, None)
 
 #
 # 'loopback-action' subcommand
@@ -7739,11 +7726,8 @@ def bind(ctx, interface_name, vrf_name):
             if (config_db.get_entry(table_name, interface_name).get('vrf_name') == vrf_name):
                 return
 
-    check_config_removal(ctx, config_db, interface_name, 'interface_vrf_bind')
-    # Clean ip addresses if interface configured
-    interface_addresses = get_interface_ipaddresses(config_db, interface_name)
-    for ip_address in interface_addresses:
-        remove_router_interface_ip_address(config_db, interface_name, ip_address)
+    after_removal = check_config_removal(ctx, config_db, interface_name, 'interface_vrf_bind')
+    _delete_interface_rows(config_db, after_removal)
     if table_name == "VLAN_SUB_INTERFACE":
         subintf_entry = config_db.get_entry(table_name, interface_name)
         if (isVnet):
@@ -7802,7 +7786,7 @@ def unbind(ctx, interface_name):
 
     if is_interface_bind_to_vrf(config_db, interface_name) is False:
         return
-    check_config_removal(ctx, config_db, interface_name, 'interface_vrf_unbind')
+    after_removal = check_config_removal(ctx, config_db, interface_name, 'interface_vrf_unbind')
     if table_name == "VLAN_SUB_INTERFACE":
         subintf_entry = config_db.get_entry(table_name, interface_name)
         if 'vrf_name' in subintf_entry:
@@ -7810,9 +7794,7 @@ def unbind(ctx, interface_name):
         elif 'vnet_name' in subintf_entry:
             subintf_entry.pop('vnet_name')
 
-    interface_ipaddresses = get_interface_ipaddresses(config_db, interface_name)
-    for ipaddress in interface_ipaddresses:
-        remove_router_interface_ip_address(config_db, interface_name, ipaddress)
+    _delete_interface_rows(config_db, after_removal)
     if table_name == "VLAN_SUB_INTERFACE":
         # First delete subinterface, once subinterface deletion successful,
         # recreate same with same config on default vrf
@@ -7832,8 +7814,6 @@ def unbind(ctx, interface_name):
             time.sleep(0.01)
         state_db.close(state_db.STATE_DB)
         config_db.set_entry(table_name, interface_name, subintf_entry)
-    else:
-        config_db.set_entry(table_name, interface_name, None)
 
     click.echo("Interface {} IP disabled and address(es) removed due to unbinding VRF.".format(interface_name))
 #
@@ -8874,13 +8854,13 @@ def del_vrf(ctx, vrf_name):
         syslog_vrf = syslog_data.get("vrf")
         if syslog_vrf == syslog_vrf_dev:
             ctx.fail("Failed to remove VRF device: {} is in use by SYSLOG_SERVER|{}".format(syslog_vrf, syslog_entry))
-    after_removal = check_config_removal(ctx, config_db, vrf_name, 'VRF')
 
     if not is_vrf_exists(config_db, vrf_name):
         ctx.fail("VRF {} does not exist!".format(vrf_name))
     elif is_mgmt:
         vrf_delete_management_vrf(config_db)
     else:
+        after_removal = check_config_removal(ctx, config_db, vrf_name, 'VRF')
         _delete_interface_rows(config_db, after_removal)
         try:
             config_db.set_entry('VRF', vrf_name, None)

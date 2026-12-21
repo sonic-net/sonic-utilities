@@ -346,6 +346,13 @@ def empty_config_db(monkeypatch):
     return Db()
 
 
+@pytest.fixture
+def no_yang_references():
+    """Isolate CLI tests using partial, non-loadable CONFIG_DB fixtures from GCU's full-tree lookup."""
+    with mock.patch("config.removal.PathAddressing.find_ref_paths", return_value=[]):
+        yield
+
+
 def set_mock_apis():
     import config.main as config
     cwd = os.path.dirname(os.path.realpath(__file__))
