@@ -14,6 +14,7 @@ scripts_path = os.path.join(modules_path, "scripts")
 fdbshow_input_path = os.path.join(test_path, "fdbshow_input")
 
 nbrshow = load_module_from_source('nbrshow', os.path.join(scripts_path, 'nbrshow'))
+fdbshow = load_module_from_source('fdbshow', os.path.join(scripts_path, 'fdbshow'))
 
 arp_n_output = """\
 Address                  HWtype  HWaddress           Flags Mask            Iface
@@ -131,3 +132,44 @@ class TestBulkHgetall(object):
         db = mock.MagicMock()
         assert general.bulk_hgetall(db, 'ASIC_DB', [], use_unix_socket=True) == []
         db.get_redis_client.assert_not_called()
+
+
+class TestRedisTransportSelection(object):
+    """
+    FdbShow and NbrBase connect SonicV2Connector over the Unix socket for a named
+    namespace, or when cli_uses_unix_socket() says so, and must hand that same choice
+    to the bulk reads. They open their own redis-py connection, which has to use the
+    same transport (with Redis enforcement TCP is disabled, so TCP would be refused).
+    """
+    MAC = "00:11:22:33:44:55"
+    FDB_KEY = 'ASIC_STATE:SAI_OBJECT_TYPE_FDB_ENTRY:{"mac":"%s","vlan":"2"}' % MAC
+
+    @pytest.mark.parametrize("script", ["fdbshow", "nbrshow"])
+    @pytest.mark.parametrize("namespace,transport,use_unix_socket", [
+        (None, "unix", True),
+        (None, "tcp", False),
+        ("asic0", "tcp", True),
+    ])
+    def test_transport_is_passed_to_bulk_reads(self, monkeypatch, script, namespace, transport, use_unix_socket):
+        module = {"fdbshow": fdbshow, "nbrshow": nbrshow}[script]
+        monkeypatch.setenv("SONIC_REDIS_TRANSPORT", transport)
+        db = mock.MagicMock()
+        db.keys.return_value = [self.FDB_KEY]
+
+        with mock.patch.object(module, 'SonicV2Connector', return_value=db) as connector_cls, \
+                mock.patch.object(module, 'SonicDBConfig'), \
+                mock.patch.object(module.multi_asic, 'is_multi_asic', return_value=True), \
+                mock.patch.object(module.port_util, 'get_interface_oid_map', return_value=({}, {})), \
+                mock.patch.object(module.port_util, 'get_bridge_port_map', return_value={'1': '2'}), \
+                mock.patch.object(module, 'bulk_hgetall', return_value=[{}]) as bulk_hgetall, \
+                mock.patch.object(module, 'get_vlan_id_map_from_bvids', return_value={}) as vlan_id_map:
+            if script == "fdbshow":
+                module.FdbShow(namespace)
+            else:
+                module.NbrBase(['neigh'], namespace).fetch_fdb_data({(2, self.MAC)})
+
+        connector_cls.assert_called_once_with(use_unix_socket_path=use_unix_socket, namespace=namespace)
+        # Each helper is reached, and every call is given the transport the connector used
+        for helper in (bulk_hgetall, vlan_id_map):
+            assert helper.call_args_list
+            assert all(call.kwargs['use_unix_socket'] is use_unix_socket for call in helper.call_args_list)
