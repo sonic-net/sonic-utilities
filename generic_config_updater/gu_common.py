@@ -213,8 +213,11 @@ class ConfigWrapper:
                 raise GenericConfigUpdaterError("Attempting to call invalid method {} in module {}. Module must be generic_config_updater.field_operation_validators, and method must be a defined validator".format(method_name, module_name))
             module = importlib.import_module(module_name, package=None)
             method_to_call = getattr(module, method_name)
-            # A validator that declares target_config gets the simulated post-patch config, so it
-            # can check a value against fields the same patch changes (e.g. a port's new speed).
+            # Validator calling convention: every validator is called as
+            # validator(scope, jsonpatch_element). One that also needs the simulated post-patch
+            # config, to check a value against fields the same patch changes (e.g. a port's new
+            # speed), opts in by declaring a parameter named exactly "target_config"; it is then
+            # passed by keyword. A validator without that parameter name gets the two-argument call.
             if "target_config" in inspect.signature(method_to_call).parameters:
                 return method_to_call(self.scope, jsonpatch_element, target_config=target_config)
             return method_to_call(self.scope, jsonpatch_element)

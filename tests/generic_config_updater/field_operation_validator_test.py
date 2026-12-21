@@ -1048,43 +1048,42 @@ class TestCableLengthConfigUpdateValidator:
             patch_element = {"path": "/CABLE_LENGTH/AZURE/Ethernet4", "op": "replace", "value": "150m"}
             assert self._validate(patch_element) is True
 
-    def test_multi_asic_scope_uses_the_asic_subdirectory(self, tmp_path):
-        """On a multi-ASIC SKU the lookup file sits in <hwsku>/<namespace>/; a file at
-        the HWSKU root is only the fallback"""
-        asic_dir = tmp_path / "asic1"
-        asic_dir.mkdir()
-        (asic_dir / "pg_profile_lookup.ini").write_text("400000 30m 0 0 1 -6 1\n")
-        (tmp_path / "pg_profile_lookup.ini").write_text(PG_PROFILE_LOOKUP_INI)
+    def test_multi_asic_scope_uses_the_numbered_asic_directory(self, tmp_path):
+        """On a multi-ASIC SKU each ASIC's lookup file sits in <hwsku>/<asic id>/, the
+        directory mounted into that namespace's containers"""
+        for asic_id, rows in (("0", "400000 30m 0 0 1 -6 1\n400000 100m 0 0 1 -6 1\n"),
+                              ("1", "400000 30m 0 0 1 -6 1\n")):
+            (tmp_path / asic_id).mkdir()
+            (tmp_path / asic_id / "pg_profile_lookup.ini").write_text(rows)
         with patch("sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs",
                    return_value=(str(tmp_path), str(tmp_path))):
             patch_element = {"path": "/CABLE_LENGTH/AZURE/Ethernet4", "op": "replace", "value": "100m"}
-            # 100m is in the root file but not in asic1's
+            # 100m is listed for asic0 but not for asic1
+            assert fov.cable_length_config_update_validator("asic0", patch_element, self.TARGET_CONFIG) is True
             assert fov.cable_length_config_update_validator("asic1", patch_element, self.TARGET_CONFIG) is False
-            assert fov.cable_length_config_update_validator("localhost", patch_element, self.TARGET_CONFIG) is True
-            # asic0 has no subdirectory: the root file applies
+
+    def test_asic_scope_does_not_fall_back_to_the_hwsku_root(self, tmp_path):
+        """buffermgrd in asicN only sees <hwsku>/<N>/, so a file at the HWSKU root says
+        nothing about that ASIC: with no per-ASIC file there is nothing to check"""
+        (tmp_path / "pg_profile_lookup.ini").write_text(PG_PROFILE_LOOKUP_INI)
+        with patch("sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs",
+                   return_value=(str(tmp_path), str(tmp_path))):
+            patch_element = {"path": "/CABLE_LENGTH/AZURE/Ethernet4", "op": "replace", "value": "150m"}
+            assert fov.cable_length_config_update_validator("localhost", patch_element, self.TARGET_CONFIG) is False
             assert fov.cable_length_config_update_validator("asic0", patch_element, self.TARGET_CONFIG) is True
 
-    def test_unresolvable_hwsku_dir_is_permissive(self):
+    def test_unresolvable_hwsku_dir_is_an_error(self):
+        """A failure to resolve the HWSKU directory must not switch the check off"""
         with patch("sonic_py_common.device_info.get_paths_to_platform_and_hwsku_dirs",
-                   side_effect=RuntimeError("no platform")):
+                   side_effect=OSError("Failed to locate platform directory")):
             patch_element = {"path": "/CABLE_LENGTH/AZURE/Ethernet4", "op": "replace", "value": "150m"}
-            assert self._validate(patch_element) is True
+            with pytest.raises(OSError):
+                self._validate(patch_element)
 
     def test_port_without_speed_is_permissive(self, hwsku_dir):
         target_config = {"DEVICE_METADATA": {"localhost": {"buffer_model": "traditional"}}, "PORT": {}}
         patch_element = {"path": "/CABLE_LENGTH/AZURE/Ethernet4", "op": "replace", "value": "150m"}
         assert self._validate(patch_element, target_config) is True
-
-    def test_without_target_config_reads_config_db(self, hwsku_dir):
-        def config_db(scope, table, key, field):
-            return {("DEVICE_METADATA", "localhost", "buffer_model"): "traditional",
-                    ("PORT", "Ethernet4", "speed"): "400000"}.get((table, key, field))
-        with patch("generic_config_updater.field_operation_validators.read_configdb_field",
-                   side_effect=config_db):
-            patch_element = {"path": "/CABLE_LENGTH/AZURE/Ethernet4", "op": "replace", "value": "150m"}
-            assert fov.cable_length_config_update_validator("localhost", patch_element) is False
-            patch_element["value"] = "100m"
-            assert fov.cable_length_config_update_validator("localhost", patch_element) is True
 
     def test_validate_field_operation_passes_target_config(self, hwsku_dir):
         """End to end through ConfigWrapper: the CABLE_LENGTH entry in the validators config
@@ -1137,11 +1136,10 @@ class TestPortSpeedPgProfileCheck:
         assert self._validate(patch_element, self._target_config("30m")) is True
 
     def test_cable_length_changed_by_the_same_patch_is_used(self, hwsku_dir):
-        """The target config carries the post-patch length (30m), not CONFIG_DB's"""
-        with patch("generic_config_updater.field_operation_validators.read_configdb_field",
-                   side_effect=AssertionError("CONFIG_DB must not be read when a target config is given")):
-            patch_element = {"path": "/PORT/Ethernet4/speed", "op": "replace", "value": "800000"}
-            assert self._validate(patch_element, self._target_config("30m")) is True
+        """The target config carries the post-patch length: a patch that moves the port to
+        800G and its cable from 100m to 30m is judged on (800G, 30m)"""
+        patch_element = {"path": "/PORT/Ethernet4/speed", "op": "replace", "value": "800000"}
+        assert self._validate(patch_element, self._target_config("30m")) is True
 
     def test_object_level_port_patch_is_checked(self, hwsku_dir):
         patch_element = {"path": "/PORT/Ethernet4", "op": "add", "value": {"speed": "800000", "admin_status": "up"}}
@@ -1169,17 +1167,22 @@ class TestPortSpeedPgProfileCheck:
             patch_element = {"path": "/PORT/Ethernet4/speed", "op": "replace", "value": "800000"}
             assert self._validate(patch_element, self._target_config("100m")) is True
 
-    def test_without_target_config_reads_config_db(self, hwsku_dir):
-        with (
-            patch("generic_config_updater.field_operation_validators.read_configdb_field",
-                  return_value="traditional"),
-            patch("generic_config_updater.field_operation_validators._port_cable_length",
-                  return_value="100m")
-        ):
+    def test_without_target_config_the_pg_check_is_skipped(self, hwsku_dir):
+        """Only a direct two-argument call lacks the target config; with no cable length
+        to compare against, the speed is judged on StateDB alone"""
+        patch_element = {"path": "/PORT/Ethernet4/speed", "op": "replace", "value": "800000"}
+        assert fov.port_config_update_validator("localhost", patch_element) is True
+
+    def test_chassis_speed_is_checked_against_the_lookup(self, hwsku_dir):
+        """A chassis skips the StateDB supported_speeds check, not the lookup one"""
+        with patch("sonic_py_common.device_info.is_chassis", return_value=True):
             patch_element = {"path": "/PORT/Ethernet4/speed", "op": "replace", "value": "800000"}
-            assert fov.port_config_update_validator("localhost", patch_element) is False
-            patch_element["value"] = "400000"
-            assert fov.port_config_update_validator("localhost", patch_element) is True
+            assert self._validate(patch_element, self._target_config("100m")) is False
+            assert self._validate(patch_element, self._target_config("30m")) is True
+            # 100G is not in the mocked supported_speeds and has no lookup rows; with a 0m
+            # cable there is nothing to look up and the chassis exemption applies
+            patch_element["value"] = "100000"
+            assert self._validate(patch_element, self._target_config("0m")) is True
 
     def test_validate_field_operation_passes_target_config(self, hwsku_dir):
         """End to end through ConfigWrapper: the PORT validator now receives the target config"""
