@@ -3902,7 +3902,7 @@ class TestConfigLoopback(object):
             result = CliRunner().invoke(command, ["Loopback1"], obj={"db": db})
         assert result.exit_code == 2, result.output
         assert "failed to check YANG references" in result.output
-        assert "Remove these references first:\n/DHCPV4_RELAY/Vlan100/source_interface\n" in result.output
+        assert "Remove these references first:" not in result.output
         write.assert_not_called()
 
     def test_del_loopback_with_dhcpv4_relay_entry(self, empty_config_db):

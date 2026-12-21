@@ -243,7 +243,7 @@ class TestStp(object):
         assert result.exit_code != 0
         assert "MST is already configured" in result.output
 
-    def test_add_vlan_enable_pvst(self):
+    def test_add_vlan_enable_pvst(self, no_yang_references):
         runner = CliRunner()
         db = Db()
 

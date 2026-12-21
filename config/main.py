@@ -3176,10 +3176,10 @@ def remove_portchannel(ctx, portchannel_name):
             ctx.fail("{} is invalid!, name should have prefix '{}' and suffix '{}'"
                      .format(portchannel_name, CFG_PORTCHANNEL_PREFIX, CFG_PORTCHANNEL_NO))
 
-        # Don't proceed if the port channel does not exist
-        if is_portchannel_present_in_db(db, portchannel_name) is False:
-            ctx.fail("{} is not present.".format(portchannel_name))
+    if not is_portchannel_present_in_db(db, portchannel_name):
+        ctx.fail("{} is not present.".format(portchannel_name))
 
+    if ADHOC_VALIDATION:
         # Dont let to remove port channel if vlan membership exists
         for k,v in db.get_table('VLAN_MEMBER'): # TODO: MISSING CONSTRAINT IN YANG MODEL
             if v == portchannel_name:
@@ -3189,8 +3189,7 @@ def remove_portchannel(ctx, portchannel_name):
             ctx.fail("Portchannel {} contains members. Remove members before deleting Portchannel!"
                      .format(portchannel_name))
 
-        # Dont proceed if the port channel is used in dhcp_relay
-        check_config_removal(ctx, db, portchannel_name, 'PORTCHANNEL')
+    check_config_removal(ctx, db, portchannel_name, 'PORTCHANNEL')
 
     try:
         db.set_entry('PORTCHANNEL', portchannel_name, None)

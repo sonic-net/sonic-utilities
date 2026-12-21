@@ -19,7 +19,13 @@ VNET_ROUTE_TABLES = ('VNET_ROUTE_TUNNEL', 'VNET_ROUTE')
 def _get_after_removal(config, name, operation, ip_to_remove=None):
     """Return disappearing (table, key) pairs and interfaces whose addresses are all cleared."""
     cleared_interfaces = set()
-    if operation in ('VLAN', 'PORTCHANNEL'):
+    if operation == 'VLAN':
+        vlans = {name} if isinstance(name, str) else set(name)
+        rows = {('VLAN', vlan) for vlan in vlans}
+        for table in ('STP_VLAN', 'STP_VLAN_PORT'):
+            rows.update((table, key) for key in config.get(table, {}) if key.partition('|')[0] in vlans)
+        return rows, cleared_interfaces
+    if operation == 'PORTCHANNEL':
         return {(operation, name)}, cleared_interfaces
 
     if operation in ('VRF', 'VNET'):
@@ -70,27 +76,21 @@ def check_removal_dependencies(config, after_removal, scope):
 
 
 def check_config_removal(ctx, db, name, operation, ip_to_remove=None):
-    """Return the checked rows, or report all blockers before the first write."""
+    """Check a removal before the first write. VLAN deletion can pass a list of names."""
     config = db.get_config()
     sonic_cfggen.FormatConverter.to_serialized(config)
     after_removal, cleared_interfaces = _get_after_removal(config, name, operation, ip_to_remove)
 
     problems = dhcp_relay_util.check_dhcp_relay_dependencies(config, after_removal, cleared_interfaces)
-    if operation not in ('VLAN', 'PORTCHANNEL'):
-        # Bind and unbind pass the raw connector, not a ValidatedConfigDBConnector.
-        scope = getattr(db, 'namespace', None) or multi_asic.DEFAULT_NAMESPACE
-        try:
-            refs = check_removal_dependencies(config, after_removal, scope)
-        except (sonic_yang.SonicYangException, KeyError, ValueError) as err:
-            # An incomplete relay entry can itself prevent YANG loading. Still list its path.
-            problems.append(f"Cannot remove {name}: failed to check YANG references: {err}")
-            refs = dhcp_relay_util.get_relay_references(config, after_removal)
+    scope = getattr(db, 'namespace', None) or multi_asic.DEFAULT_NAMESPACE
+    label = ', '.join(name) if isinstance(name, list) else name
+    try:
+        refs = check_removal_dependencies(config, after_removal, scope)
+    except (sonic_yang.SonicYangException, KeyError, ValueError) as err:
+        problems.append(f"Cannot remove {label}: failed to check YANG references: {err}")
     else:
-        # Commands not yet using full YANG discovery retain their existing relay checks.
-        refs = dhcp_relay_util.get_relay_references(config, after_removal)
-
-    if refs:
-        problems.append(f"Cannot remove {name}. Remove these references first:\n" + "\n".join(refs))
+        if refs:
+            problems.append(f"Cannot remove {label}. Remove these references first:\n" + "\n".join(refs))
     if problems:
         ctx.fail("\n".join(problems))
     return after_removal

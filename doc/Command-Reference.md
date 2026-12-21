@@ -11850,6 +11850,8 @@ Command takes two optional arguements given below.
 
 A port channel can be deleted only if it does not have any members or the members are already deleted. When a user tries to delete a port channel and the port channel still has one or more members that exist, the deletion of port channel is blocked. A port channel also cannot be deleted while a `DHCPV4_RELAY` entry uses it as `source_interface`; the error lists the referencing CONFIG_DB paths.
 
+Remove other YANG references, such as an NTP source interface or a PortChannel interface entry, before deleting the PortChannel. The command lists blocking paths and makes no changes if it cannot check references.
+
 - Usage:
   ```
   config portchannel (add | del) <portchannel_name> [--min-links <num_min_links>] [--fallback (true | false)  [--fast-rate (true | false)]
@@ -15051,8 +15053,10 @@ This command is used to add or delete the vlan.
   admin@sonic:~$ sudo config vlan add 100
   ```
 
-A VLAN cannot be deleted while it has IP addresses, members or VXLAN mappings, while it has DHCP relay configuration in the `DHCPV4_RELAY` or `DHCP_RELAY` table, or while a `DHCPV4_RELAY` entry uses it as `source_interface`. Remove those first; the DHCP relay errors list the referencing CONFIG_DB paths, including entries without servers. Legacy DHCP servers in the `VLAN` entry are deleted with the VLAN. The `--no_restart_dhcp_relay` option no longer has any effect: `config vlan del` used to delete the VLAN's `DHCP_RELAY` entry and restart the DHCP relay service, and now refuses instead, the same as for `DHCPV4_RELAY`.
+A VLAN cannot be deleted while it has IP addresses, members or VXLAN mappings, while it has DHCP relay configuration in the `DHCPV4_RELAY` or `DHCP_RELAY` table, or while a `DHCPV4_RELAY` entry uses it as `source_interface`. Remove those first; the DHCP relay errors list the referencing CONFIG_DB paths. If a malformed relay entry prevents YANG loading, the command reports the lookup failure instead. Legacy DHCP servers in the `VLAN` entry are deleted with the VLAN. The `--no_restart_dhcp_relay` option no longer has any effect: `config vlan del` used to delete the VLAN's `DHCP_RELAY` entry and restart the DHCP relay service, and now refuses instead, the same as for `DHCPV4_RELAY`.
 
+
+`config vlan del` checks for other YANG references, such as route maps, before deleting a VLAN. With `--multiple`, a blocker or lookup failure prevents deletion of every VLAN in the selection. The command still removes the selected VLANs' spanning tree configuration.
 
 **config vlan add/del -m**
 This command is used to add or delete multiple vlans via single command.

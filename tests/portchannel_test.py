@@ -84,18 +84,45 @@ class TestPortChannel(object):
         assert result.exit_code != 0
         assert "Error: PortChan005 is invalid!, name should have prefix 'PortChannel' and suffix '<0-9999>'" in result.output
 
-    def test_delete_portchannel_in_use_by_dhcpv4_relay(self):
+    @pytest.mark.parametrize("adhoc", [True, False])
+    def test_portchannel_del_checks_references(self, empty_config_db, adhoc):
+        db = empty_config_db.cfgdb
+        for port in ("PortChannel1", "PortChannel10"):
+            db.set_entry("PORTCHANNEL", port, {"admin_status": "up"})
+        db.set_entry("NTP", "global", {"src_intf": ["PortChannel10", "PortChannel1"]})
+        db.set_entry("PORTCHANNEL_INTERFACE", "PortChannel1", {"NULL": "NULL"})
+        command = config.config.commands["portchannel"].commands["del"]
+        runner = CliRunner()
+        with patch.object(config, "ADHOC_VALIDATION", adhoc), patch.object(db, "set_entry") as write:
+            result = runner.invoke(command, ["PortChannel1"], obj={"db": db})
+        assert result.exit_code == 2, result.output
+        assert "/NTP/global/src_intf/1" in result.output
+        assert "/PORTCHANNEL_INTERFACE/PortChannel1" in result.output
+        write.assert_not_called()
+
+        db.set_entry("NTP", "global", {"src_intf": ["PortChannel10"]})
+        db.set_entry("PORTCHANNEL_INTERFACE", "PortChannel1", None)
+        with patch.object(config, "ADHOC_VALIDATION", adhoc):
+            result = runner.invoke(command, ["PortChannel1"], obj={"db": db})
+        assert result.exit_code == 0, result.output
+        assert set(db.get_keys("PORTCHANNEL")) == {"PortChannel10"}
+
+    def test_delete_portchannel_in_use_by_dhcpv4_relay(self, empty_config_db):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
-        db = Db()
+        db = empty_config_db
         obj = {'db': db.cfgdb}
 
         result = runner.invoke(config.config.commands["portchannel"].commands["add"], ["PortChannel10"], obj=obj)
+        assert result.exit_code == 0, result.output
 
         # Enable has_sonic_dhcpv4_relay flag
         db.cfgdb.set_entry("DEVICE_METADATA", "localhost", {"has_sonic_dhcpv4_relay": "True"})
 
-        db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan100", {"source_interface": "PortChannel10"})
+        db.cfgdb.set_entry("VLAN", "Vlan100", {"vlanid": "100"})
+        db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan100", {
+            "source_interface": "PortChannel10", "dhcpv4_servers": ["192.0.2.1"]
+        })
 
         result = runner.invoke(config.config.commands["portchannel"].commands["del"], ["PortChannel10"], obj=obj)
         print(result.exit_code)
