@@ -59,6 +59,7 @@ reboot_all_dpus "$(get_num_dpus)"
 exit $?
 '''
 
+
 class RebootRegression(unittest.TestCase):
     def case(self, oper="Offline,Offline", admin="down,down",
              raw="Offline,Offline", dhcp="MISSING", exists="0",
@@ -134,6 +135,7 @@ class RebootRegression(unittest.TestCase):
 
     def test_cli_error(self):
         self.case(oper="CLI_ERROR,Offline", rc=1)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
