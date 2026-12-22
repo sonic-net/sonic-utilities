@@ -9,6 +9,8 @@ declare -r EXIT_DPU_DOWN=2
 # DPUs authorized for this whole-SmartSwitch reboot by disk preflight.
 PREFLIGHTED_DPU_TARGETS=()
 PREFLIGHT_COMPLETED=no
+ALL_DPUS_ADMIN_DOWN_AND_INACTIVE=no
+DPU_ADMIN_STATUS=
 
 # Function to print debug message
 function log_message() {
@@ -233,20 +235,40 @@ function check_dpu_online()
 
     # Check if the DPU operation status is online before rebooting
     local oper_status
+    local status_fields
+    local reported_oper_status
     local status_output
     local module_name
+    DPU_ADMIN_STATUS=
     module_name=$(echo "$DPU_NAME" | tr '[:lower:]' '[:upper:]')
     if ! status_output=$(show chassis modules status "$module_name"); then
         log_message "ERROR: Failed to retrieve DPU status for ${DPU_NAME}."
         return ${EXIT_ERROR}
     fi
-    oper_status=$(echo "$status_output" | awk -F '[[:space:]][[:space:]]+' -v name="$module_name" '
-        { sub(/^[[:space:]]+/, ""); if ($1 == name) print $4 }
-    ')
+    if ! status_fields=$(echo "$status_output" | awk -F '[[:space:]][[:space:]]+' -v name="$module_name" '
+        { sub(/^[[:space:]]+/, ""); if ($1 == name) { print $4 "|" $5; count++ } }
+        END { if (count != 1) exit 1 }
+    '); then
+        log_message "ERROR: Failed to parse DPU status for ${DPU_NAME}."
+        return ${EXIT_ERROR}
+    fi
+    IFS='|' read -r oper_status DPU_ADMIN_STATUS <<< "$status_fields"
     log_message "INFO: DPU ${DPU_NAME} is in '$oper_status' state before reboot."
     case "$oper_status" in
         Online) return ${EXIT_SUCCESS} ;;
         Offline) return ${EXIT_DPU_DOWN} ;;
+        Empty)
+            # The CLI also defaults to Empty if oper_status is missing.
+            # Only an explicitly reported Empty slot which is admin down
+            # is safe to skip; incomplete status must still fail closed.
+            if [[ "$DPU_ADMIN_STATUS" == "down" ]] &&
+               reported_oper_status=$(sonic-db-cli STATE_DB HGET "CHASSIS_MODULE_TABLE|$module_name" oper_status) &&
+               [[ "$reported_oper_status" == "Empty" ]]; then
+                return ${EXIT_DPU_DOWN}
+            fi
+            log_message "ERROR: Unable to verify inactive Empty DPU ${DPU_NAME}"
+            return ${EXIT_ERROR}
+            ;;
         *)
             log_message "ERROR: Unknown DPU status for ${DPU_NAME}: '$oper_status'"
             return ${EXIT_ERROR}
@@ -262,15 +284,23 @@ function preflight_all_dpus()
 
     PREFLIGHTED_DPU_TARGETS=()
     PREFLIGHT_COMPLETED=no
+    ALL_DPUS_ADMIN_DOWN_AND_INACTIVE=no
 
-    if [[ -z "$NUM_DPU" ]]; then
+    if [[ ! "$NUM_DPU" =~ ^(0|[1-9][0-9]*)$ ]]; then
         log_message "ERROR: Failed to retrieve number of DPUs or no DPUs found"
         return ${EXIT_ERROR}
     fi
 
+    if [[ "$NUM_DPU" != "0" ]]; then
+        ALL_DPUS_ADMIN_DOWN_AND_INACTIVE=yes
+    fi
     for (( dpu_index=0; dpu_index<NUM_DPU; dpu_index++ )); do
+        DPU_ADMIN_STATUS=
         check_dpu_online "dpu$dpu_index"
         dpu_status=$?
+        if [[ $dpu_status -ne $EXIT_DPU_DOWN || "$DPU_ADMIN_STATUS" != "down" ]]; then
+            ALL_DPUS_ADMIN_DOWN_AND_INACTIVE=no
+        fi
         if [[ $dpu_status -eq $EXIT_DPU_DOWN ]]; then
             continue
         elif [[ $dpu_status -ne $EXIT_SUCCESS ]]; then
@@ -288,8 +318,30 @@ function preflight_all_dpus()
 
 function prepare_smartswitch_reboot()
 {
+    local dhcp_entry_exists
     MIDPLANE_DHCP_CHANGE_ATTEMPTED=no
     preflight_all_dpus "$(get_num_dpus)" || return ${EXIT_ERROR}
+
+    # Dark mode has no active/admin-up DPUs and may have no DHCP pool.
+    # A successful EXISTS=0 is distinct from an inaccessible or malformed DB.
+    # Do not skip a configured pool, even in dark mode.
+    if [[ "$ALL_DPUS_ADMIN_DOWN_AND_INACTIVE" == "yes" ]]; then
+        if ! dhcp_entry_exists=$(sonic-db-cli CONFIG_DB EXISTS "DHCP_SERVER_IPV4|bridge-midplane"); then
+            log_message "ERROR: Reboot aborted: failed to check midplane DHCP entry"
+            return ${EXIT_ERROR}
+        fi
+        case "$dhcp_entry_exists" in
+            0)
+                log_message "INFO: Dark mode: no midplane DHCP entry; skipping DHCP gate"
+                return ${EXIT_SUCCESS}
+                ;;
+            1) ;;
+            *)
+                log_message "ERROR: Reboot aborted: unexpected midplane DHCP EXISTS result"
+                return ${EXIT_ERROR}
+                ;;
+        esac
+    fi
     MIDPLANE_DHCP_STATE=$(sonic-db-cli CONFIG_DB HGET "DHCP_SERVER_IPV4|bridge-midplane" "state")
     if [ $? -ne 0 ] || [[ "$MIDPLANE_DHCP_STATE" != "enabled" && "$MIDPLANE_DHCP_STATE" != "disabled" ]]; then
         log_message "ERROR: Reboot aborted: failed to retrieve midplane DHCP state"
