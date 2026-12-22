@@ -1,5 +1,6 @@
 import json
 import copy
+import shlex
 from pathlib import Path
 import pytest
 from unittest import mock
@@ -272,3 +273,75 @@ def test_general_migration_does_not_propagate_relay_only_failure(monkeypatch):
         assert migrator.migrate() is None
     saved.assert_not_called()
     assert connector.return_value.hmset.call_args.args[2]["state"] == "failed"
+
+
+@pytest.mark.parametrize("save_mode", ["single", "separate", "combined"])
+@pytest.mark.parametrize("scenario", ["legacy", "no_selector", "both_isc", "native", "mixed"])
+@pytest.mark.parametrize("native_only", [True, False], ids=["native_only", "isc_capable"])
+def test_save_preserves_relay_configuration(tmp_path, monkeypatch, save_mode, scenario, native_only):
+    # Boot conversion may have failed before changing the legacy ConfigDB rows.
+    namespaces = [config.DEFAULT_NAMESPACE]
+    if save_mode != "single":
+        namespaces += ["asic0", "asic1"]
+    monkeypatch.setattr(migration, "native_only", lambda: native_only)
+    monkeypatch.setattr(config.multi_asic, "get_num_asics", lambda: len(namespaces) - 1 if len(namespaces) > 1 else 1)
+    monkeypatch.setattr(config.multi_asic, "is_multi_asic", lambda: len(namespaces) > 1)
+    original, expected = {}, {}
+    for index, namespace in enumerate(namespaces, 1):
+        ipv4 = "192.0.2.{}".format(index)
+        ipv6 = "2001:db8::{}".format(index)
+        row = {"DEVICE_METADATA": {"localhost": {"hostname": namespace or "host"}},
+               "VLAN": {"Vlan1000": {"vlanid": "1000", "dhcp_servers": [ipv4]}}}
+        if scenario != "no_selector":
+            row["DEVICE_METADATA"]["localhost"][migration.SELECTOR] = "True" if scenario == "native" else "False"
+        if scenario in ("both_isc", "native"):
+            row["DHCPV4_RELAY"] = {"Vlan1000": {
+                "dhcpv4_servers": ["198.51.100.{}".format(index)],
+                "agent_relay_mode": "replace", "max_hop_count": "7"}}
+        if scenario == "mixed":
+            row["VLAN"]["Vlan1000"]["dhcp_servers"].append(ipv6)
+        original[namespace] = row
+        saved = copy.deepcopy(row)
+        if native_only:
+            saved["DEVICE_METADATA"]["localhost"][migration.SELECTOR] = "True"
+            if scenario == "mixed":
+                saved["VLAN"]["Vlan1000"]["dhcp_servers"] = [ipv6]
+            else:
+                saved["VLAN"]["Vlan1000"].pop("dhcp_servers")
+            if scenario != "native":
+                saved["DHCPV4_RELAY"] = {"Vlan1000": {
+                    "dhcpv4_servers": [ipv4], "agent_relay_mode": "discard", "max_hop_count": "10"}}
+        expected[namespace] = saved
+
+    def export_config(command, **kwargs):
+        # Fake only sonic-cfggen's DB export; keep the actual save CLI and files.
+        args = shlex.split(command)
+        namespace = args[args.index("-n") + 1] if "-n" in args else config.DEFAULT_NAMESPACE
+        Path(args[-1]).write_text(json.dumps(sources[namespace]))
+
+    monkeypatch.setattr(config.clicommon, "run_command", export_config)
+    db = config.Db.__new__(config.Db)
+    db.cfgdb_clients = {}
+    for namespace in namespaces:
+        client = mock.Mock()
+        client.get_config.side_effect = lambda ns=namespace: copy.deepcopy(sources[ns])
+        db.cfgdb_clients[namespace] = client
+    paths = {namespace: tmp_path / "config_{}.json".format(index)
+             for index, namespace in enumerate(namespaces)}
+    combined_path = tmp_path / "all_config_db.json"
+    filename = str(combined_path) if save_mode == "combined" else ",".join(str(path) for path in paths.values())
+    runner = CliRunner()
+    for snapshot in (original, expected):
+        sources = copy.deepcopy(snapshot)
+        result = runner.invoke(config.config.commands["save"], ["-y", filename], obj=db)
+        assert result.exit_code == 0, (result.output, result.exception)
+        if save_mode == "combined":
+            combined = json.loads(combined_path.read_text())
+            saved = {namespace: combined["localhost" if namespace == config.DEFAULT_NAMESPACE else namespace]
+                     for namespace in namespaces}
+            assert set(combined) == {"localhost", "asic0", "asic1"}
+        else:
+            saved = {namespace: json.loads(path.read_text()) for namespace, path in paths.items()}
+        assert saved == expected
+        assert sources == snapshot
+        assert all("DHCP_RELAY" not in row for row in saved.values())

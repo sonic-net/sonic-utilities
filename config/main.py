@@ -1803,7 +1803,7 @@ def multiasic_save_to_singlefile(db, filename):
         sonic_cfggen.FormatConverter.to_serialized(current_config)
         asic_name = "localhost" if ns == DEFAULT_NAMESPACE else ns
         if dhcp_relay_migration.native_only():
-            current_config = dhcp_relay_migration.normalize_config(current_config, native_selected=True)
+            current_config = dhcp_relay_migration.normalize_config(current_config)
         all_current_config[asic_name] = sort_dict(current_config)
     click.echo("Integrate each ASIC's config into a single JSON file {}.".format(filename))
     with open(filename, 'w') as file:
@@ -2102,7 +2102,7 @@ def save(db, filename):
 
         config_db = read_json_file(file)
         if dhcp_relay_migration.native_only():
-            config_db = dhcp_relay_migration.normalize_config(config_db, native_selected=True)
+            config_db = dhcp_relay_migration.normalize_config(config_db)
         config_db = sort_dict(config_db)
         with open(file, 'w') as config_db_file:
             json.dump(config_db, config_db_file, indent=4)

@@ -4328,7 +4328,9 @@ This sub-section of commands is used to add or remove the DHCP Relay Destination
 
 On images that have removed ISC DHCPv4 relay, IPv4 commands always use `DHCPV4_RELAY`. Omit `--relay-type` or use `--relay-type sonic`. An explicit IPv4 `--relay-type legacy` fails before changing configuration. The `has_sonic_dhcpv4_relay` selector no longer selects an agent. IPv6 commands retain their existing behavior. Native IPv4 changes are applied without restarting the relay service.
 
-Boot migration, `config load` and `config reload` convert previous-release IPv4 `VLAN.dhcp_servers` values into `DHCPV4_RELAY`. A source selector of `False` or an absent selector identifies ISC configuration: active legacy IPv4 helpers replace dormant native entries, with `agent_relay_mode=discard` and `max_hop_count=10`. Native settings are preserved when the source selector is `True`. IPv6 values in the old mixed helper field remain inactive and never enable an IPv6 relay. Invalid conversion input fails before replacing the affected relay configuration. `config save` writes native settings with the compatibility selector set to `True`.
+Boot migration, `config load` and `config reload` convert previous-release IPv4 `VLAN.dhcp_servers` values into `DHCPV4_RELAY`. A source selector of `False` or an absent selector identifies ISC configuration: active legacy IPv4 helpers replace dormant native entries, with `agent_relay_mode=discard` and `max_hop_count=10`. Native settings are preserved when the source selector is `True`. IPv6 values in the old mixed helper field remain inactive and never enable an IPv6 relay. Invalid conversion input fails before replacing the affected relay configuration.
+
+`config save` applies the same conversion to the exported file, including when boot migration is incomplete, and sets the compatibility selector to `True`. This applies to single-ASIC saves, separate files per ASIC and combined multi-ASIC files.
 
 The agent-selection and legacy IPv4 behavior described below applies to earlier images that still contain ISC.
 
