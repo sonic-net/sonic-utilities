@@ -15,6 +15,7 @@ try:
     import time
     import tarfile
     from collections import OrderedDict
+    from urllib.error import HTTPError
     from urllib.parse import urlparse
     from urllib.request import urlopen, urlretrieve
 
@@ -53,8 +54,7 @@ class URL(object):
     URL
     """
     HTTP_PREFIX = [ "http://", "https://" ]
-    HTTP_CODE_BASE = 100
-    HTTP_4XX_CLIENT_ERRORS = 4
+    HTTP_NOT_FOUND_CODES = (404, 410)
 
     PB_LABEL = "  "
     PB_INFO_SEPARATOR = " | "
@@ -103,18 +103,17 @@ class URL(object):
         if not self.__url.startswith(tuple(self.HTTP_PREFIX)):
             raise RuntimeError("URL is malformed: did not match expected prefix " + str(self.HTTP_PREFIX))
 
-        response_code = None
-
-        # Check URL existence
+        # Check URL existence. HTTPError is a subclass of IOError, so it must be
+        # handled first: it means the server did respond, but with an error code.
         try:
-            urlfile = urlopen(self.__url)
-            response_code = urlfile.getcode()
+            with urlopen(self.__url):
+                pass
+        except HTTPError as e:
+            if e.code in self.HTTP_NOT_FOUND_CODES:
+                raise RuntimeError("Image file not found on remote machine")
+            raise RuntimeError("Remote machine returned HTTP error {}: {}".format(e.code, e.reason))
         except IOError:
             raise RuntimeError("Did not receive a response from remote machine")
-
-        # Check for a 4xx response code which indicates a nonexistent URL
-        if response_code / self.HTTP_CODE_BASE == self.HTTP_4XX_CLIENT_ERRORS:
-            raise RuntimeError("Image file not found on remote machine")
 
     def get_url(self):
         return self.__url
