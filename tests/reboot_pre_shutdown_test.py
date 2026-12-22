@@ -205,7 +205,8 @@ esac""",
     )
     _write_executable(
         bin_dir / "config",
-        'echo "config $*" >> "$REBOOT_TEST_CALL_LOG"\nexit 0',
+        'echo "config $*" >> "$REBOOT_TEST_CALL_LOG"\n'
+        'exit "${REBOOT_TEST_CONFIG_RC:-0}"',
     )
     _write_executable(
         bin_dir / "kexec",
@@ -442,6 +443,33 @@ def test_smartswitch_host_keeps_dhcp_gate_but_skips_dpu_legs(
     assert result.returncode == 0
     assert "config dhcp_server ipv4 disable bridge-midplane" in calls
     assert not any("get_num_dpus" in call for call in calls)
+
+
+def test_smartswitch_reboot_continues_when_dark_mode_dhcp_disable_fails(
+        reboot_sandbox):
+    helper = reboot_sandbox[0].parent / SMARTSWITCH_HELPER.name
+    with helper.open("a") as helper_file:
+        helper_file.write(
+            '\nreboot_dpu() { echo "reboot_dpu $1" >> "$REBOOT_TEST_CALL_LOG"; '
+            'return "$EXIT_DPU_DOWN"; }\n'
+            'sonic-db-cli() { echo "sonic-db-cli $*" >> "$REBOOT_TEST_CALL_LOG"; '
+            'return 1; }\n'
+        )
+
+    result, calls = _run_reboot(
+        reboot_sandbox,
+        [],
+        REBOOT_TEST_IS_SMARTSWITCH="True",
+        REBOOT_TEST_NUM_DPUS=8,
+        REBOOT_TEST_CONFIG_RC=1,
+    )
+
+    assert result.returncode == 0
+    assert "config dhcp_server ipv4 disable bridge-midplane" in calls
+    assert sorted(call for call in calls if call.startswith("reboot_dpu ")) == [
+        "reboot_dpu dpu{}".format(index) for index in range(8)
+    ]
+    assert "sonic-installer verify-next-image" in calls
 
 
 @pytest.mark.parametrize(
