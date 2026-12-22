@@ -2,10 +2,11 @@ import sys
 import os
 import importlib.machinery
 import importlib.util
+import tempfile
 from contextlib import redirect_stdout
 from io import StringIO
 from click.testing import CliRunner
-from unittest import TestCase
+from unittest import mock, TestCase
 
 test_path = os.path.dirname(os.path.abspath(__file__))
 modules_path = os.path.dirname(test_path)
@@ -25,6 +26,7 @@ _gearboxutil_spec = importlib.util.spec_from_loader("gearboxutil", _gearboxutil_
 gearboxutil = importlib.util.module_from_spec(_gearboxutil_spec)
 _gearboxutil_loader.exec_module(gearboxutil)
 
+
 class TestGearbox(TestCase):
     @classmethod
     def setup_class(cls):
@@ -33,6 +35,10 @@ class TestGearbox(TestCase):
 
     def setUp(self):
         self.runner = CliRunner()
+        # platform_has_gearbox() checks for a gearbox_config.json on disk, which
+        # is not present in the unit-test environment, so register it explicitly.
+        if "gearbox" not in show.cli.commands:
+            show.cli.add_command(show.gearbox.gearbox)
 
     def test_gearbox_phys_status_validation(self):
         result = self.runner.invoke(show.cli.commands["gearbox"].commands["phys"].commands["status"], [])
@@ -183,3 +189,47 @@ class TestInterfaceFecStats(TestCase):
     @classmethod
     def teardown_class(cls):
         os.environ["UTILITIES_UNIT_TESTING"] = "0"
+
+
+class TestPlatformHasGearbox(TestCase):
+    def test_gearbox_config_present(self):
+        with mock.patch('show.main.device_info.get_path_to_hwsku_dir', return_value='/hwsku'):
+            with mock.patch('os.path.isfile', return_value=True) as mock_isfile:
+                self.assertTrue(show.platform_has_gearbox())
+                mock_isfile.assert_called_once_with('/hwsku/gearbox_config.json')
+
+    def _check_asic_subdir(self, asic_id):
+        # Multi-ASIC: swss<N> is handed <hwsku>/<asic_id> as its hwsku directory,
+        # so gearsyncd looks for gearbox_config.json there rather than in <hwsku>
+        no_redis = mock.Mock(side_effect=AssertionError("gearbox detection must not read APPL_DB"))
+        with tempfile.TemporaryDirectory() as hwsku_dir:
+            for asic in ('0', '1'):
+                os.makedirs(os.path.join(hwsku_dir, asic))
+            with mock.patch('show.main.device_info.get_path_to_hwsku_dir', return_value=hwsku_dir):
+                with mock.patch('show.main.multi_asic.get_num_asics', return_value=2):
+                    with mock.patch('show.main.SonicV2Connector', no_redis):
+                        self.assertFalse(show.platform_has_gearbox())
+
+                        with open(os.path.join(hwsku_dir, asic_id, 'gearbox_config.json'), 'w') as config:
+                            config.write('{}')
+                        self.assertTrue(show.platform_has_gearbox())
+
+    def test_gearbox_config_in_asic_subdir(self):
+        for asic_id in ('0', '1'):
+            with self.subTest(asic_id=asic_id):
+                self._check_asic_subdir(asic_id)
+
+    def test_gearbox_config_absent_single_asic(self):
+        with mock.patch('show.main.device_info.get_path_to_hwsku_dir', return_value='/hwsku'):
+            with mock.patch('show.main.multi_asic.get_num_asics', return_value=1):
+                with mock.patch('os.path.isfile', return_value=False) as mock_isfile:
+                    self.assertFalse(show.platform_has_gearbox())
+                    mock_isfile.assert_called_once_with('/hwsku/gearbox_config.json')
+
+    def test_no_hwsku_dir(self):
+        with mock.patch('show.main.device_info.get_path_to_hwsku_dir', return_value=None):
+            self.assertFalse(show.platform_has_gearbox())
+
+    def test_hwsku_dir_lookup_raises(self):
+        with mock.patch('show.main.device_info.get_path_to_hwsku_dir', side_effect=Exception('boom')):
+            self.assertFalse(show.platform_has_gearbox())
