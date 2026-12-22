@@ -123,6 +123,45 @@ class TestVlanModule:
         ddiff = DeepDiff(sort_lists(returned), sort_lists(expect), ignore_order=True)
         assert not ddiff, ddiff
 
+    # Vlan9 has the members Ethernet4 and Ethernet40; Ethernet40 is also a member of Vlan6.
+    # A member name must match only that member, not every member whose name starts with it.
+    @pytest.mark.parametrize("vlan_member_name, members, asic_keys", [
+        ("Vlan9|Ethernet4", ["Ethernet4"],
+         ["ASIC_STATE:SAI_OBJECT_TYPE_VLAN_MEMBER:oid:0x2700000000062f",
+          "ASIC_STATE:SAI_OBJECT_TYPE_BRIDGE_PORT:oid:0x3a00000000062e"]),
+        ("Vlan9|Ethernet40", ["Ethernet40"],
+         ["ASIC_STATE:SAI_OBJECT_TYPE_VLAN_MEMBER:oid:0x27000000000630",
+          "ASIC_STATE:SAI_OBJECT_TYPE_BRIDGE_PORT:oid:0x3a000000000627"]),
+        # Ethernet4 is not a member of Vlan6, Ethernet40 is
+        ("Vlan6|Ethernet4", [], []),
+        # Partial port name
+        ("Vlan9|Ethernet", [], []),
+        # An explicit glob pattern still matches all the members it covers
+        ("Vlan9|Ethernet4*", ["Ethernet4", "Ethernet40"], []),
+    ])
+    def test_vlan_member_name_not_prefix_match(self, match_engine, vlan_member_name, members, asic_keys):
+        params = {}
+        params["namespace"] = ""
+        params[Vlan_Member.ARG_NAME] = vlan_member_name
+        vlan_name = vlan_member_name.split("|")[0]
+        m_vlan = Vlan_Member(match_engine)
+        returned = m_vlan.execute(params)
+        expect = create_template_dict(dbs=["CONFIG_DB", "APPL_DB", "ASIC_DB", "STATE_DB"])
+        for member in members:
+            expect["CONFIG_DB"]["keys"].append("VLAN_MEMBER|{}|{}".format(vlan_name, member))
+            expect["APPL_DB"]["keys"].append("VLAN_MEMBER_TABLE:{}:{}".format(vlan_name, member))
+            expect["STATE_DB"]["keys"].append("VLAN_MEMBER_TABLE|{}|{}".format(vlan_name, member))
+        if not members:
+            expect["CONFIG_DB"]["tables_not_found"].append("VLAN_MEMBER")
+            expect["APPL_DB"]["tables_not_found"].append("VLAN_MEMBER_TABLE")
+            expect["STATE_DB"]["tables_not_found"].append("VLAN_MEMBER_TABLE")
+        expect["ASIC_DB"]["keys"].extend(asic_keys)
+        if not asic_keys:
+            expect["ASIC_DB"]["tables_not_found"].append("ASIC_STATE:SAI_OBJECT_TYPE_VLAN_MEMBER")
+            expect["ASIC_DB"]["tables_not_found"].append("ASIC_STATE:SAI_OBJECT_TYPE_BRIDGE_PORT")
+        ddiff = DeepDiff(sort_lists(returned), sort_lists(expect), ignore_order=True)
+        assert not ddiff, ddiff
+
     def test_missing_members(self, match_engine):
         params = {}
         params[Vlan.ARG_NAME] = "Vlan2"
@@ -347,7 +386,7 @@ class TestVlanModule:
         params = {}
         m_vlan = Vlan(match_engine)
         returned = m_vlan.get_all_args("")
-        expect = ["Vlan2", "Vlan3", "Vlan4", "Vlan6", "Vlan7", "Vlan8"]
+        expect = ["Vlan2", "Vlan3", "Vlan4", "Vlan6", "Vlan7", "Vlan8", "Vlan9"]
         ddiff = DeepDiff(expect, returned, ignore_order=True)
         assert not ddiff, ddiff 
 
@@ -359,6 +398,7 @@ class TestVlanModule:
                   "Vlan4|Ethernet16", "Vlan4|Ethernet24", 
                   "Vlan6|Ethernet32", "Vlan6|Ethernet40", 
                   "Vlan7|Ethernet48", "Vlan7|Ethernet56", 
-                  "Vlan8|Ethernet64", "Vlan8|Ethernet72"]
+                  "Vlan8|Ethernet64", "Vlan8|Ethernet72",
+                  "Vlan9|Ethernet4", "Vlan9|Ethernet40"]
         ddiff = DeepDiff(expect, returned, ignore_order=True)
         assert not ddiff, ddiff 
