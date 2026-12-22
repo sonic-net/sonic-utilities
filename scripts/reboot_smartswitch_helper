@@ -289,7 +289,9 @@ function preflight_all_dpus()
 function prepare_smartswitch_reboot()
 {
     MIDPLANE_DHCP_CHANGE_ATTEMPTED=no
-    preflight_all_dpus "$(get_num_dpus)" || return ${EXIT_ERROR}
+    if [[ "${SWITCH_HOST_PRE_SHUTDOWN:-no}" != "yes" ]]; then
+        preflight_all_dpus "$(get_num_dpus)" || return ${EXIT_ERROR}
+    fi
     MIDPLANE_DHCP_STATE=$(sonic-db-cli CONFIG_DB HGET "DHCP_SERVER_IPV4|bridge-midplane" "state")
     if [ $? -ne 0 ] || [[ "$MIDPLANE_DHCP_STATE" != "enabled" && "$MIDPLANE_DHCP_STATE" != "disabled" ]]; then
         log_message "ERROR: Reboot aborted: failed to retrieve midplane DHCP state"
