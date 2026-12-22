@@ -409,7 +409,7 @@ class Queuestat(object):
             ratestat_dict[queue] = get_rates(queue_map[queue])
         return cnstat_dict,ratestat_dict
 
-    def cnstat_print(self, port, cnstat_dict, json_opt, non_zero,ratestat_dict):
+    def cnstat_print(self, port, cnstat_dict, json_opt, non_zero, ratestat_dict):
         """
         Print the cnstat. If JSON option is True, return data in
         JSON format.
