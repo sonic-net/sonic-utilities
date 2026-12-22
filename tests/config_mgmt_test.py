@@ -233,6 +233,15 @@ class TestConfigMgmt(TestCase):
         # mock funcs
         cmdpb.writeConfigDB = mock.MagicMock(return_value=True)
         cmdpb._verifyAsicDB = mock.MagicMock(return_value=True)
+        # The static COUNTERS fixture contains only parent ports, while these
+        # tests start with child ports in CONFIG_DB. Supply the corresponding
+        # pre-existing ASIC OIDs for that simulated starting configuration.
+        oid_map = {port: format(index, 'x')
+                   for index, port in enumerate(curConfig['PORT'], 1)}
+        oid_patch = mock.patch.object(config_mgmt.port_util, 'get_interface_oid_map',
+                                      return_value=(oid_map, {}))
+        oid_patch.start()
+        self.addCleanup(oid_patch.stop)
         from .mock_tables import dbconnector
         return cmdpb
 
