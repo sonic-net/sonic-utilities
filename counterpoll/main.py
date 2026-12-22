@@ -284,7 +284,7 @@ def rif(ctx, namespace):
 
 
 @rif.command(name='interval')
-@click.argument('poll_interval')
+@click.argument('poll_interval', type=click.IntRange(100, 30000))
 @click.pass_context
 def rif_interval(ctx, poll_interval):
     """ Set rif counter query interval """
