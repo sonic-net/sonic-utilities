@@ -1725,7 +1725,7 @@ def nd_show_interfaces(interface_name, namespace):
 
     masic = multi_asic_util.MultiAsic(namespace_option=namespace)
     for ns in masic.get_ns_list_based_on_options():
-        config_db = ConfigDBConnector(namespace=ns)
+        config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket(), namespace=ns)
         config_db.connect()
 
         for table, key, entry in _nd_collect_entries(config_db, interface_name):
@@ -1764,7 +1764,7 @@ def nd_show_prefix(interface_name, namespace):
 
     masic = multi_asic_util.MultiAsic(namespace_option=namespace)
     for ns in masic.get_ns_list_based_on_options():
-        config_db = ConfigDBConnector(namespace=ns)
+        config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket(), namespace=ns)
         config_db.connect()
 
         for table, key, entry in _nd_collect_entries(config_db, interface_name, _ND_PREFIX_TABLES):

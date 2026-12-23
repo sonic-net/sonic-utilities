@@ -3220,8 +3220,6 @@ def remove_portchannel(ctx, portchannel_name):
         if is_portchannel_present_in_db(db, portchannel_name) is False:
             ctx.fail("{} is not present.".format(portchannel_name))
 
-        ipv6_nd.clear_interface_nd_config(db, portchannel_name)
-
         # Dont let to remove port channel if vlan membership exists
         for k,v in db.get_table('VLAN_MEMBER'): # TODO: MISSING CONSTRAINT IN YANG MODEL
             if v == portchannel_name:
@@ -3234,6 +3232,7 @@ def remove_portchannel(ctx, portchannel_name):
         # Dont proceed if the port channel is used in dhcp_relay
         dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db, portchannel_name, 'interface')
 
+    ipv6_nd.clear_interface_nd_config(db, portchannel_name)
     try:
         db.set_entry('PORTCHANNEL', portchannel_name, None)
     except JsonPatchConflict:
@@ -10753,8 +10752,8 @@ def set_ipv6_link_local_only_on_interface(config_db, interface_dict, interface_t
         config_db.mod_entry(interface_type, interface_name, {"ipv6_use_link_local_only": mode})
         return
 
-    # If we are disabling the ipv6 link local on an interface, and if no IP addresses
-    # or VRF bind remain, drop the field and delete the parent row only if it is unused.
+    # If we are disabling the ipv6 link local on an interface, and if no other interface
+    # attributes/ip addresses are configured on the interface, delete the interface from the interface table
     exists = False
     for key in interface_dict.keys():
         if not isinstance(key, tuple):
@@ -10773,11 +10772,17 @@ def set_ipv6_link_local_only_on_interface(config_db, interface_dict, interface_t
         config_db.mod_entry(interface_type, interface_name, {"ipv6_use_link_local_only": mode})
         return
 
-    entry = dict(config_db.get_entry(interface_type, interface_name) or {})
-    entry.pop("ipv6_use_link_local_only", None)
-    leftover = {k: v for k, v in entry.items() if k != "NULL"}
-    config_db.set_entry(interface_type, interface_name, leftover if leftover else {"NULL": "NULL"})
-    ipv6_nd.maybe_remove_nd_parent_stub(config_db, interface_type, interface_name)
+    entry = config_db.get_entry(interface_type, interface_name)
+    if not (ipv6_nd.has_nd_ra_config(entry) or
+            ipv6_nd.interface_nd_prefix_keys(config_db, interface_type, interface_name)):
+        config_db.set_entry(interface_type, interface_name, None)
+    elif interface_type == "VLAN_SUB_INTERFACE":
+        # The row is the subinterface itself; deleting it would orphan its ND prefixes
+        entry.pop("ipv6_use_link_local_only", None)
+        config_db.set_entry(interface_type, interface_name, entry)
+    else:
+        nd_fields = {k: v for k, v in entry.items() if k.startswith("nd_")}
+        config_db.set_entry(interface_type, interface_name, nd_fields or {"NULL": "NULL"})
 
 #
 # 'ipv6' group ('config ipv6 ...')

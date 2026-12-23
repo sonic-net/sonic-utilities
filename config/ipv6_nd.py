@@ -1,9 +1,14 @@
 """IPv6 Neighbor Discovery and Router Advertisement configuration."""
 
+import functools
 import ipaddress
 
 import click
+import jsonpatch
 import utilities_common.cli as clicommon
+from generic_config_updater.gu_common import GenericConfigUpdaterError
+
+from .validated_config_db_connector import ValidatedConfigDBConnector
 
 
 ND_PARENT_TABLES = ("INTERFACE", "PORTCHANNEL_INTERFACE", "VLAN_INTERFACE", "VLAN_SUB_INTERFACE")
@@ -49,6 +54,14 @@ def interface_nd_prefix_keys(db, interface_type, interface_name):
         if key_interface == interface_name:
             keys.append(key)
     return keys
+
+
+def is_nd_only_parent_row(db, table, interface_name):
+    """Return True if the parent interface row holds nothing but ND configuration."""
+    entry = db.get_entry(table, interface_name)
+    if parent_non_nd_fields(entry):
+        return False
+    return has_nd_ra_config(entry) or bool(interface_nd_prefix_keys(db, table, interface_name))
 
 
 def nd_prefix_exists(db, table, entry_key):
@@ -204,6 +217,22 @@ def _mod_ipv6_nd_entry(db, table, key, data):
     db.set_entry(table, key, merged)
 
 
+def _config_db(ctx):
+    """Return the ConfigDB connector, YANG-validated when validation is enabled."""
+    return ValidatedConfigDBConnector(ctx.obj['config_db'])
+
+
+def _fail_on_invalid_config(func):
+    """Report a ConfigDB write rejected by YANG validation as a CLI error."""
+    @functools.wraps(func)
+    def wrapper(ctx, *args, **kwargs):
+        try:
+            return func(ctx, *args, **kwargs)
+        except (ValueError, jsonpatch.JsonPatchException, GenericConfigUpdaterError) as error:
+            ctx.fail("Invalid ConfigDB. Error: {}".format(error))
+    return wrapper
+
+
 @click.group('nd')
 def nd():
     """IPv6 Neighbor Discovery configuration"""
@@ -212,11 +241,12 @@ def nd():
 
 @nd.command('reachable-time')
 @click.pass_context
+@_fail_on_invalid_config
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('reachable_time', metavar='<reachable_time>', required=False, type=click.IntRange(1, 3600000))
 def nd_ra_reachable_time(ctx, interface_name, reachable_time):
     """Configure IPv6 ND reachable time in milliseconds (omit value to clear)"""
-    db = ctx.obj['config_db']
+    db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
                        {"nd_reachable_time": reachable_time if reachable_time is not None else None})
@@ -224,11 +254,12 @@ def nd_ra_reachable_time(ctx, interface_name, reachable_time):
 
 @nd.command('managed-config-flag')
 @click.pass_context
+@_fail_on_invalid_config
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('state', metavar='<enable|disable>', required=False, type=click.Choice(["enable", "disable"]))
 def nd_ra_managed_flag(ctx, interface_name, state):
     """Configure IPv6 RA managed address configuration flag (omit value to clear)"""
-    db = ctx.obj['config_db']
+    db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
                        {"nd_managed_config_flag": _nd_bool_value(state)})
@@ -236,11 +267,12 @@ def nd_ra_managed_flag(ctx, interface_name, state):
 
 @nd.command('other-config-flag')
 @click.pass_context
+@_fail_on_invalid_config
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('state', metavar='<enable|disable>', required=False, type=click.Choice(["enable", "disable"]))
 def nd_ra_other_flag(ctx, interface_name, state):
     """Configure IPv6 RA other configuration flag (omit value to clear)"""
-    db = ctx.obj['config_db']
+    db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
                        {"nd_other_config_flag": _nd_bool_value(state)})
@@ -284,11 +316,12 @@ def _validate_ra_lifetime_vs_interval(ctx, db, interface_type, interface_name,
 
 @nd.command('ra-interval')
 @click.pass_context
+@_fail_on_invalid_config
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('interval', metavar='<interval>', required=False, type=click.IntRange(1, 1800))
 def nd_ra_interval(ctx, interface_name, interval):
     """Configure IPv6 RA interval in seconds (omit value to clear)"""
-    db = ctx.obj['config_db']
+    db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _validate_ra_lifetime_vs_interval(ctx, db, interface_type, interface_name,
                                       new_interval=interval, clearing_interval=interval is None)
@@ -299,11 +332,12 @@ def nd_ra_interval(ctx, interface_name, interval):
 
 @nd.command('ra-interval-msec')
 @click.pass_context
+@_fail_on_invalid_config
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('interval_msec', metavar='<interval_msec>', required=False, type=click.IntRange(70, 1800000))
 def nd_ra_interval_msec(ctx, interface_name, interval_msec):
     """Configure IPv6 RA interval in milliseconds (omit value to clear)"""
-    db = ctx.obj['config_db']
+    db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _validate_ra_lifetime_vs_interval(ctx, db, interface_type, interface_name,
                                       new_interval_msec=interval_msec, clearing_interval=interval_msec is None)
@@ -314,11 +348,12 @@ def nd_ra_interval_msec(ctx, interface_name, interval_msec):
 
 @nd.command('ra-lifetime')
 @click.pass_context
+@_fail_on_invalid_config
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('lifetime', metavar='<lifetime>', required=False, type=click.IntRange(0, 9000))
 def nd_ra_lifetime(ctx, interface_name, lifetime):
     """Configure IPv6 RA router lifetime in seconds (0 = non-default gw; omit value to clear)"""
-    db = ctx.obj['config_db']
+    db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     if lifetime is not None:
         _validate_ra_lifetime_vs_interval(ctx, db, interface_type, interface_name, new_lifetime=lifetime)
@@ -328,11 +363,12 @@ def nd_ra_lifetime(ctx, interface_name, lifetime):
 
 @nd.command('ra-hop-limit')
 @click.pass_context
+@_fail_on_invalid_config
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('hop_limit', metavar='<hop_limit>', required=False, type=click.IntRange(0, 255))
 def nd_ra_hop_limit(ctx, interface_name, hop_limit):
     """Configure IPv6 RA current hop limit (omit value to clear)"""
-    db = ctx.obj['config_db']
+    db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
                        {"nd_ra_hop_limit": hop_limit if hop_limit is not None else None})
@@ -340,12 +376,13 @@ def nd_ra_hop_limit(ctx, interface_name, hop_limit):
 
 @nd.command('ra-retrans-interval')
 @click.pass_context
+@_fail_on_invalid_config
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('retrans_interval', metavar='<retrans_interval>', required=False,
                 type=click.IntRange(0, 4294967295))
 def nd_ra_retrans_interval(ctx, interface_name, retrans_interval):
     """Configure IPv6 ND neighbor solicitation retransmit interval in milliseconds (omit value to clear)"""
-    db = ctx.obj['config_db']
+    db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
                        {"nd_ra_retrans_interval": retrans_interval if retrans_interval is not None else None})
@@ -353,12 +390,13 @@ def nd_ra_retrans_interval(ctx, interface_name, retrans_interval):
 
 @nd.command('ra-router-preference')
 @click.pass_context
+@_fail_on_invalid_config
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('preference', metavar='<high|medium|low>', required=False,
                 type=click.Choice(["high", "medium", "low"]))
 def nd_ra_router_preference(ctx, interface_name, preference):
     """Configure IPv6 RA default router preference (omit value to clear)"""
-    db = ctx.obj['config_db']
+    db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
                        {"nd_router_preference": preference if preference is not None else None})
@@ -366,22 +404,24 @@ def nd_ra_router_preference(ctx, interface_name, preference):
 
 @nd.command('ra-mtu')
 @click.pass_context
+@_fail_on_invalid_config
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('mtu', metavar='<mtu>', required=False, type=click.IntRange(1, 65535))
 def nd_ra_mtu(ctx, interface_name, mtu):
     """Configure IPv6 RA MTU option (omit value to clear)"""
-    db = ctx.obj['config_db']
+    db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _mod_ipv6_nd_entry(db, interface_type, interface_name, {"nd_mtu": mtu if mtu is not None else None})
 
 
 @nd.command('ra-adv-interval-option')
 @click.pass_context
+@_fail_on_invalid_config
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('state', metavar='<enable|disable>', required=False, type=click.Choice(["enable", "disable"]))
 def nd_ra_adv_interval_option(ctx, interface_name, state):
     """Include the Advertisement Interval option in IPv6 Router Advertisements (omit value to clear)"""
-    db = ctx.obj['config_db']
+    db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
                        {"nd_adv_interval_option": _nd_bool_value(state)})
@@ -389,11 +429,12 @@ def nd_ra_adv_interval_option(ctx, interface_name, state):
 
 @nd.command('ra-fast-retrans')
 @click.pass_context
+@_fail_on_invalid_config
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('state', metavar='<enable|disable>', required=False, type=click.Choice(["enable", "disable"]))
 def nd_ra_fast_retrans(ctx, interface_name, state):
     """Enable or disable fast retransmit of IPv6 Router Advertisements (omit value to clear)"""
-    db = ctx.obj['config_db']
+    db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
                        {"nd_ra_fast_retrans": _nd_bool_value(state)})
@@ -401,11 +442,12 @@ def nd_ra_fast_retrans(ctx, interface_name, state):
 
 @nd.command('suppress-ra')
 @click.pass_context
+@_fail_on_invalid_config
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('state', metavar='<enable|disable>', required=False, type=click.Choice(["enable", "disable"]))
 def nd_suppress_ra(ctx, interface_name, state):
     """Enable or disable suppression of IPv6 Router Advertisements (omit value to clear)"""
-    db = ctx.obj['config_db']
+    db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
                        {"nd_suppress_ra": _nd_bool_value(state)})
@@ -440,6 +482,7 @@ def nd_prefix():
 
 @nd_prefix.command('add')
 @click.pass_context
+@_fail_on_invalid_config
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('prefix', metavar='<ipv6_prefix>', required=True)
 @click.option('--no-advertise', 'no_advertise', is_flag=True, default=False,
@@ -457,7 +500,7 @@ def nd_prefix():
 def nd_ra_prefix_add(ctx, interface_name, prefix, no_advertise, valid_lifetime, preferred_lifetime,
                      router_address, off_link, no_autoconfig):
     """Add/modify an IPv6 prefix in Router Advertisements (advertised by default)"""
-    db = ctx.obj['config_db']
+    db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     canonical_prefix = _validate_ipv6_prefix(ctx, prefix)
     nd_prefix_type = interface_type + "_ND_PREFIX"
@@ -520,11 +563,12 @@ def nd_ra_prefix_add(ctx, interface_name, prefix, no_advertise, valid_lifetime, 
 
 @nd_prefix.command('del')
 @click.pass_context
+@_fail_on_invalid_config
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('prefix', metavar='<ipv6_prefix>', required=True)
 def nd_ra_prefix_del(ctx, interface_name, prefix):
     """Remove an IPv6 prefix from Router Advertisements"""
-    db = ctx.obj['config_db']
+    db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     canonical_prefix = _validate_ipv6_prefix(ctx, prefix)
     nd_prefix_type = interface_type + "_ND_PREFIX"

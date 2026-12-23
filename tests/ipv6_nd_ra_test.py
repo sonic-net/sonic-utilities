@@ -1,6 +1,7 @@
 import os
 from unittest import mock
 
+import pytest
 from click.testing import CliRunner
 
 import config.main as config
@@ -798,18 +799,34 @@ class TestIPv6NdRa(object):
         assert "Vlan4093" not in db.cfgdb.get_keys("VLAN_INTERFACE")
         assert "Vlan4093" not in db.cfgdb.get_keys("VLAN")
 
-    def test_vlan_del_clears_nd_even_when_members_remain(self):
+    def test_vlan_del_keeps_nd_config_when_rejected(self):
         runner = CliRunner()
         db = Db()
         obj = {'config_db': db.cfgdb}
 
         result = runner.invoke(self._prefix_add(), ["Vlan4000", "2001:db8:d::/64"], obj=obj)
         assert result.exit_code == 0, result.output
+        result = runner.invoke(self._nd().commands["reachable-time"], ["Vlan4000", "1000"], obj=obj)
+        assert result.exit_code == 0, result.output
 
         result = runner.invoke(config.config.commands["vlan"].commands["del"], ["4000"], obj=db)
         assert result.exit_code != 0
         assert "members" in result.output
-        assert not self._prefix_row_exists(db, "VLAN_INTERFACE_ND_PREFIX", ("Vlan4000", "2001:db8:d::/64"))
+        assert self._prefix_row_exists(db, "VLAN_INTERFACE_ND_PREFIX", ("Vlan4000", "2001:db8:d::/64"))
+        assert db.cfgdb.get_entry("VLAN_INTERFACE", "Vlan4000").get("nd_reachable_time") == "1000"
+
+    def test_vlan_del_with_ip_keeps_nd_config(self):
+        runner = CliRunner()
+        db = Db()
+        obj = {'config_db': db.cfgdb}
+
+        result = runner.invoke(self._nd().commands["reachable-time"], ["Vlan1000", "1000"], obj=obj)
+        assert result.exit_code == 0, result.output
+
+        result = runner.invoke(config.config.commands["vlan"].commands["del"], ["1000"], obj=db)
+        assert result.exit_code != 0
+        assert "First remove IP addresses" in result.output
+        assert db.cfgdb.get_entry("VLAN_INTERFACE", "Vlan1000").get("nd_reachable_time") == "1000"
 
     def test_portchannel_del_removes_nd_config(self):
         runner = CliRunner()
@@ -834,7 +851,7 @@ class TestIPv6NdRa(object):
         assert "PortChannel0005" not in db.cfgdb.get_keys("PORTCHANNEL_INTERFACE")
         assert "PortChannel0005" not in db.cfgdb.get_keys("PORTCHANNEL")
 
-    def test_portchannel_del_clears_nd_even_when_members_remain(self):
+    def test_portchannel_del_keeps_nd_config_when_rejected(self):
         runner = CliRunner()
         db = Db()
         obj = {'config_db': db.cfgdb}
@@ -849,9 +866,9 @@ class TestIPv6NdRa(object):
                                ["PortChannel0001"], obj=po_obj)
         assert result.exit_code != 0
         assert "members" in result.output
-        assert not self._prefix_row_exists(db, "PORTCHANNEL_INTERFACE_ND_PREFIX",
-                                           ("PortChannel0001", "2001:db8:e::/64"))
-        assert "nd_reachable_time" not in db.cfgdb.get_entry("PORTCHANNEL_INTERFACE", "PortChannel0001")
+        assert self._prefix_row_exists(db, "PORTCHANNEL_INTERFACE_ND_PREFIX",
+                                       ("PortChannel0001", "2001:db8:e::/64"))
+        assert db.cfgdb.get_entry("PORTCHANNEL_INTERFACE", "PortChannel0001").get("nd_reachable_time") == "1000"
 
     def _link_local_enable(self):
         return config.config.commands["interface"].commands["ipv6"].commands["enable"].commands["use-link-local-only"]
@@ -859,10 +876,11 @@ class TestIPv6NdRa(object):
     def _link_local_disable(self):
         return config.config.commands["interface"].commands["ipv6"].commands["disable"].commands["use-link-local-only"]
 
-    def _patch_show_db(self, db):
+    def _patch_show_db(self, db, unix_socket_args=None):
         class _Cfg(object):
-            def __init__(self, namespace=None):
-                pass
+            def __init__(self, namespace=None, use_unix_socket_path=False):
+                if unix_socket_args is not None:
+                    unix_socket_args.append(use_unix_socket_path)
 
             def connect(self):
                 pass
@@ -918,6 +936,25 @@ class TestIPv6NdRa(object):
         assert "ipv6_use_link_local_only" not in entry
         assert "Ethernet36" in db.cfgdb.get_keys("INTERFACE")
 
+    def test_link_local_disable_keeps_vlan_subinterface_with_nd(self):
+        runner = CliRunner()
+        db = Db()
+        obj = {'config_db': db.cfgdb}
+
+        for key in db.cfgdb.get_keys("VLAN_SUB_INTERFACE"):
+            if isinstance(key, tuple) and key[0] == "Ethernet0.10":
+                db.cfgdb.set_entry("VLAN_SUB_INTERFACE", key, None)
+        db.cfgdb.mod_entry("VLAN_SUB_INTERFACE", "Ethernet0.10", {"ipv6_use_link_local_only": "enable"})
+        result = runner.invoke(self._nd().commands["reachable-time"], ["Ethernet0.10", "1000"], obj=obj)
+        assert result.exit_code == 0, result.output
+
+        config.set_ipv6_link_local_only_on_interface(
+            db.cfgdb, db.cfgdb.get_table("VLAN_SUB_INTERFACE"), "VLAN_SUB_INTERFACE", "Ethernet0.10", "disable")
+        entry = db.cfgdb.get_entry("VLAN_SUB_INTERFACE", "Ethernet0.10")
+        assert "ipv6_use_link_local_only" not in entry
+        assert entry.get("admin_status") == "up"
+        assert entry.get("nd_reachable_time") == "1000"
+
     def test_show_ipv6_nd_interfaces_and_prefix(self):
         runner = CliRunner()
         db = Db()
@@ -960,6 +997,51 @@ class TestIPv6NdRa(object):
             assert result.exit_code == 0, result.output
             assert "2001:db8:24::/64" in result.output
             assert "Ethernet0.10" in result.output
+
+    @pytest.mark.parametrize("uses_unix_socket", [True, False])
+    def test_show_ipv6_nd_uses_cli_redis_transport(self, uses_unix_socket):
+        runner = CliRunner()
+        db = Db()
+        unix_socket_args = []
+
+        with self._patch_show_db(db, unix_socket_args), \
+                mock.patch("show.main.cli_uses_unix_socket", return_value=uses_unix_socket):
+            for command in ("interfaces", "prefix"):
+                result = runner.invoke(show.cli.commands["ipv6"].commands["nd"].commands[command], [])
+                assert result.exit_code == 0, result.output
+        assert unix_socket_args == [uses_unix_socket, uses_unix_socket]
+
+    # ---- YANG validation ----
+
+    @mock.patch("validated_config_db_connector.device_info.is_yang_config_validation_enabled",
+                mock.Mock(return_value=True))
+    def test_scalar_uses_validated_write(self):
+        runner = CliRunner()
+        db = Db()
+        obj = {'config_db': db.cfgdb}
+
+        with mock.patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry") \
+                as mock_set_entry:
+            result = runner.invoke(self._nd().commands["ra-hop-limit"], ["Ethernet0", "64"], obj=obj)
+        assert result.exit_code == 0, result.output
+        mock_set_entry.assert_called_once()
+        table, key, value = mock_set_entry.call_args[0]
+        assert (table, key) == ("INTERFACE", "Ethernet0")
+        assert value["nd_ra_hop_limit"] == 64
+
+    @mock.patch("validated_config_db_connector.device_info.is_yang_config_validation_enabled",
+                mock.Mock(return_value=True))
+    @mock.patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry",
+                mock.Mock(side_effect=ValueError("must condition failed")))
+    def test_scalar_rejected_by_yang_validation(self):
+        runner = CliRunner()
+        db = Db()
+        obj = {'config_db': db.cfgdb}
+
+        result = runner.invoke(self._nd().commands["ra-hop-limit"], ["Ethernet0", "64"], obj=obj)
+        assert result.exit_code != 0
+        assert "Invalid ConfigDB. Error: must condition failed" in result.output
+        assert "nd_ra_hop_limit" not in db.cfgdb.get_entry("INTERFACE", "Ethernet0")
 
     @classmethod
     def teardown_class(cls):
