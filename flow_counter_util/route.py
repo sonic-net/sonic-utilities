@@ -9,6 +9,7 @@ try:
         test_path = os.path.join(modules_path, "tests")
         sys.path.insert(0, modules_path)
         sys.path.insert(0, test_path)
+        # CodeQL [SM01373] Importing this module patches SWSS database connectors for unit tests.
         import mock_tables.dbconnector  # lgtm[py/unused-import]
 except KeyError:
     pass
