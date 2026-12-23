@@ -881,6 +881,9 @@ class TestGetAsicName(unittest.TestCase):
         with self.assertRaisesRegex(gu_common.GenericConfigUpdaterError, "empty HWSKU"):
             self._get_asic_name_for_hwsku('mellanox', ' \n')
 
+    def test_get_asic_unmapped_hwsku(self):
+        self.assertEqual(self._get_asic_name_for_hwsku('mellanox', 'Unmapped-SKU'), "unknown")
+
     @patch('sonic_py_common.device_info.get_sonic_version_info')
     @patch('subprocess.Popen')
     def test_get_asic_spc1(self, mock_popen, mock_get_sonic_version_info):
@@ -919,7 +922,7 @@ class TestGetAsicName(unittest.TestCase):
 
     @patch('sonic_py_common.device_info.get_sonic_version_info')
     @patch('subprocess.Popen')
-    def test_get_asic_spc4(self, mock_popen, mock_get_sonic_version_info):
+    def test_get_asic_spc1_a1(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'mellanox'}
         mock_popen.return_value = mock.Mock(returncode=0)
         mock_popen.return_value.communicate.return_value = ["Mellanox-SN2700-A1", 0]

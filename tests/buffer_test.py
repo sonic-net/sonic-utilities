@@ -39,6 +39,7 @@ class TestBuffer(object):
         runner = CliRunner()
         result = runner.invoke(config.config.commands["buffer"].commands["profile"].commands["add"],
                                ["testprofile", "--dynamic_th", "3", "--xon", "18432", "--xoff", "32768"], obj=db)
+        assert result.exit_code != 0
         assert "Invalid ConfigDB. Error" in result.output
     
     def test_config_buffer_profile_headroom(self):
@@ -141,6 +142,7 @@ class TestBuffer(object):
                                ["200000"])
         print(result.exit_code)
         print(result.output)
+        assert result.exit_code != 0
         assert "Invalid ConfigDB. Error" in result.output
 
     def test_config_shp_size_negative(self):
