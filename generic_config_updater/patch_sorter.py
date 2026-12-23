@@ -724,6 +724,7 @@ class CreateOnlyFilter:
             ["BGP_NEIGHBOR", "*", "local_addr"],
             ["BGP_NEIGHBOR", "*", "nhopself"],
             ["BGP_NEIGHBOR", "*", "rrclient"],
+            ["BGP_NEIGHBOR", "*", "address_family"],
             ["BGP_PEER_RANGE", "*", "*"],
             ["BGP_SENTINELS", "*", "*"],
             ["BGP_MONITORS", "*", "holdtime"],

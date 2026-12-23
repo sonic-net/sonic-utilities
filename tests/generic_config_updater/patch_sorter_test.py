@@ -1116,7 +1116,8 @@ class TestCreateOnlyMoveValidator(unittest.TestCase):
                     "name": "ARISTA01T1",
                     "nhopself": "0",
                     "rrclient": "0"
-                }
+                },
+                "Ethernet0": {"address_family": "v4"}
             },
             "BGP_PEER_RANGE": {
                 "BGPSLBPassive": {
@@ -1179,6 +1180,7 @@ class TestCreateOnlyMoveValidator(unittest.TestCase):
             "/BGP_NEIGHBOR/10.0.0.57/name",
             "/BGP_NEIGHBOR/10.0.0.57/nhopself",
             "/BGP_NEIGHBOR/10.0.0.57/rrclient",
+            "/BGP_NEIGHBOR/Ethernet0/address_family",
             "/BGP_PEER_RANGE/BGPSLBPassive/ip_range",
             "/BGP_PEER_RANGE/BGPSLBPassive/name",
             "/BGP_PEER_RANGE/BGPSLBPassive/peer_asn",
