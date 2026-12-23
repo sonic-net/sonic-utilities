@@ -53,6 +53,65 @@ session15  active     Ethernet2   Ethernet3   tx
         assert result_output == expected_output
 
 
+# Valid names that tabulate would otherwise parse as floats and reprint ("2e3" -> "2000")
+NAMES_LIKE_NUMBERS = ["2e3", "1E3", "1e-3", "1e10", "1_0e3", "0e0", "NaN", "INF"]
+
+
+def acl_loader_with_sessions(sessions):
+    """Return an AclLoader whose CONFIG_DB holds only the given mirror sessions, all of them active."""
+    aclloader = AclLoader()
+    for name in aclloader.configdb.get_keys("MIRROR_SESSION"):
+        aclloader.configdb.set_entry("MIRROR_SESSION", name, None)
+    for name, session in sessions.items():
+        aclloader.configdb.set_entry("MIRROR_SESSION", name, session)
+        aclloader.statedb.set(aclloader.statedb.STATE_DB, "MIRROR_SESSION_TABLE|" + name, "status", "active")
+    aclloader.read_sessions_info()
+    return aclloader
+
+
+@pytest.mark.parametrize("name", NAMES_LIKE_NUMBERS)
+def test_mirror_show_name_like_number(name):
+    aclloader = acl_loader_with_sessions({name: {"type": "SPAN", "dst_port": "Ethernet8", "policer": name}})
+    result = CliRunner().invoke(acl_loader_show.cli.commands['show'].commands['session'], [name],
+                                obj={"acl_loader": aclloader})
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    # The ERSPAN table has no rows: its header is followed by the blank line before "SPAN Sessions"
+    assert lines[3:5] == ["", "SPAN Sessions"]
+    assert lines[7].split() == [name, "active", "Ethernet8", name]
+    assert len(lines) == 8
+
+
+def test_mirror_show_names_and_numbers():
+    # Names, labels and policers print as stored and left-aligned; numeric columns stay right-aligned
+    aclloader = acl_loader_with_sessions({
+        "2e3": {"type": "SPAN", "dst_port": "Ethernet8", "queue": "3", "label": "2", "policer": "INF"},
+        "1E3": {"type": "SPAN", "dst_port": "Ethernet4", "src_port": "Ethernet12", "direction": "RX",
+                "queue": "15", "label": "1e3", "policer": "1e-3"},
+        "1e10": {"type": "ERSPAN", "src_ip": "10.1.0.32", "dst_ip": "10.0.0.1", "gre_type": "25944",
+                 "dscp": "8", "ttl": "64", "queue": "0", "label": "7", "policer": "1e-3"},
+        "0e0": {"type": "ERSPAN", "src_ip": "10.1.0.32", "dst_ip": "10.0.0.2", "gre_type": "35006",
+                "dscp": "16", "ttl": "255", "queue": "7", "label": "1_0e3", "policer": "NaN"},
+    })
+    expected_output = """\
+ERSPAN Sessions
+Name    Status    SRC IP     DST IP      GRE    DSCP    TTL    Queue  Monitor Port    SRC Port    Direction    Label    Policer
+------  --------  ---------  --------  -----  ------  -----  -------  --------------  ----------  -----------  -------  ---------
+0e0     active    10.1.0.32  10.0.0.2  35006      16    255        7                                           1_0e3    NaN
+1e10    active    10.1.0.32  10.0.0.1  25944       8     64        0                                           7        1e-3
+
+SPAN Sessions
+Name    Status    DST Port    SRC Port    Direction      Queue  Label    Policer
+------  --------  ----------  ----------  -----------  -------  -------  ---------
+1E3     active    Ethernet4   Ethernet12  rx                15  1e3      1e-3
+2e3     active    Ethernet8                                  3  2        INF
+"""
+    result = CliRunner().invoke(acl_loader_show.cli.commands['show'].commands['session'], [],
+                                obj={"acl_loader": aclloader})
+    assert result.exit_code == 0, result.output
+    assert result.output == expected_output
+
+
 @pytest.fixture
 def sampled_show_db(monkeypatch, tmp_path):
     """Use the existing mock Redis connector with a private, empty CONFIG_DB."""
