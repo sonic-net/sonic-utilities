@@ -9858,7 +9858,7 @@ def update_profile(ctx, config_db, profile_name, xon, xoff, size, dynamic_th, po
 
     try:
         config_db.set_entry("BUFFER_PROFILE", (profile_name), params)
-    except ValueError as e:
+    except (ValueError, GenericConfigUpdaterError) as e:
         ctx.fail("Invalid ConfigDB. Error: {}".format(e))
 
 @profile.command('remove')
@@ -9949,7 +9949,7 @@ def size(db, size):
 
     try:
         config_db.set_entry("BUFFER_POOL", "ingress_lossless_pool", ingress_lossless_pool)
-    except ValueError as e:
+    except (ValueError, GenericConfigUpdaterError) as e:
         ctx.fail("Invalid ConfigDB. Error: {}".format(e))
 
 

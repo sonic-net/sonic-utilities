@@ -30,9 +30,11 @@ class TestBuffer(object):
     def setup_class(cls):
         print("SETUP")
 
+    @pytest.mark.parametrize("error", [ValueError, config.GenericConfigUpdaterError])
     @patch("validated_config_db_connector.device_info.is_yang_config_validation_enabled", mock.Mock(return_value=True))
-    @patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry", mock.Mock(side_effect=ValueError))
-    def test_config_buffer_profile_headroom_yang(self):
+    @patch.object(ValidatedConfigDBConnector, "validated_set_entry")
+    def test_config_buffer_profile_headroom_yang(self, mock_set_entry, error):
+        mock_set_entry.side_effect = error
         db = Db()
         runner = CliRunner()
         result = runner.invoke(config.config.commands["buffer"].commands["profile"].commands["add"],
@@ -129,9 +131,11 @@ class TestBuffer(object):
         assert result.exit_code != 0
         assert "Multiple entries are found in DEFAULT_LOSSLESS_BUFFER_PARAMETER while no dynamic_th specified" in result.output
 
+    @pytest.mark.parametrize("error", [ValueError, config.GenericConfigUpdaterError])
     @patch("validated_config_db_connector.device_info.is_yang_config_validation_enabled", mock.Mock(return_value=True))
-    @patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry", mock.Mock(side_effect=ValueError))
-    def test_config_shp_size_negative_yang(self):
+    @patch.object(ValidatedConfigDBConnector, "validated_set_entry")
+    def test_config_shp_size_negative_yang(self, mock_set_entry, error):
+        mock_set_entry.side_effect = error
         runner = CliRunner()
         result = runner.invoke(config.config.commands["buffer"].commands["shared-headroom-pool"].commands["size"],
                                ["200000"])
