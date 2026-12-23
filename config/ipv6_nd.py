@@ -74,9 +74,6 @@ def nd_prefix_exists(db, table, entry_key):
     return False
 
 
-_nd_prefix_exists = nd_prefix_exists
-
-
 def _delete_nd_prefixes_for_interface(db, interface_type, interface_name):
     """Delete all ND prefixes for the given interface."""
     if interface_type not in ND_PARENT_TABLES:
@@ -115,9 +112,6 @@ def maybe_remove_nd_parent_stub(db, table, interface_name):
         return
     if parent_exists:
         db.set_entry(table, interface_name, None)
-
-
-_maybe_remove_nd_parent_stub = maybe_remove_nd_parent_stub
 
 
 def clear_interface_nd_config(db, interface_name):
@@ -199,22 +193,20 @@ def _nd_bool_value(state):
 
 def _mod_ipv6_nd_entry(db, table, key, data):
     """Update an ND entry. A None value removes the field."""
+    to_set = {field: value for field, value in data.items() if value is not None}
     existing = db.get_entry(table, key) or {}
-    merged = dict(existing)
-    for field, value in data.items():
-        if value is None:
-            merged.pop(field, None)
-        else:
-            merged[field] = value
-    merged.pop("NULL", None)
-    if not merged:
-        if table.endswith("_ND_PREFIX"):
-            db.set_entry(table, key, {"NULL": "NULL"})
-            return
-        db.set_entry(table, key, {"NULL": "NULL"})
-        maybe_remove_nd_parent_stub(db, table, key)
+    to_remove = [field for field, value in data.items() if value is None and field in existing]
+    if not to_remove:
+        if to_set:
+            # ValidatedConfigDBConnector.mod_entry cannot build a patch path from a tuple key
+            db.mod_entry(table, "|".join(key) if isinstance(key, tuple) else key, to_set)
         return
-    db.set_entry(table, key, merged)
+    # ConfigDBConnector cannot delete a single field, so removal rewrites the whole row
+    merged = {k: v for k, v in existing.items() if k not in to_remove and k != "NULL"}
+    merged.update(to_set)
+    db.set_entry(table, key, merged or {"NULL": "NULL"})
+    if not merged:
+        maybe_remove_nd_parent_stub(db, table, key)
 
 
 def _config_db(ctx):
@@ -249,7 +241,7 @@ def nd_ra_reachable_time(ctx, interface_name, reachable_time):
     db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
-                       {"nd_reachable_time": reachable_time if reachable_time is not None else None})
+                       {"nd_reachable_time": reachable_time})
 
 
 @nd.command('managed-config-flag')
@@ -326,7 +318,7 @@ def nd_ra_interval(ctx, interface_name, interval):
     _validate_ra_lifetime_vs_interval(ctx, db, interface_type, interface_name,
                                       new_interval=interval, clearing_interval=interval is None)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
-                       {"nd_ra_interval": interval if interval is not None else None,
+                       {"nd_ra_interval": interval,
                         "nd_ra_interval_msec": None})
 
 
@@ -342,7 +334,7 @@ def nd_ra_interval_msec(ctx, interface_name, interval_msec):
     _validate_ra_lifetime_vs_interval(ctx, db, interface_type, interface_name,
                                       new_interval_msec=interval_msec, clearing_interval=interval_msec is None)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
-                       {"nd_ra_interval_msec": interval_msec if interval_msec is not None else None,
+                       {"nd_ra_interval_msec": interval_msec,
                         "nd_ra_interval": None})
 
 
@@ -358,7 +350,7 @@ def nd_ra_lifetime(ctx, interface_name, lifetime):
     if lifetime is not None:
         _validate_ra_lifetime_vs_interval(ctx, db, interface_type, interface_name, new_lifetime=lifetime)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
-                       {"nd_ra_lifetime": lifetime if lifetime is not None else None})
+                       {"nd_ra_lifetime": lifetime})
 
 
 @nd.command('ra-hop-limit')
@@ -371,7 +363,7 @@ def nd_ra_hop_limit(ctx, interface_name, hop_limit):
     db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
-                       {"nd_ra_hop_limit": hop_limit if hop_limit is not None else None})
+                       {"nd_ra_hop_limit": hop_limit})
 
 
 @nd.command('ra-retrans-interval')
@@ -385,7 +377,7 @@ def nd_ra_retrans_interval(ctx, interface_name, retrans_interval):
     db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
-                       {"nd_ra_retrans_interval": retrans_interval if retrans_interval is not None else None})
+                       {"nd_ra_retrans_interval": retrans_interval})
 
 
 @nd.command('ra-router-preference')
@@ -399,7 +391,7 @@ def nd_ra_router_preference(ctx, interface_name, preference):
     db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
     _mod_ipv6_nd_entry(db, interface_type, interface_name,
-                       {"nd_router_preference": preference if preference is not None else None})
+                       {"nd_router_preference": preference})
 
 
 @nd.command('ra-mtu')
@@ -411,7 +403,7 @@ def nd_ra_mtu(ctx, interface_name, mtu):
     """Configure IPv6 RA MTU option (omit value to clear)"""
     db = _config_db(ctx)
     interface_name, interface_type = get_ipv6_intf_type(ctx, db, interface_name)
-    _mod_ipv6_nd_entry(db, interface_type, interface_name, {"nd_mtu": mtu if mtu is not None else None})
+    _mod_ipv6_nd_entry(db, interface_type, interface_name, {"nd_mtu": mtu})
 
 
 @nd.command('ra-adv-interval-option')
@@ -513,16 +505,20 @@ def nd_ra_prefix_add(ctx, interface_name, prefix, no_advertise, valid_lifetime, 
 
     entry_key = (interface_name, canonical_prefix)
 
-    def _ensure_base_interface_row():
+    def _write_prefix_entry(entry):
         if len(db.get_entry(interface_type, interface_name)) == 0:
             db.set_entry(interface_type, interface_name, {"NULL": "NULL"})
+        if nd_prefix_exists(db, nd_prefix_type, entry_key):
+            _mod_ipv6_nd_entry(db, nd_prefix_type, entry_key, entry)
+        else:
+            fields = {k: v for k, v in entry.items() if v is not None}
+            db.set_entry(nd_prefix_type, entry_key, fields or {"NULL": "NULL"})
 
     if no_advertise:
         entry = {"nd_prefix_no_advertise": "true"}
         for attr in _ND_PREFIX_MUTEX_ATTRS:
             entry[attr] = None
-        _ensure_base_interface_row()
-        _mod_ipv6_nd_entry(db, nd_prefix_type, entry_key, entry)
+        _write_prefix_entry(entry)
         return
 
     existing_entry = db.get_entry(nd_prefix_type, entry_key) or {}
@@ -557,8 +553,7 @@ def nd_ra_prefix_add(ctx, interface_name, prefix, no_advertise, valid_lifetime, 
         entry["nd_prefix_off_link"] = "true" if off_link else None
     if no_autoconfig is not None:
         entry["disable_autoconfiguration"] = "true" if no_autoconfig else None
-    _ensure_base_interface_row()
-    _mod_ipv6_nd_entry(db, nd_prefix_type, entry_key, entry)
+    _write_prefix_entry(entry)
 
 
 @nd_prefix.command('del')
@@ -573,7 +568,7 @@ def nd_ra_prefix_del(ctx, interface_name, prefix):
     canonical_prefix = _validate_ipv6_prefix(ctx, prefix)
     nd_prefix_type = interface_type + "_ND_PREFIX"
     entry_key = (interface_name, canonical_prefix)
-    if not _nd_prefix_exists(db, nd_prefix_type, entry_key):
+    if not nd_prefix_exists(db, nd_prefix_type, entry_key):
         ctx.fail("Prefix {} is not configured on interface {}".format(canonical_prefix, interface_name))
     db.set_entry(nd_prefix_type, entry_key, None)
-    _maybe_remove_nd_parent_stub(db, interface_type, interface_name)
+    maybe_remove_nd_parent_stub(db, interface_type, interface_name)

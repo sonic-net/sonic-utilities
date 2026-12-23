@@ -1020,18 +1020,49 @@ class TestIPv6NdRa(object):
         db = Db()
         obj = {'config_db': db.cfgdb}
 
-        with mock.patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry") \
+        with mock.patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_mod_entry") \
+                as mock_mod_entry, \
+                mock.patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry") \
                 as mock_set_entry:
             result = runner.invoke(self._nd().commands["ra-hop-limit"], ["Ethernet0", "64"], obj=obj)
         assert result.exit_code == 0, result.output
-        mock_set_entry.assert_called_once()
-        table, key, value = mock_set_entry.call_args[0]
-        assert (table, key) == ("INTERFACE", "Ethernet0")
-        assert value["nd_ra_hop_limit"] == 64
+        mock_set_entry.assert_not_called()
+        mock_mod_entry.assert_called_once_with("INTERFACE", "Ethernet0", {"nd_ra_hop_limit": 64})
 
     @mock.patch("validated_config_db_connector.device_info.is_yang_config_validation_enabled",
                 mock.Mock(return_value=True))
-    @mock.patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry",
+    def test_prefix_modify_uses_validated_mod_entry_with_string_key(self):
+        runner = CliRunner()
+        db = Db()
+        obj = {'config_db': db.cfgdb}
+        db.cfgdb.set_entry("INTERFACE_ND_PREFIX", ("Ethernet0", "2001:db8:30::/64"), {"NULL": "NULL"})
+
+        with mock.patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_mod_entry") \
+                as mock_mod_entry:
+            result = runner.invoke(self._prefix_add(),
+                                   ["Ethernet0", "2001:db8:30::/64", "--off-link"], obj=obj)
+        assert result.exit_code == 0, result.output
+        mock_mod_entry.assert_called_once_with("INTERFACE_ND_PREFIX", "Ethernet0|2001:db8:30::/64",
+                                               {"nd_prefix_off_link": "true"})
+
+    def test_scalar_clear_keeps_other_fields(self):
+        runner = CliRunner()
+        db = Db()
+        obj = {'config_db': db.cfgdb}
+
+        result = runner.invoke(self._nd().commands["ra-hop-limit"], ["Ethernet0", "64"], obj=obj)
+        assert result.exit_code == 0, result.output
+        result = runner.invoke(self._nd().commands["ra-mtu"], ["Ethernet0", "1500"], obj=obj)
+        assert result.exit_code == 0, result.output
+        result = runner.invoke(self._nd().commands["ra-hop-limit"], ["Ethernet0"], obj=obj)
+        assert result.exit_code == 0, result.output
+        entry = db.cfgdb.get_entry("INTERFACE", "Ethernet0")
+        assert "nd_ra_hop_limit" not in entry
+        assert entry.get("nd_mtu") == "1500"
+
+    @mock.patch("validated_config_db_connector.device_info.is_yang_config_validation_enabled",
+                mock.Mock(return_value=True))
+    @mock.patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_mod_entry",
                 mock.Mock(side_effect=ValueError("must condition failed")))
     def test_scalar_rejected_by_yang_validation(self):
         runner = CliRunner()
