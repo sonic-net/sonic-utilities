@@ -21,16 +21,14 @@ GET_HWSKU_CMD = "sonic-cfggen -d -v DEVICE_METADATA.localhost.hwsku"
 
 
 def get_base_sku_asic(base_sku_asics, asic_type, hwsku):
-    """Match base SKUs for the device vendor, or across all vendors for VS."""
-    if asic_type != 'vs':
-        vendors = (base_sku_asics[asic_type],)
-    else:
-        vendors = base_sku_asics.values()
-
+    """Match exact base SKUs or dash-delimited breakouts, also allowing underscores for Broadcom."""
+    vendors = base_sku_asics if asic_type == 'vs' else (asic_type,)
     hwsku_prefix = f"{hwsku.lower()}-"
-    for vendor_asics in vendors:
-        for asic, base_skus in vendor_asics.items():
-            if any(hwsku_prefix.startswith(f"{base_sku.lower()}-") for base_sku in base_skus):
+    for vendor in vendors:
+        separators = ('-', '_') if vendor == 'broadcom' else ('-',)
+        for asic, base_skus in base_sku_asics[vendor].items():
+            if any(hwsku_prefix.startswith(f"{base_sku.lower()}{sep}")
+                   for base_sku in base_skus for sep in separators):
                 return asic
     return "unknown"
 

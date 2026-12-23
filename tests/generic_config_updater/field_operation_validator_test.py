@@ -859,6 +859,12 @@ class TestGetAsicName(unittest.TestCase):
 
     def test_get_asic_base_sku_requires_dash_boundary(self):
         self.assertEqual(self._get_base_sku_asic_name('mellanox', 'Mellanox-SN56400-C512S2'), "unknown")
+        self.assertEqual(self._get_base_sku_asic_name('mellanox', 'Mellanox-SN5640_NEW'), "unknown")
+
+    def test_get_asic_broadcom_base_sku_boundary(self):
+        for asic_type in ('broadcom', 'vs'):
+            self.assertEqual(self._get_base_sku_asic_name(asic_type, 'NH-4010_NEW'), "th5")
+            self.assertEqual(self._get_base_sku_asic_name(asic_type, 'NH-40100-FutureBreakout'), "unknown")
 
     def test_get_asic_base_sku_vendor_isolation(self):
         self.assertEqual(self._get_base_sku_asic_name('mellanox', 'NH-4010'), "unknown")
