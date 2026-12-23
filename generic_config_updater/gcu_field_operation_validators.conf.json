@@ -17,19 +17,23 @@
     "helper_data": {
         "rdma_config_update_validator": {
             "base_sku_asics": {
-                "spc1": [ "ACS-MSN2010", "ACS-MSN2100", "ACS-MSN2410", "ACS-MSN2700", "ACS-MSN2700-A1", "ACS-MSN2740",
-                          "Mellanox-SN2010", "Mellanox-SN2100", "Mellanox-SN2410", "Mellanox-SN2700", "Mellanox-SN2700-A1", "Mellanox-SN2740" ],
-                "spc2": [ "ACS-MSN3420", "ACS-MSN3700", "ACS-MSN3700C", "ACS-MSN3800",
-                          "Mellanox-SN3420", "Mellanox-SN3700", "Mellanox-SN3700C", "Mellanox-SN3800" ],
-                "spc3": [ "ACS-MSN4410", "ACS-MSN4600", "ACS-MSN4600C", "ACS-MSN4700", "ACS-SN4280",
-                          "Mellanox-SN4280", "Mellanox-SN4410", "Mellanox-SN4600", "Mellanox-SN4600C", "Mellanox-SN4700" ],
-                "spc4": [ "ACS-SN5400", "ACS-SN5600",
-                          "Mellanox-SN5400", "Mellanox-SN5600", "Mellanox-SN5610N" ],
-                "spc5": [ "ACS-SN5640",
-                          "Mellanox-SN5640" ],
-                "spc6": [ "ACS-SN6600_LD", "ACS-SN6810_LD",
-                          "Mellanox-SN6600_LD", "Mellanox-SN6810_LD" ],
-                "th5": [ "Arista-7060X6-32PE", "Arista-7060X6-64DE", "Arista-7060X6-64PE", "Arista-7060X6-64PE-B", "NH-4010" ]
+                "mellanox": {
+                    "spc1": [ "ACS-MSN2010", "ACS-MSN2100", "ACS-MSN2410", "ACS-MSN2700", "ACS-MSN2700-A1", "ACS-MSN2740",
+                              "Mellanox-SN2010", "Mellanox-SN2100", "Mellanox-SN2410", "Mellanox-SN2700", "Mellanox-SN2700-A1", "Mellanox-SN2740" ],
+                    "spc2": [ "ACS-MSN3420", "ACS-MSN3700", "ACS-MSN3700C", "ACS-MSN3800",
+                              "Mellanox-SN3420", "Mellanox-SN3700", "Mellanox-SN3700C", "Mellanox-SN3800" ],
+                    "spc3": [ "ACS-MSN4410", "ACS-MSN4600", "ACS-MSN4600C", "ACS-MSN4700", "ACS-SN4280",
+                              "Mellanox-SN4280", "Mellanox-SN4410", "Mellanox-SN4600", "Mellanox-SN4600C", "Mellanox-SN4700" ],
+                    "spc4": [ "ACS-SN5400", "ACS-SN5600",
+                              "Mellanox-SN5400", "Mellanox-SN5600", "Mellanox-SN5610N" ],
+                    "spc5": [ "ACS-SN5640",
+                              "Mellanox-SN5640" ],
+                    "spc6": [ "ACS-SN6600_LD", "ACS-SN6810_LD",
+                              "Mellanox-SN6600_LD", "Mellanox-SN6810_LD" ]
+                },
+                "broadcom": {
+                    "th5": [ "Arista-7060X6-32PE", "Arista-7060X6-64DE", "Arista-7060X6-64PE", "Arista-7060X6-64PE-B", "NH-4010" ]
+                }
             },
             "broadcom_asics": {
                 "th": [ "Force10-S6100", "Arista-7060CX-32S-C32", "Arista-7060CX-32S-C32-T1", "Arista-7060CX-32S-D48C8", "Celestica-DX010-C32", "Seastone-DX010" ],

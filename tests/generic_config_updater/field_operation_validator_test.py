@@ -860,6 +860,12 @@ class TestGetAsicName(unittest.TestCase):
     def test_get_asic_base_sku_requires_dash_boundary(self):
         self.assertEqual(self._get_base_sku_asic_name('mellanox', 'Mellanox-SN56400-C512S2'), "unknown")
 
+    def test_get_asic_base_sku_vendor_isolation(self):
+        self.assertEqual(self._get_base_sku_asic_name('mellanox', 'NH-4010'), "unknown")
+        self.assertEqual(self._get_base_sku_asic_name('broadcom', 'Mellanox-SN5640'), "unknown")
+        self.assertEqual(self._get_base_sku_asic_name('vs', 'Mellanox-SN5640-FutureBreakout'), "spc5")
+        self.assertEqual(self._get_base_sku_asic_name('vs', 'NH-4010'), "th5")
+
     @patch('sonic_py_common.device_info.get_sonic_version_info')
     @patch('subprocess.Popen')
     def test_get_asic_spc1(self, mock_popen, mock_get_sonic_version_info):

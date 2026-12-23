@@ -20,12 +20,18 @@ GCU_TABLE_MOD_CONF_FILE = f"{SCRIPT_DIR}/gcu_field_operation_validators.conf.jso
 GET_HWSKU_CMD = "sonic-cfggen -d -v DEVICE_METADATA.localhost.hwsku"
 
 
-def get_base_sku_asic(asic_mapping, hwsku):
-    """Return the ASIC for a base SKU equal to hwsku or its dash-delimited prefix, or "unknown"."""
+def get_base_sku_asic(base_sku_asics, asic_type, hwsku):
+    """Match base SKUs for the device vendor, or across all vendors for VS."""
+    if asic_type != 'vs':
+        vendors = (base_sku_asics[asic_type],)
+    else:
+        vendors = base_sku_asics.values()
+
     hwsku_prefix = f"{hwsku.lower()}-"
-    for asic, base_skus in asic_mapping.get("base_sku_asics", {}).items():
-        if any(hwsku_prefix.startswith(f"{base_sku.lower()}-") for base_sku in base_skus):
-            return asic
+    for vendor_asics in vendors:
+        for asic, base_skus in vendor_asics.items():
+            if any(hwsku_prefix.startswith(f"{base_sku.lower()}-") for base_sku in base_skus):
+                return asic
     return "unknown"
 
 
@@ -39,7 +45,7 @@ def get_asic_name():
         raise GenericConfigUpdaterError("GCU table modification validators config file not found")
 
     asic_mapping = gcu_field_operation_conf["helper_data"]["rdma_config_update_validator"]
-    asic_type = device_info.get_sonic_version_info()['asic_type'] 
+    asic_type = device_info.get_sonic_version_info()['asic_type']
 
     if asic_type in ('cisco-8000', 'cisco'):
         asic = asic_type
@@ -61,7 +67,7 @@ def get_asic_name():
         # Base SKUs are only considered after the explicit lookup above fails,
         # so HWSKUs listed in broadcom_asics keep their existing mapping.
         if asic == "unknown":
-            asic = get_base_sku_asic(asic_mapping, hwsku)
+            asic = get_base_sku_asic(asic_mapping["base_sku_asics"], asic_type, hwsku)
 
     return asic
 
