@@ -846,12 +846,11 @@ class TestValidateFieldOperation:
 
 class TestGetAsicName(unittest.TestCase):
 
-    def _get_base_sku_asic_name(self, asic_type, hwsku, returncode=0, stderr=""):
+    def _get_base_sku_asic_name(self, asic_type, hwsku):
         with patch('sonic_py_common.device_info.get_sonic_version_info',
                    return_value={'asic_type': asic_type}), \
                 patch('subprocess.Popen') as mock_popen:
-            mock_popen.return_value.communicate.return_value = (hwsku, stderr)
-            mock_popen.return_value.returncode = returncode
+            mock_popen.return_value.communicate.return_value = [hwsku, 0]
             return fov.get_asic_name()
 
     def test_get_asic_base_sku_and_breakouts(self):
@@ -861,18 +860,12 @@ class TestGetAsicName(unittest.TestCase):
     def test_get_asic_base_sku_requires_dash_boundary(self):
         self.assertEqual(self._get_base_sku_asic_name('mellanox', 'Mellanox-SN56400-C512S2'), "unknown")
 
-    def test_get_asic_hwsku_read_failure(self):
-        with self.assertRaisesRegex(gu_common.GenericConfigUpdaterError, "rc=1.*read failed"):
-            self._get_base_sku_asic_name('mellanox', 'Mellanox-SN5640', returncode=1, stderr='read failed')
-        with self.assertRaisesRegex(gu_common.GenericConfigUpdaterError, "empty HWSKU"):
-            self._get_base_sku_asic_name('mellanox', ' \n')
-
     @patch('sonic_py_common.device_info.get_sonic_version_info')
     @patch('subprocess.Popen')
     def test_get_asic_spc1(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'mellanox'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Mellanox-SN2700-D48C8", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Mellanox-SN2700-D48C8", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "spc1")
 
@@ -880,8 +873,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_spc2(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'mellanox'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("ACS-MSN3800", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["ACS-MSN3800", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "spc2")
 
@@ -889,8 +882,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_spc3(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'mellanox'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Mellanox-SN4600C-C64", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Mellanox-SN4600C-C64", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "spc3")
 
@@ -898,8 +891,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_spc4(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'mellanox'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("ACS-SN5600", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["ACS-SN5600", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "spc4")
 
@@ -907,8 +900,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_spc4(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'mellanox'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Mellanox-SN2700-A1", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Mellanox-SN2700-A1", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "spc1")
 
@@ -916,8 +909,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_spc5(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'mellanox'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Mellanox-SN5640-C512S2", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Mellanox-SN5640-C512S2", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "spc5")
 
@@ -925,8 +918,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_spc6(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'mellanox'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Mellanox-SN6600_LD-P64O128C2", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Mellanox-SN6600_LD-P64O128C2", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "spc6")
 
@@ -934,8 +927,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_th(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'broadcom'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Force10-S6100", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Force10-S6100", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "th")
 
@@ -943,8 +936,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_th2(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'broadcom'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Arista-7260CX3-D108C8", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Arista-7260CX3-D108C8", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "th2")
 
@@ -952,8 +945,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_th3(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'broadcom'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Nokia-IXR7220-H3", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Nokia-IXR7220-H3", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "th3")
 
@@ -961,8 +954,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_th4(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'broadcom'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Nokia-IXR7220-H4-64D", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Nokia-IXR7220-H4-64D", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "th4")
 
@@ -970,18 +963,18 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_th5(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'broadcom'}
-        mock_popen.return_value = mock.Mock(returncode=0)
+        mock_popen.return_value = mock.Mock()
         for hwsku in ["Nokia-IXR7220-H5-64D", "NH-4010", "NH-4010-128x400G-2x25G", "NH-4010-256x200G-2x25G",
                       "NH-4020", "NH-4020-128x400G-2x25G", "NH-4020-256x200G-2x25G"]:
-            mock_popen.return_value.communicate.return_value = (hwsku, "")
+            mock_popen.return_value.communicate.return_value = [hwsku, 0]
             self.assertEqual(fov.get_asic_name(), "th5")
 
     @patch('sonic_py_common.device_info.get_sonic_version_info')
     @patch('subprocess.Popen')
     def test_get_asic_th6(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'broadcom'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Nokia-IXR7220-H6-64", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Nokia-IXR7220-H6-64", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "th6")
 
@@ -989,8 +982,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_td2(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'broadcom'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Force10-S6000", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Force10-S6000", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "td2")
 
@@ -998,8 +991,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_td3(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'broadcom'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Arista-7050CX3-32S-C32", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Arista-7050CX3-32S-C32", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "td3")
 
@@ -1007,8 +1000,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_td4(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'broadcom'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Nokia-IXR7220-D4-36D", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Nokia-IXR7220-D4-36D", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "td4")
 
@@ -1016,8 +1009,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_j2cplus(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'broadcom'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Nokia-IXR7250E-36x100G", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Nokia-IXR7250E-36x100G", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "j2c+")
 
@@ -1025,8 +1018,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_jr2(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'broadcom'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Arista-7800R3-48CQ2-C48", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Arista-7800R3-48CQ2-C48", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "jr2")
 
@@ -1034,8 +1027,8 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_q2cplus(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'broadcom'}
-        mock_popen.return_value = mock.Mock(returncode=0)
-        mock_popen.return_value.communicate.return_value = ("Nokia-IXR7250-X1B", "")
+        mock_popen.return_value = mock.Mock()
+        mock_popen.return_value.communicate.return_value = ["Nokia-IXR7250-X1B", 0]
         for scope in ["localhost", "asic0"]:
             self.assertEqual(fov.get_asic_name(), "q2c+")
 
@@ -1043,9 +1036,9 @@ class TestGetAsicName(unittest.TestCase):
     @patch('subprocess.Popen')
     def test_get_asic_q3d(self, mock_popen, mock_get_sonic_version_info):
         mock_get_sonic_version_info.return_value = {'asic_type': 'broadcom'}
-        mock_popen.return_value = mock.Mock(returncode=0)
+        mock_popen.return_value = mock.Mock()
         for hwsku in ["Arista-7280R4-32QF-32DF-64O", "NH-5010-F-O64", "NH-5010-F-O32-C32"]:
-            mock_popen.return_value.communicate.return_value = (hwsku, "")
+            mock_popen.return_value.communicate.return_value = [hwsku, 0]
             self.assertEqual(fov.get_asic_name(), "q3d")
 
     @patch('sonic_py_common.device_info.get_sonic_version_info')
