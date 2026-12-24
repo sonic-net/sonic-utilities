@@ -11819,6 +11819,28 @@ This command displays all the port channels that are configured in the device an
       8  PortChannel8   LACP(A)(Up)  Ethernet8(S) Ethernet12(S)
   ```
 
+**show interfaces portchannel lacp-mode | min-links | fallback | fast-rate**
+
+These commands display the LACP settings that teamd is running with, for all port channels or for the given port channel. The values are read from the teamd state in STATE_DB (`LAG_TABLE`), not from CONFIG_DB, so after `config portchannel lacp-mode | min-links | fallback | fallback-timeout | fast-rate` they show whether the change has been applied to the running teamd. A port channel that has no teamd state (for example, teamd is not running) is shown as N/A. The fallback timeout is shown by `show interfaces portchannel fallback`; teamd reports 0 while fallback is disabled.
+
+- Usage:
+  ```
+  show interfaces portchannel (lacp-mode | min-links | fallback | fast-rate) [<portchannel_name>]
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ show interfaces portchannel fallback
+  PortChannel    Fallback      Fallback Timeout
+  -------------  ----------  ------------------
+  PortChannel1   true                        70
+  PortChannel2   false                        0
+  admin@sonic:~$ show interfaces portchannel lacp-mode PortChannel1
+  PortChannel    LACP Mode
+  -------------  -----------
+  PortChannel1   active
+  ```
+
 
 ### PortChannel Config commands
 
@@ -11837,17 +11859,60 @@ Command takes two optional arguements given below.
 1) min-links  - minimum number of links required to bring up the portchannel
 2) fallback - true/false. LACP fallback feature can be enabled / disabled.  When it is set to true, only one member port will be selected as active per portchannel during fallback mode. Refer https://github.com/sonic-net/SONiC/blob/master/doc/lag/LACP%20Fallback%20Feature%20for%20SONiC_v0.5.md for more details about fallback feature.
 3) fast-rate - true/false, default is false (slow). Option specifying the rate in which we'll ask our link partner to transmit LACPDU packets in 802.3ad mode. slow - request partner to transmit LACPDUs every 30 seconds, fast - request partner to transmit LACPDUs every 1 second. In slow mode 60-90 seconds needed to detect linkdown, in fast mode only 2-3 seconds.
+4) lacp-mode - active/passive, default is active. In active mode the portchannel always transmits LACPDUs. In passive mode it transmits LACPDUs only after receiving LACPDUs from the link partner, so at least one end of the link must be active.
+
+These LACP settings can be changed later on the existing portchannel with the `config portchannel (lacp-mode | min-links | fallback | fallback-timeout | fast-rate)` commands.
 
 A port channel can be deleted only if it does not have any members or the members are already deleted. When a user tries to delete a port channel and the port channel still has one or more members that exist, the deletion of port channel is blocked. A port channel also cannot be deleted while a `DHCPV4_RELAY` entry uses it as `source_interface`; the error names the command to run first.
 
 - Usage:
   ```
-  config portchannel (add | del) <portchannel_name> [--min-links <num_min_links>] [--fallback (true | false)  [--fast-rate (true | false)]
+  config portchannel (add | del) <portchannel_name> [--min-links <num_min_links>] [--fallback (true | false)  [--fast-rate (true | false)] [--lacp-mode (active | passive)]
   ```
 
 - Example (Create the portchannel with name "PortChannel0011"):
   ```
   admin@sonic:~$ sudo config portchannel add PortChannel0011
+  ```
+
+- Example (Create the portchannel with name "PortChannel0012" in LACP passive mode):
+  ```
+  admin@sonic:~$ sudo config portchannel add PortChannel0012 --lacp-mode passive
+  ```
+
+**config portchannel lacp-mode | min-links | fallback | fallback-timeout | fast-rate**
+
+These commands change the LACP settings of an existing portchannel. The new value is written to CONFIG_DB and teammgrd applies it to the running teamd without recreating the portchannel, so the member ports are not removed and the portchannel does not flap because of the change. Use the matching `show interfaces portchannel (lacp-mode | min-links | fallback | fast-rate)` command to see the value teamd is running with.
+
+- lacp-mode - active/passive. In active mode the portchannel always transmits LACPDUs; in passive mode it transmits LACPDUs only after receiving them from the link partner.
+- min-links - minimum number of links required to bring up the portchannel, 1 to 1024.
+- fallback - true/false. Enables or disables LACP fallback. `--fallback-timeout` sets the timeout in the same command when enabling fallback; without it, the configured timeout is kept, or 90 seconds is configured if there is none. Disabling fallback keeps the configured fallback timeout so that it is used again when fallback is re-enabled.
+- fallback-timeout - time in seconds, 1 to 300, that a member waits in the LACP DEFAULTED state before it can be elected as the fallback member. Fallback must be configured (true or false) on the portchannel. If fallback is disabled, the timeout is stored and takes effect when fallback is enabled.
+- fast-rate - true/false. Requests the link partner to transmit LACPDUs every 1 second (true) or every 30 seconds (false).
+
+- Usage:
+  ```
+  config portchannel lacp-mode <portchannel_name> (active | passive)
+  config portchannel min-links <portchannel_name> <1-1024>
+  config portchannel fallback <portchannel_name> (true | false) [--fallback-timeout <1-300>]
+  config portchannel fallback-timeout <portchannel_name> <1-300>
+  config portchannel fast-rate <portchannel_name> (true | false)
+  ```
+
+- Example (Change "PortChannel0011" to LACP passive mode):
+  ```
+  admin@sonic:~$ sudo config portchannel lacp-mode PortChannel0011 passive
+  ```
+
+- Example (Enable fallback with a 60 second timeout on "PortChannel0011", then change the timeout):
+  ```
+  admin@sonic:~$ sudo config portchannel fallback PortChannel0011 true --fallback-timeout 60
+  admin@sonic:~$ sudo config portchannel fallback-timeout PortChannel0011 120
+  ```
+
+- Example (Require two links to bring up "PortChannel0011"):
+  ```
+  admin@sonic:~$ sudo config portchannel min-links PortChannel0011 2
   ```
 
 **config portchannel member**
