@@ -125,10 +125,11 @@ def interface():
             for key in natsorted(vxlan_keys):
                 key1 = key.split('|', 1)
                 vtepname = key1.pop()
-                if 'src_ip' in vxlan_table[key]:
-                    vtep_sip = vxlan_table[key]['src_ip']
-                if vtep_sip != '0.0.0.0':
-                    output = '\tVTEP Name : ' + vtepname + ', SIP  : ' + vxlan_table[key]['src_ip']
+                tunnel_sip = vxlan_table[key].get('src_ip')
+                if tunnel_sip:
+                    vtep_sip = tunnel_sip
+                if tunnel_sip and tunnel_sip != '0.0.0.0':
+                    output = '\tVTEP Name : ' + vtepname + ', SIP  : ' + tunnel_sip
                 else:
                     output = '\tVTEP Name : ' + vtepname
 
@@ -146,10 +147,11 @@ def interface():
 
             vxlan_keys = config_db.keys('CONFIG_DB', "LOOPBACK_INTERFACE|*")
             loopback = 'Not Configured'
+            host_prefix = '/128' if ':' in vtep_sip else '/32'
             if vxlan_keys is not None:
                 for key in natsorted(vxlan_keys):
                     key1 = key.split('|', 2)
-                    if len(key1) == 3 and key1[2] == vtep_sip + '/32':
+                    if len(key1) == 3 and key1[2] == vtep_sip + host_prefix:
                         loopback = key1[1]
                         break
                 output = '\tSource interface  : ' + loopback
@@ -304,26 +306,30 @@ def remotevni(remote_vtep_ip, count):
         db = SonicV2Connector(use_unix_socket_path=cli_uses_unix_socket(), namespace=ns)
         db.connect(db.APPL_DB)
 
+        # Key format is VXLAN_REMOTE_VNI_TABLE:<vlan>:<remote_vtep>; the VTEP may be IPv6
         if remote_vtep_ip == 'all':
             vxlan_keys = db.keys(db.APPL_DB, 'VXLAN_REMOTE_VNI_TABLE:*')
         else:
-            vxlan_keys = db.keys(db.APPL_DB, 'VXLAN_REMOTE_VNI_TABLE:*' + remote_vtep_ip + '*')
+            vxlan_keys = db.keys(db.APPL_DB, 'VXLAN_REMOTE_VNI_TABLE:*:' + remote_vtep_ip)
+
+        remote_vnis = []
+        for key in natsorted(vxlan_keys or []):
+            key1 = key.split(':', 2)
+            if len(key1) != 3:
+                continue
+            if remote_vtep_ip != 'all' and key1[2] != remote_vtep_ip:
+                continue
+            remote_vnis.append((key, key1[1], key1[2]))
 
         if count is not None:
-            if not vxlan_keys:
-                total_count = 0
-            else:
-                total_count = len(vxlan_keys)
+            total_count = len(remote_vnis)
         else:
-            if vxlan_keys is not None:
-                for key in natsorted(vxlan_keys):
-                    key1 = key.split(':')
-                    rmtip = key1.pop()
-                    vxlan_table = db.get_all(db.APPL_DB, key)
-                    if vxlan_table is None:
-                        continue
-                    body.append([key1.pop(), rmtip, vxlan_table['vni']])
-                    total_count += 1
+            for key, vlan, rmtip in remote_vnis:
+                vxlan_table = db.get_all(db.APPL_DB, key)
+                if vxlan_table is None:
+                    continue
+                body.append([vlan, rmtip, vxlan_table['vni']])
+                total_count += 1
 
         if count is not None:
             output = 'Total count : '
