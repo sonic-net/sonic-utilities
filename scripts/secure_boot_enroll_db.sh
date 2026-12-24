@@ -102,6 +102,63 @@ clear_db_immutable() {
     chattr -i "$DB_VAR" 2>/dev/null || true
 }
 
+# Print the SHA-256 fingerprints of the X.509 certificates in EFI signature list $1, one per
+# line. $2 is an empty scratch directory for the extracted DER certificates.
+efi_sig_list_cert_fingerprints() {
+    local esl="$1"
+    local work="$2"
+    local cert
+
+    [ -s "$esl" ] || return 0
+    sig-list-to-certs "$esl" "$work/cert" >/dev/null 2>&1 || return 1
+    for cert in "$work"/cert-*.der; do
+        [ -e "$cert" ] || continue
+        sha256sum "$cert" | cut -d' ' -f1
+    done
+}
+
+# Succeed only when every X.509 certificate in DB.auth is already enrolled in db. Certificates
+# are compared by fingerprint, so an entry enrolled with a different owner GUID still counts;
+# firmware only ignores a duplicate append when the certificate and owner GUID both match. Any
+# missing tool or parse error returns failure, so enrollment proceeds as before.
+db_certs_already_enrolled() {
+    local work cert_len auth_size header_len new_fps enrolled_fps fp
+
+    [ -r "$DB_VAR" ] || return 1
+    command -v sig-list-to-certs >/dev/null 2>&1 || return 1
+    work="${TMP_DIR}/enrolled-check"
+    mkdir -p "$work/new" "$work/db" || return 1
+
+    # EFI_VARIABLE_AUTHENTICATION_2 = EFI_TIME (16 bytes) + WIN_CERTIFICATE, whose first field is
+    # its little-endian 32-bit length. The EFI signature list follows it.
+    cert_len=$(od -An -tu4 -j16 -N4 "$DB_AUTH" 2>/dev/null | tr -d ' \n') || return 1
+    case "$cert_len" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    auth_size=$(wc -c < "$DB_AUTH")
+    header_len=$((16 + cert_len))
+    [ "$header_len" -lt "$auth_size" ] || return 1
+    tail -c +$((header_len + 1)) "$DB_AUTH" > "$work/new.esl" || return 1
+
+    # The efivarfs file starts with the 4-byte variable attributes. efivarfs does not support
+    # seeking, so copy the variable before stripping them.
+    cat "$DB_VAR" > "$work/db.var" || return 1
+    tail -c +5 "$work/db.var" > "$work/db.esl" || return 1
+
+    new_fps=$(efi_sig_list_cert_fingerprints "$work/new.esl" "$work/new") || return 1
+    enrolled_fps=$(efi_sig_list_cert_fingerprints "$work/db.esl" "$work/db") || return 1
+    [ -n "$new_fps" ] || return 1
+    for fp in $new_fps; do
+        grep -qx "$fp" <<< "$enrolled_fps" || return 1
+    done
+    return 0
+}
+
+if db_certs_already_enrolled; then
+    log "db certificate already enrolled, skipping enrollment"
+    exit 0
+fi
+
 # Enroll via efi-updatevar (efitools); append (-a) so existing db entries are preserved.
 # efitools is installed in the SONiC image; if it is absent there is no supported way to
 # apply a signed authenticated variable update here, so enrollment fails.
