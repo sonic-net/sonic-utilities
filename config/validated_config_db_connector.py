@@ -96,7 +96,8 @@ class ValidatedConfigDBConnector(object):
         config_format = ConfigFormat[format.upper()]
 
         # Because all writes to ConfigDB through ValidatedConfigDBConnector are simple and don't require sorting,
-        # we set sort=False to skip sorting and improve performance.
+        # we set sort=False to skip sorting and improve performance. PatchApplier still validates the target
+        # config against the YANG models.
         # Removing the last key of a table is rewritten to a table-level remove by GenericUpdater.apply_patch.
         GenericUpdater(scope=self.scope).apply_patch(patch=gcu_patch, config_format=config_format, verbose=False,
                                                      dry_run=False, ignore_non_yang_tables=False, ignore_paths=None,
