@@ -18,6 +18,7 @@ SYSLOG_IDENTIFIER = "GenericConfigUpdater"
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 GCU_FIELD_OP_CONF_FILE = f"{SCRIPT_DIR}/gcu_field_operation_validators.conf.json"
 HOST_NAMESPACE = "localhost"
+PFC_WD_GLOBAL_FIELDS = {"detection_time", "restoration_time", "action"}
 
 
 class GenericConfigUpdaterError(Exception):
@@ -193,7 +194,7 @@ class ConfigWrapper:
         Some fields in ConfigDB are restricted and may not allow third-party addition, replacement, or removal.
         Because YANG only validates state and not transitions, this method helps to JsonPatch operations/transitions for the specified fields.
         """
-        patch = jsonpatch.JsonPatch.from_diff(old_config, target_config)
+        patch = self._field_operation_patch(old_config, target_config)
 
         # illegal_operations_to_fields_map['remove'] yields a list of fields for which `remove` is an illegal operation
         illegal_operations_to_fields_map = {
@@ -210,7 +211,6 @@ class ConfigWrapper:
                     raise IllegalPatchOperationError("Given patch operation is invalid. Operation: {} is illegal on field: {}".format(operation, field))
 
         self.illegal_dataacl_check(old_config, target_config)
-        self.illegal_hw_pfcwd_global_check(old_config, target_config)
 
         def _invoke_validating_function(cmd, jsonpatch_element):
             # cmd is in the format as <package/module name>.<method name>
@@ -286,23 +286,37 @@ class ConfigWrapper:
                             key, modified_common_dacl_table
                     ))
 
-    def illegal_hw_pfcwd_global_check(self, old_config, target_config):
-        '''
-        Block adding or changing a PFC_WD|GLOBAL field when the PFC watchdog runs in hardware.
-        orchagent drops the GLOBAL row in that mode, and GCU refuses to remove it afterwards.
-        '''
+    def _field_operation_patch(self, old_config, target_config):
+        """Check hardware GLOBAL fields and return the changes subject to the legacy field rules."""
         old_global = old_config.get("PFC_WD", {}).get("GLOBAL", {})
         target_global = target_config.get("PFC_WD", {}).get("GLOBAL", {})
-        changed = sorted(field for field, value in target_global.items() if old_global.get(field) != value)
-        if not changed:
-            return
+        changed = {key for key in target_global if target_global[key] != old_global.get(key)}
+        timers_changed = any(old_global.get(key) != target_global.get(key) for key in PFC_WD_GLOBAL_FIELDS)
+        # A table-level diff hides the individual port operations from the RDMA validator.
+        whole_port_table = not old_global and not target_global and (
+            ("PFC_WD" in old_config) != ("PFC_WD" in target_config))
+        if changed or timers_changed or whole_port_table:
+            from .field_operation_validators import read_statedb_entry
+            state_key = (self.scope, "PFC_WD_STATE_TABLE", "PFC_WD")
+            mechanism = read_statedb_entry(*state_key, "RECOVERY_MECHANISM")
+            if (mechanism or "").upper() == "HARDWARE":
+                if (timers_changed or whole_port_table) and read_statedb_entry(*state_key, "HW_CAPABLE") == "GLOBAL":
+                    changed -= PFC_WD_GLOBAL_FIELDS
+                    old_config = self._without_global_pfcwd_fields(old_config)
+                    target_config = self._without_global_pfcwd_fields(target_config)
+                if changed:
+                    raise IllegalPatchOperationError(
+                        "PFC_WD|GLOBAL {} is not supported with hardware based PFC watchdog".format(
+                            ", ".join(sorted(changed))))
+        return jsonpatch.JsonPatch.from_diff(old_config, target_config)
 
-        from . import field_operation_validators
-        mechanism = field_operation_validators.read_statedb_entry(
-            self.scope, "PFC_WD_STATE_TABLE", "PFC_WD", "RECOVERY_MECHANISM")
-        if (mechanism or "").upper() == "HARDWARE":
-            raise IllegalPatchOperationError(
-                "PFC_WD|GLOBAL {} is not supported with hardware based PFC watchdog".format(", ".join(changed)))
+    @staticmethod
+    def _without_global_pfcwd_fields(config):
+        # YANG validates these fields. Keep all other changes visible to the legacy
+        # validators, including port edits in the same table-level patch.
+        pfc_wd = config.get("PFC_WD", {})
+        other_fields = {k: v for k, v in pfc_wd.get("GLOBAL", {}).items() if k not in PFC_WD_GLOBAL_FIELDS}
+        return {**config, "PFC_WD": {**pfc_wd, "GLOBAL": other_fields}}
 
     def validate_lanes(self, config_db):
         if "PORT" not in config_db:
