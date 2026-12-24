@@ -2705,8 +2705,13 @@ save_counter_snapshot() {
     save_cmd "show interface counters" "interface.counters_$idx"
     save_cmd "show interface counters fec-stats" "interface.counters.fec-stats_$idx"
 
-    # Batch size selected to 8 to not overload CPU
-    local fec_histogram_batch_size=8
+    # Use half the available CPUs, with a minimum batch size of 1.
+    local fec_histogram_batch_size
+    fec_histogram_batch_size=$(( $(nproc) / 2 ))
+    if (( fec_histogram_batch_size < 1 )); then
+        fec_histogram_batch_size=1
+    fi
+
     local -a fec_histogram_pids=()
     local netdev iface pid
 
@@ -2730,7 +2735,7 @@ save_counter_snapshot() {
         fi
     done
 
-    # Wait for the final batch, which may contain fewer than eight commands.
+    # Wait for any remaining histogram jobs.
     for pid in "${fec_histogram_pids[@]}"; do
         wait "$pid"
     done
