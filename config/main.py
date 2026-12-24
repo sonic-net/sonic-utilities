@@ -41,11 +41,11 @@ from utilities_common.db import Db
 from utilities_common.intf_filter import expand_single_intf_filter
 from utilities_common import bgp_util
 import utilities_common.cli as clicommon
-import utilities_common.dhcp_relay_util as dhcp_relay_util
 from utilities_common.helper import get_port_pbh_binding, get_port_acl_binding, update_config, \
                                     is_sonic_environment_safe, get_sonic_environment_keys
 from utilities_common.general import load_db_config, load_module_from_source
 from .validated_config_db_connector import ValidatedConfigDBConnector
+from .removal import INTERFACE_TABLES, VNET_ROUTE_TABLES, check_config_removal
 import utilities_common.multi_asic as multi_asic_util
 from utilities_common.flock import try_lock
 from utilities_common import hft as hft_common
@@ -693,42 +693,22 @@ def get_interface_names_in_namespace(ctx, interface_name):
     return valid_intfs
 
 
-def del_interface_bind_to_vrf(config_db, vrf_name):
-    """del interface bind to vrf
-    """
-    tables = ['INTERFACE', 'PORTCHANNEL_INTERFACE', 'VLAN_INTERFACE', 'LOOPBACK_INTERFACE', 'VLAN_SUB_INTERFACE']
-    for table_name in tables:
-        interface_dict = config_db.get_table(table_name)
-        if interface_dict:
-            for interface_name in interface_dict:
-                if 'vrf_name' in interface_dict[interface_name] and vrf_name == interface_dict[interface_name]['vrf_name']:
-                    interface_ipaddresses = get_interface_ipaddresses(config_db, interface_name)
-                    for ipaddress in interface_ipaddresses:
-                        remove_router_interface_ip_address(config_db, interface_name, ipaddress)
-                    config_db.set_entry(table_name, interface_name, None)
+def _delete_interface_rows(config_db, after_removal):
+    """Remove the checked address rows before their parent interfaces."""
+    interfaces = [(table, key) for table, key in after_removal if table in INTERFACE_TABLES]
+    for table, key in interfaces:
+        if '|' in key:
+            config_db.set_entry(table, ConfigDBConnector.deserialize_key(key), None)
 
-
-def del_interface_bind_to_vnet(config_db, vnet_name):
-    """del interface bind to vnet
-    """
-    tables = ['INTERFACE', 'PORTCHANNEL_INTERFACE', 'VLAN_INTERFACE', 'LOOPBACK_INTERFACE', 'VLAN_SUB_INTERFACE']
-    for table_name in tables:
-        interface_dict = config_db.get_table(table_name)
-        if interface_dict:
-            for interface_name in interface_dict:
-                if ('vnet_name' in interface_dict[interface_name] and
-                        vnet_name == interface_dict[interface_name]['vnet_name']):
-                    interface_ipaddresses = get_interface_ipaddresses(config_db, interface_name)
-                    for ip in interface_ipaddresses:
-                        remove_router_interface_ip_address(config_db, interface_name, ip)
-                    config_db.set_entry(table_name, interface_name, None)
+    for table, key in interfaces:
+        if '|' not in key:
+            config_db.set_entry(table, key, None)
 
 
 def del_route_bind_to_vnet(config_db, vnet_name):
     """del all routes bind to vnet
     """
-    tables = ['VNET_ROUTE_TUNNEL', 'VNET_ROUTE']
-    for table_name in tables:
+    for table_name in VNET_ROUTE_TABLES:
         table_dict = config_db.get_table(table_name)
         if table_dict:
             for key in table_dict:
@@ -1749,21 +1729,6 @@ def update_sonic_environment():
         finally:
             if os.path.isfile(tmp_path):
                 os.remove(tmp_path)
-
-def remove_router_interface_ip_address(config_db, interface_name, ipaddress_to_remove):
-    table_name = get_interface_table_name(interface_name)
-    keys = config_db.get_keys(table_name)
-
-    for key in keys:
-        if not isinstance(key, tuple) or len(key) != 2:
-            continue
-
-        iface, ipaddress_string = key
-        if iface != interface_name:
-            continue
-
-        if ipaddress.ip_interface(ipaddress_string) == ipaddress_to_remove:
-            config_db.set_entry(table_name, (interface_name, ipaddress_string), None)
 
 def validate_ipv4_address(ctx, param, ip_addr):
     """Helper function to validate ipv4 address
@@ -3212,10 +3177,10 @@ def remove_portchannel(ctx, portchannel_name):
             ctx.fail("{} is invalid!, name should have prefix '{}' and suffix '{}'"
                      .format(portchannel_name, CFG_PORTCHANNEL_PREFIX, CFG_PORTCHANNEL_NO))
 
-        # Don't proceed if the port channel does not exist
-        if is_portchannel_present_in_db(db, portchannel_name) is False:
-            ctx.fail("{} is not present.".format(portchannel_name))
+    if not is_portchannel_present_in_db(db, portchannel_name):
+        ctx.fail("{} is not present.".format(portchannel_name))
 
+    if ADHOC_VALIDATION:
         # Dont let to remove port channel if vlan membership exists
         for k,v in db.get_table('VLAN_MEMBER'): # TODO: MISSING CONSTRAINT IN YANG MODEL
             if v == portchannel_name:
@@ -3225,8 +3190,7 @@ def remove_portchannel(ctx, portchannel_name):
             ctx.fail("Portchannel {} contains members. Remove members before deleting Portchannel!"
                      .format(portchannel_name))
 
-        # Dont proceed if the port channel is used in dhcp_relay
-        dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db, portchannel_name, 'interface')
+    check_config_removal(ctx, db, portchannel_name, 'PORTCHANNEL')
 
     try:
         db.set_entry('PORTCHANNEL', portchannel_name, None)
@@ -6997,7 +6961,6 @@ def remove(ctx, interface_name, ip_addr):
     table_name = get_interface_table_name(interface_name)
     if table_name == "":
         ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan/Loopback]")
-    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_ip', ip_address)
     interface_addresses = get_interface_ipaddresses(config_db, interface_name)
     # If we deleting the last IP entry of the interface, check whether a static route present for the RIF
     # before deleting the entry and also the RIF.
@@ -7025,16 +6988,19 @@ def remove(ctx, interface_name, ip_addr):
                         "Cannot remove the last IP entry of interface {}."
                         " A static {} route is still bound to the RIF."
                         .format(interface_name, ip_ver))
+    after_removal = check_config_removal(ctx, config_db, interface_name, 'interface_ip', ip_address)
     if multi_asic.is_multi_asic():
         command = ['sudo', 'ip', 'netns', 'exec', str(ctx.obj['namespace']), 'ip', 'neigh', 'flush', 'dev', str(interface_name), str(ip_address)]
     else:
         command = ['ip', 'neigh', 'flush', 'dev', str(interface_name), str(ip_address)]
     clicommon.run_command(command)
-    remove_router_interface_ip_address(config_db, interface_name, ip_address)
-    interface_addresses = get_interface_ipaddresses(config_db, interface_name)
-    if len(interface_addresses) == 0 and is_interface_bind_to_vrf(config_db, interface_name) is False and get_intf_ipv6_link_local_mode(ctx, interface_name, table_name) != "enable":
-        if table_name != "VLAN_SUB_INTERFACE":
-            config_db.set_entry(table_name, interface_name, None)
+    parent = (table_name, interface_name)
+    _delete_interface_rows(config_db, after_removal - {parent})
+    # Retain the interface if an address or binding appeared since the check.
+    if (parent in after_removal and not get_interface_ipaddresses(config_db, interface_name) and
+            not is_interface_bind_to_vrf(config_db, interface_name) and
+            get_intf_ipv6_link_local_mode(ctx, interface_name, table_name) != "enable"):
+        config_db.set_entry(table_name, interface_name, None)
 
 #
 # 'loopback-action' subcommand
@@ -7770,11 +7736,8 @@ def bind(ctx, interface_name, vrf_name):
             if (config_db.get_entry(table_name, interface_name).get('vrf_name') == vrf_name):
                 return
 
-    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_vrf_bind')
-    # Clean ip addresses if interface configured
-    interface_addresses = get_interface_ipaddresses(config_db, interface_name)
-    for ip_address in interface_addresses:
-        remove_router_interface_ip_address(config_db, interface_name, ip_address)
+    after_removal = check_config_removal(ctx, config_db, interface_name, 'interface_vrf_bind')
+    _delete_interface_rows(config_db, after_removal)
     if table_name == "VLAN_SUB_INTERFACE":
         subintf_entry = config_db.get_entry(table_name, interface_name)
         if (isVnet):
@@ -7833,7 +7796,7 @@ def unbind(ctx, interface_name):
 
     if is_interface_bind_to_vrf(config_db, interface_name) is False:
         return
-    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_vrf_unbind')
+    after_removal = check_config_removal(ctx, config_db, interface_name, 'interface_vrf_unbind')
     if table_name == "VLAN_SUB_INTERFACE":
         subintf_entry = config_db.get_entry(table_name, interface_name)
         if 'vrf_name' in subintf_entry:
@@ -7841,9 +7804,7 @@ def unbind(ctx, interface_name):
         elif 'vnet_name' in subintf_entry:
             subintf_entry.pop('vnet_name')
 
-    interface_ipaddresses = get_interface_ipaddresses(config_db, interface_name)
-    for ipaddress in interface_ipaddresses:
-        remove_router_interface_ip_address(config_db, interface_name, ipaddress)
+    _delete_interface_rows(config_db, after_removal)
     if table_name == "VLAN_SUB_INTERFACE":
         # First delete subinterface, once subinterface deletion successful,
         # recreate same with same config on default vrf
@@ -7863,8 +7824,6 @@ def unbind(ctx, interface_name):
             time.sleep(0.01)
         state_db.close(state_db.STATE_DB)
         config_db.set_entry(table_name, interface_name, subintf_entry)
-    else:
-        config_db.set_entry(table_name, interface_name, None)
 
     click.echo("Interface {} IP disabled and address(es) removed due to unbinding VRF.".format(interface_name))
 #
@@ -8905,15 +8864,14 @@ def del_vrf(ctx, vrf_name):
         syslog_vrf = syslog_data.get("vrf")
         if syslog_vrf == syslog_vrf_dev:
             ctx.fail("Failed to remove VRF device: {} is in use by SYSLOG_SERVER|{}".format(syslog_vrf, syslog_entry))
-    # Dont proceed if the vrf is used in dhcp_relay
-    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, vrf_name, 'vrf')
 
     if not is_vrf_exists(config_db, vrf_name):
         ctx.fail("VRF {} does not exist!".format(vrf_name))
     elif is_mgmt:
         vrf_delete_management_vrf(config_db)
     else:
-        del_interface_bind_to_vrf(config_db, vrf_name)
+        after_removal = check_config_removal(ctx, config_db, vrf_name, 'VRF')
+        _delete_interface_rows(config_db, after_removal)
         try:
             config_db.set_entry('VRF', vrf_name, None)
         except JsonPatchConflict as e:
@@ -10139,25 +10097,17 @@ def add_loopback(ctx, loopback_name):
 @click.pass_context
 def del_loopback(ctx, loopback_name):
     config_db = ValidatedConfigDBConnector(ctx.obj['db'])
-    lo_config_db = config_db.get_table('LOOPBACK_INTERFACE')
 
-    if ADHOC_VALIDATION:
-        if is_loopback_name_valid(loopback_name) is False:
-            ctx.fail("{} is invalid, name should have prefix '{}' and suffix '{}' "
-                    .format(loopback_name, CFG_LOOPBACK_PREFIX, CFG_LOOPBACK_NO))
-        lo_intfs = [k for k, v in lo_config_db.items() if type(k) != tuple]
-        if loopback_name not in lo_intfs:
-            ctx.fail("{} does not exist".format(loopback_name))
+    if ADHOC_VALIDATION and not is_loopback_name_valid(loopback_name):
+        ctx.fail("{} is invalid, name should have prefix '{}' and suffix '{}' "
+                 .format(loopback_name, CFG_LOOPBACK_PREFIX, CFG_LOOPBACK_NO))
+    if loopback_name not in config_db.get_keys('LOOPBACK_INTERFACE'):
+        ctx.fail("{} does not exist".format(loopback_name))
 
-    # Dont proceed if the loopback is used in dhcp_relay
-    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, loopback_name, 'interface')
-
-    ips = [ k[1] for k in lo_config_db if type(k) == tuple and k[0] == loopback_name ]
-    for ip in ips:
-        config_db.set_entry('LOOPBACK_INTERFACE', (loopback_name, ip), None)
+    after_removal = check_config_removal(ctx, config_db, loopback_name, 'LOOPBACK_INTERFACE')
 
     try:
-        config_db.set_entry('LOOPBACK_INTERFACE', loopback_name, None)
+        _delete_interface_rows(config_db, after_removal)
     except JsonPatchConflict:
         ctx.fail("{} does not exist".format(loopback_name))
 
@@ -11520,8 +11470,8 @@ def del_vnet(db, vnet_name):
     if not is_vnet_exists(config_db, vnet_name):
         ctx.fail("VNET {} does not exist!".format(vnet_name))
     else:
-        dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, vnet_name, 'vnet')
-        del_interface_bind_to_vnet(config_db, vnet_name)
+        after_removal = check_config_removal(ctx, config_db, vnet_name, 'VNET')
+        _delete_interface_rows(config_db, after_removal)
         del_route_bind_to_vnet(config_db, vnet_name)
 
         try:

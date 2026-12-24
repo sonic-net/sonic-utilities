@@ -1,13 +1,13 @@
 from utilities_common.redis_transport import cli_uses_unix_socket
 import click
 import utilities_common.cli as clicommon
-import utilities_common.dhcp_relay_util as dhcp_relay_util
 import utilities_common.multi_asic as multi_asic_util
 from sonic_py_common import multi_asic
 
 from jsonpatch import JsonPatchConflict
 from time import sleep
 from .utils import log
+from .removal import check_config_removal
 from .validated_config_db_connector import ValidatedConfigDBConnector
 from . import stp
 
@@ -156,13 +156,6 @@ def disable_stp_on_vlan_port(db, vlan, port):
             db.set_entry('STP_PORT', port, None)
 
 
-def disable_stp_on_vlan(db, vlan_interface):
-    db.set_entry('STP_VLAN', vlan_interface, None)
-    stp_intf_list = stp.get_intf_list_from_stp_vlan_intf_table(db, vlan_interface)
-    for intf_name in stp_intf_list:
-        key = vlan_interface + "|" + intf_name
-        db.set_entry('STP_VLAN_PORT', key, None)
-
 @vlan.command('del')
 @click.argument('vid', metavar='<vid>', required=True)
 @click.option('-m', '--multiple', is_flag=True, help="Add Multiple Vlan(s) in Range or in Comma separated list")
@@ -188,46 +181,49 @@ def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
         vid_list.append(int(vid))
 
     if ADHOC_VALIDATION:
-        for vid in vid_list:
+        interfaces = {key[0] if isinstance(key, tuple) else key for key in db.cfgdb.get_keys('VLAN_INTERFACE')}
+        members = {vlan for vlan, _ in db.cfgdb.get_keys('VLAN_MEMBER')}
+        mappings = {}
+        for key, entry in db.cfgdb.get_table('VXLAN_TUNNEL_MAP').items():
+            mappings.setdefault(entry['vlan'], key)
+
+        vlans = []
+        for vid in dict.fromkeys(vid_list):
             log.log_info("'vlan del {}' executing...".format(vid))
 
             if not clicommon.is_vlanid_in_range(vid):
                 ctx.fail("Invalid VLAN ID {} (2-4094)".format(vid))
 
-            # Multiple VLANs needs to be referenced
             vlan = 'Vlan{}'.format(vid)
 
             if clicommon.check_if_vlanid_exist(db.cfgdb, vlan) is False:
                 ctx.fail("{} does not exist".format(vlan))
 
-            intf_table = db.cfgdb.get_table('VLAN_INTERFACE')
-            for intf_key in intf_table:
-                if ((type(
-                    intf_key) is str and intf_key == 'Vlan{}'.format(vid)) or  # TODO: MISSING CONSTRAINT IN YANG MODEL
-                        (type(intf_key) is tuple and intf_key[0] == 'Vlan{}'.format(vid))):
-                    ctx.fail("{} can not be removed. First remove IP addresses assigned to this VLAN".format(vlan))
+            if vlan in interfaces:
+                ctx.fail("{} can not be removed. First remove IP addresses assigned to this VLAN".format(vlan))
 
-            keys = [(k, v) for k, v in db.cfgdb.get_table('VLAN_MEMBER') if k == 'Vlan{}'.format(vid)]
-
-            if keys:  # TODO: MISSING CONSTRAINT IN YANG MODEL
+            if vlan in members:
                 ctx.fail("VLAN ID {} can not be removed. First remove all members assigned to this VLAN.".format(vid))
 
-            vxlan_table = db.cfgdb.get_table('VXLAN_TUNNEL_MAP')
-            for vxmap_key, vxmap_data in vxlan_table.items():
-                if vxmap_data['vlan'] == 'Vlan{}'.format(vid):
-                    ctx.fail("vlan: {} can not be removed. "
-                             "First remove vxlan mapping '{}' assigned to VLAN".format(
-                              vid, '|'.join(vxmap_key)))
+            if vlan in mappings:
+                ctx.fail("vlan: {} can not be removed. First remove vxlan mapping '{}' assigned to VLAN".format(
+                    vid, '|'.join(mappings[vlan])))
+            vlans.append(vlan)
 
-            dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db.cfgdb, vlan, 'vlan')
+        # Check the complete selection before changing CONFIG_DB, counters or services.
+        after_removal = check_config_removal(ctx, db.cfgdb, vlans, 'VLAN')
+        for table, key in after_removal:
+            if table == 'STP_VLAN_PORT':
+                db.cfgdb.set_entry(table, key, None)
+
+        for vlan in vlans:
+            if ('STP_VLAN', vlan) in after_removal:
+                db.cfgdb.set_entry('STP_VLAN', vlan, None)
             # Legacy DHCP servers in the VLAN entry are removed with it
             set_dhcp_relay_table('VLAN', db.cfgdb, vlan, None)
 
             delete_db_entry("DHCPv6_COUNTER_TABLE|{}".format(vlan), db.db, db.db.STATE_DB)
             delete_db_entry("DHCP_COUNTER_TABLE|{}".format(vlan), db.db, db.db.STATE_DB)
-
-            # Delete STP_VLAN & STP_VLAN_PORT entries when VLAN is deleted.
-            disable_stp_on_vlan(db.cfgdb, 'Vlan{}'.format(vid))
 
     vlans = db.cfgdb.get_keys('VLAN')
     if not vlans:

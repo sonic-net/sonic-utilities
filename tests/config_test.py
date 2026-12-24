@@ -3842,10 +3842,73 @@ class TestConfigLoopback(object):
         assert result.exit_code != 0
         assert "Loopbax1 is invalid, name should have prefix 'Loopback' and suffix '<0-999>'" in result.output
 
-    def test_del_loopback_with_dhcpv4_relay_entry(self):
+    @pytest.mark.parametrize("table,key,field,value", [
+        ("NTP", "global", "src_intf", ["Loopback10", "Loopback1"]),
+        ("TACPLUS", "global", "src_intf", "Loopback1"),
+        ("RADIUS_SERVER", "192.0.2.1", "src_intf", "Loopback1"),
+        ("SFLOW", "global", "agent_id", "Loopback1"),
+        ("ROUTE_MAP", ("MAP", "10"), "match_interface", "Loopback1"),
+        ("BGP_NEIGHBOR", ("default", "192.0.2.1"), "local_addr", "Loopback1"),
+        ("BGP_PEER_GROUP", ("default", "PEERS"), "local_addr", "Loopback1"),
+    ])
+    def test_del_referenced_loopback_keeps_addresses(self, empty_config_db, table, key, field, value):
+        db = empty_config_db
+        runner = CliRunner()
+        command = config.config.commands["loopback"].commands["del"]
+        address = ("Loopback1", "10.0.0.1/32")
+        db.cfgdb.set_entry("LOOPBACK_INTERFACE", "Loopback1", {"NULL": "NULL"})
+        db.cfgdb.set_entry("LOOPBACK_INTERFACE", "Loopback10", {"NULL": "NULL"})
+        db.cfgdb.set_entry("LOOPBACK_INTERFACE", address, {"NULL": "NULL"})
+        if table in ("BGP_NEIGHBOR", "BGP_PEER_GROUP"):
+            db.cfgdb.set_entry("BGP_GLOBALS", "default", {"local_asn": "65001"})
+        db.cfgdb.set_entry(table, key, {field: value})
+
+        result = runner.invoke(command, ["Loopback1"], obj={"db": db.cfgdb})
+        assert result.exit_code == 2, result.output
+        row = "|".join(key) if isinstance(key, tuple) else key
+        assert f"/{table}/{row}/{field}" in result.output
+        assert "/LOOPBACK_INTERFACE/" not in result.output
+        assert address in db.cfgdb.get_keys("LOOPBACK_INTERFACE")
+        assert "Loopback1" in db.cfgdb.get_keys("LOOPBACK_INTERFACE")
+
+        db.cfgdb.set_entry(table, key, None)
+        db.cfgdb.set_entry("NTP", "global", {"src_intf": ["Loopback10"]})
+        result = runner.invoke(command, ["Loopback1"], obj={"db": db.cfgdb})
+        assert result.exit_code == 0, result.output
+        assert address not in db.cfgdb.get_keys("LOOPBACK_INTERFACE")
+        assert "Loopback1" not in db.cfgdb.get_keys("LOOPBACK_INTERFACE")
+        assert "Loopback10" in db.cfgdb.get_keys("LOOPBACK_INTERFACE")
+
+    def test_del_loopback_stops_on_reference_lookup_error(self, empty_config_db):
+        db = empty_config_db
+        db.cfgdb.set_entry("LOOPBACK_INTERFACE", "Loopback1", {"NULL": "NULL"})
+        db.cfgdb.set_entry("LOOPBACK_INTERFACE", ("Loopback1", "10.0.0.1/32"), {"NULL": "NULL"})
+        command = config.config.commands["loopback"].commands["del"]
+        error = config.sonic_yang.SonicYangException("Data Loading Failed")
+        with mock.patch("config.removal.PathAddressing.find_ref_paths", side_effect=error), \
+                mock.patch.object(db.cfgdb, "set_entry") as write:
+            result = CliRunner().invoke(command, ["Loopback1"], obj={"db": db.cfgdb})
+        assert result.exit_code == 2
+        assert "failed to check YANG references" in result.output
+        write.assert_not_called()
+
+    def test_del_loopback_with_incomplete_relay(self, empty_config_db):
+        db = empty_config_db.cfgdb
+        db.set_entry("LOOPBACK_INTERFACE", "Loopback1", {"NULL": "NULL"})
+        db.set_entry("VLAN", "Vlan100", {"vlanid": "100"})
+        db.set_entry("DHCPV4_RELAY", "Vlan100", {"source_interface": "Loopback1"})
+        command = config.config.commands["loopback"].commands["del"]
+        with mock.patch.object(db, "set_entry") as write:
+            result = CliRunner().invoke(command, ["Loopback1"], obj={"db": db})
+        assert result.exit_code == 2, result.output
+        assert "failed to check YANG references" in result.output
+        assert "Remove these references first:" not in result.output
+        write.assert_not_called()
+
+    def test_del_loopback_with_dhcpv4_relay_entry(self, empty_config_db):
         config.ADHOC_VALIDATION = True
         runner = CliRunner()
-        db = Db()
+        db = empty_config_db
         obj = {'db': db.cfgdb}
 
         result = runner.invoke(config.config.commands["loopback"].commands["add"], ["Loopback1"], obj=obj)
@@ -3857,6 +3920,8 @@ class TestConfigLoopback(object):
         # Enable has_sonic_dhcpv4_relay flag
         db.cfgdb.set_entry("DEVICE_METADATA", "localhost", {"has_sonic_dhcpv4_relay": "True"})
 
+        db.cfgdb.set_entry("VLAN", "Vlan100", {"vlanid": "100"})
+        db.cfgdb.set_entry("NTP", "global", {"src_intf": ["Loopback1"]})
         db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan100", {
             "dhcpv4_servers": ["192.0.2.100"],
             "source_interface": "Loopback1"
@@ -3866,10 +3931,10 @@ class TestConfigLoopback(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code != 0
-        assert "Error: Interface 'Loopback1' is in use by Vlan100, remove it first: " \
-               "config dhcpv4_relay del Vlan100 --source-interface" in result.output
-
-        db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan200", None)
+        assert result.output.endswith("Error: Cannot remove Loopback1. Remove these references first:\n"
+                                      "/DHCPV4_RELAY/Vlan100/source_interface\n"
+                                      "/NTP/global/src_intf/0\n")
+        assert "Loopback1" in db.cfgdb.get_keys("LOOPBACK_INTERFACE")
 
     @patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry", mock.Mock(return_value=True))
     @patch("validated_config_db_connector.device_info.is_yang_config_validation_enabled", mock.Mock(return_value=True))
