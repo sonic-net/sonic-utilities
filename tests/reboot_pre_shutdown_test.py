@@ -52,7 +52,7 @@ def _write_executable(path, body):
     path.chmod(0o700)
 
 
-def _build_reboot_sandbox(tmp_path, stop_after_precheck):
+def _build_reboot_sandbox(tmp_path, stop_after_precheck, run_platform_reboot=False):
     """Build a PATH sandbox around a copied reboot script."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -92,6 +92,13 @@ def _build_reboot_sandbox(tmp_path, stop_after_precheck):
             'if [ -x ${DEVPATH}/${PLATFORM}/${PLAT_REBOOT} ]; then'
         ),
     }
+    if run_platform_reboot:
+        # Let the platform reboot tool run, but still never the OS-level reboot.
+        del replacements['if [ -x ${DEVPATH}/${PLATFORM}/${PLAT_REBOOT} ]; then']
+        replacements['VERBOSE=yes debug "Issuing OS-level reboot ..." >&2'] = (
+            'echo "UNREACHABLE-OS-REBOOT" >> "$REBOOT_TEST_CALL_LOG"\n'
+            'exit 99'
+        )
     for old, new in replacements.items():
         assert script.count(old) == 1
         script = script.replace(old, new)
@@ -169,9 +176,14 @@ esac""",
     (platform_dir / "asic.conf").write_text(
         'NUM_ASIC="${REBOOT_TEST_NUM_ASIC:-1}"\n'
     )
+    if run_platform_reboot:
+        _write_executable(
+            platform_dir / "platform_reboot",
+            'echo "platform-reboot${*:+ $*}" >> "$REBOOT_TEST_CALL_LOG"',
+        )
     _write_executable(
         bin_dir / "logger",
-        "exit 0",
+        'echo "logger $*" >> "$REBOOT_TEST_CALL_LOG"' if run_platform_reboot else "exit 0",
     )
     _write_executable(bin_dir / "logname", "echo root")
     for command in ("touch", "rm"):
@@ -260,6 +272,12 @@ def reboot_sandbox(tmp_path):
 def full_reboot_sandbox(tmp_path):
     """Run the copied script through its safe pre-shutdown exit."""
     return _build_reboot_sandbox(tmp_path, stop_after_precheck=False)
+
+
+@pytest.fixture
+def platform_reboot_sandbox(tmp_path):
+    """Run the copied script through a stub platform reboot tool."""
+    return _build_reboot_sandbox(tmp_path, stop_after_precheck=False, run_platform_reboot=True)
 
 
 def _run_reboot(sandbox, arguments, **environment):
@@ -672,6 +690,18 @@ def test_plain_reboot_still_runs_firmware_auto_update_handler(full_reboot_sandbo
     assert calls.index("platform-fw-au-reboot-handle reboot-under-test") < calls.index(
         "platform-update-reboot-cause"
     )
+
+
+def test_plain_reboot_syncs_right_before_platform_reboot_tool(platform_reboot_sandbox):
+    result, calls = _run_reboot(platform_reboot_sandbox, [])
+
+    assert result.returncode == 99
+    assert "UNREACHABLE-OS-REBOOT" in calls
+    platform_reboot = calls.index("platform-reboot")
+    assert calls[platform_reboot - 2:platform_reboot] == [
+        "logger Rebooting with platform test-platform specific tool ...",
+        "sync",
+    ]
 
 
 def test_switch_host_pre_shutdown_skips_platform_hook(full_reboot_sandbox):
