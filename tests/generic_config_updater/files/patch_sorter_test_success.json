@@ -4269,6 +4269,396 @@
                     "value": "up"
                 }
             ]
+        ],
+        "expected_changes_alternatives": [
+            [
+                [
+                    {
+                        "op": "replace",
+                        "path": "/ACL_TABLE/EVERFLOW/ports",
+                        "value": [
+                            "Ethernet64",
+                            "Ethernet68",
+                            "Ethernet72"
+                        ]
+                    }
+                ],
+                [
+                    {
+                        "op": "replace",
+                        "path": "/ACL_TABLE/EVERFLOWV6/ports",
+                        "value": [
+                            "Ethernet64",
+                            "Ethernet68",
+                            "Ethernet72"
+                        ]
+                    }
+                ],
+                [
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.33",
+                        "value": {
+                            "admin_status": "up",
+                            "asn": "64001",
+                            "holdtime": "10",
+                            "keepalive": "3",
+                            "local_addr": "10.0.0.32",
+                            "name": "ARISTA01T0",
+                            "nhopself": "0",
+                            "rrclient": "0"
+                        }
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::42",
+                        "value": {
+                            "admin_status": "up",
+                            "asn": "64001",
+                            "holdtime": "10",
+                            "keepalive": "3",
+                            "local_addr": "fc00::41",
+                            "name": "ARISTA01T0",
+                            "nhopself": "0",
+                            "rrclient": "0"
+                        }
+                    }
+                ],
+                [
+                    {
+                        "op": "add",
+                        "path": "/BUFFER_PG/Ethernet64|3-4",
+                        "value": {
+                            "profile": "pg_lossless_40000_40m_profile"
+                        }
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BUFFER_PG/Ethernet64|0",
+                        "value": {
+                            "profile": "ingress_lossy_profile"
+                        }
+                    }
+                ],
+                [
+                    {
+                        "op": "add",
+                        "path": "/DEVICE_NEIGHBOR/Ethernet64",
+                        "value": {
+                            "name": "ARISTA01T0",
+                            "port": "Ethernet1"
+                        }
+                    }
+                ],
+                [
+                    {
+                        "op": "add",
+                        "path": "/PORT_QOS_MAP/Ethernet64",
+                        "value": {
+                            "dscp_to_tc_map": "AZURE",
+                            "pfc_enable": "3,4",
+                            "pfc_to_queue_map": "AZURE",
+                            "tc_to_pg_map": "AZURE",
+                            "tc_to_queue_map": "AZURE"
+                        }
+                    }
+                ],
+                [
+                    {
+                        "op": "add",
+                        "path": "/BUFFER_QUEUE/Ethernet64|0-2",
+                        "value": {
+                            "profile": "egress_lossy_profile"
+                        }
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BUFFER_QUEUE/Ethernet64|3-4",
+                        "value": {
+                            "profile": "egress_lossless_profile"
+                        }
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BUFFER_QUEUE/Ethernet64|5-6",
+                        "value": {
+                            "profile": "egress_lossy_profile"
+                        }
+                    }
+                ],
+                [
+                    {
+                        "op": "add",
+                        "path": "/INTERFACE/Ethernet64",
+                        "value": {}
+                    }
+                ],
+                [
+                    {
+                        "op": "add",
+                        "path": "/INTERFACE/Ethernet64|10.0.0.32~131",
+                        "value": {}
+                    },
+                    {
+                        "op": "add",
+                        "path": "/INTERFACE/Ethernet64|FC00::41~1126",
+                        "value": {}
+                    }
+                ],
+                [
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.1/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.5/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.9/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.13/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.17/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.21/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.25/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.29/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.35/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.37/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.39/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.41/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.43/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.45/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.47/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.49/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.51/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.53/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.55/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.57/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.59/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.61/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/10.0.0.63/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::1a/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::2/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::2a/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::3a/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::4a/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::4e/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::5a/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::5e/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::6a/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::6e/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::7a/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::7e/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::12/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::22/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::32/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::46/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::52/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::56/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::62/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::66/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::72/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::76/admin_status",
+                        "value": "up"
+                    },
+                    {
+                        "op": "add",
+                        "path": "/BGP_NEIGHBOR/fc00::a/admin_status",
+                        "value": "up"
+                    }
+                ],
+                [
+                    {
+                        "op": "add",
+                        "path": "/CABLE_LENGTH/AZURE/Ethernet64",
+                        "value": "40m"
+                    }
+                ],
+                [
+                    {
+                        "op": "replace",
+                        "path": "/PORT/Ethernet64/description",
+                        "value": "ARISTA01T0:Ethernet1"
+                    }
+                ],
+                [
+                    {
+                        "op": "add",
+                        "path": "/PORT/Ethernet64/admin_status",
+                        "value": "up"
+                    }
+                ]
+            ]
         ]
     },
     "REMOVE_RACK": {
@@ -5710,6 +6100,297 @@
                     "op": "remove",
                     "path": "/PORT_QOS_MAP/Ethernet64"
                 }
+            ]
+        ],
+        "expected_changes_alternatives": [
+            [
+                [
+                    {
+                        "op": "replace",
+                        "path": "/ACL_TABLE/EVERFLOW/ports",
+                        "value": [
+                            "Ethernet68",
+                            "Ethernet72"
+                        ]
+                    }
+                ],
+                [
+                    {
+                        "op": "replace",
+                        "path": "/ACL_TABLE/EVERFLOWV6/ports",
+                        "value": [
+                            "Ethernet68",
+                            "Ethernet72"
+                        ]
+                    }
+                ],
+                [
+                    {
+                        "op": "remove",
+                        "path": "/INTERFACE/Ethernet64|10.0.0.32~131"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/INTERFACE/Ethernet64|FC00::41~1126"
+                    }
+                ],
+                [
+                    {
+                        "op": "remove",
+                        "path": "/INTERFACE/Ethernet64"
+                    }
+                ],
+                [
+                    {
+                        "op": "remove",
+                        "path": "/DEVICE_NEIGHBOR/Ethernet64"
+                    }
+                ],
+                [
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.33"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::42"
+                    }
+                ],
+                [
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.1/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.5/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.9/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.13/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.17/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.21/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.25/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.29/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.35/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.37/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.39/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.41/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.43/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.45/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.47/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.49/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.51/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.53/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.55/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.57/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.59/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.61/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/10.0.0.63/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::1a/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::2/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::2a/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::3a/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::4a/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::4e/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::5a/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::5e/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::6a/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::6e/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::7a/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::7e/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::12/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::22/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::32/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::46/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::52/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::56/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::62/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::66/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::72/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::76/admin_status"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BGP_NEIGHBOR/fc00::a/admin_status"
+                    }
+                ],
+                [
+                    {
+                        "op": "remove",
+                        "path": "/CABLE_LENGTH/AZURE/Ethernet64"
+                    }
+                ],
+                [
+                    {
+                        "op": "replace",
+                        "path": "/PORT/Ethernet64/description",
+                        "value": "fortyGigE0/64"
+                    }
+                ],
+                [
+                    {
+                        "op": "remove",
+                        "path": "/PORT/Ethernet64/admin_status"
+                    }
+                ],
+                [
+                    {
+                        "op": "remove",
+                        "path": "/BUFFER_QUEUE/Ethernet64|0-2"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BUFFER_QUEUE/Ethernet64|3-4"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BUFFER_QUEUE/Ethernet64|5-6"
+                    }
+                ],
+                [
+                    {
+                        "op": "remove",
+                        "path": "/BUFFER_PG/Ethernet64|3-4"
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/BUFFER_PG/Ethernet64|0"
+                    }
+                ],
+                [
+                    {
+                        "op": "remove",
+                        "path": "/PORT_QOS_MAP/Ethernet64"
+                    }
+                ]
             ]
         ]
     },
