@@ -3196,8 +3196,9 @@ def add_portchannel(ctx, portchannel_name, min_links, fallback, fast_rate):
 
 @portchannel.command('del')
 @click.argument('portchannel_name', metavar='<portchannel_name>', required=True)
+@dhcp_relay_util.force_option
 @click.pass_context
-def remove_portchannel(ctx, portchannel_name):
+def remove_portchannel(ctx, portchannel_name, force):
     """Remove port channel"""
 
     db = ValidatedConfigDBConnector(ctx.obj['db'])
@@ -3226,7 +3227,7 @@ def remove_portchannel(ctx, portchannel_name):
                      .format(portchannel_name))
 
         # Dont proceed if the port channel is used in dhcp_relay
-        dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db, portchannel_name, 'interface')
+        dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db, portchannel_name, 'interface', force=force)
 
     try:
         db.set_entry('PORTCHANNEL', portchannel_name, None)
@@ -6975,8 +6976,9 @@ def add_interface_ip(ctx, interface_name, ip_addr, gw, secondary):
 @ip.command()
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument("ip_addr", metavar="<ip_addr>", required=True)
+@dhcp_relay_util.force_option
 @click.pass_context
-def remove(ctx, interface_name, ip_addr):
+def remove(ctx, interface_name, ip_addr, force):
     """Remove an IP address from the interface"""
     # Get the config_db connector
     config_db = ValidatedConfigDBConnector(ctx.obj['config_db'])
@@ -6997,7 +6999,8 @@ def remove(ctx, interface_name, ip_addr):
     table_name = get_interface_table_name(interface_name)
     if table_name == "":
         ctx.fail("'interface_name' is not valid. Valid names [Ethernet/PortChannel/Vlan/Loopback]")
-    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_ip', ip_address)
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_ip', ip_address,
+                                                  force=force)
     interface_addresses = get_interface_ipaddresses(config_db, interface_name)
     # If we deleting the last IP entry of the interface, check whether a static route present for the RIF
     # before deleting the entry and also the RIF.
@@ -7737,8 +7740,9 @@ def vrf(ctx):
 @vrf.command()
 @click.argument('interface_name', metavar='<interface_name>', required=True)
 @click.argument('vrf_name', metavar='<vrf_name>', required=True)
+@dhcp_relay_util.force_option
 @click.pass_context
-def bind(ctx, interface_name, vrf_name):
+def bind(ctx, interface_name, vrf_name, force):
     """Bind the interface to VRF"""
     # Get the config_db connector
     config_db = ctx.obj['config_db']
@@ -7770,7 +7774,7 @@ def bind(ctx, interface_name, vrf_name):
             if (config_db.get_entry(table_name, interface_name).get('vrf_name') == vrf_name):
                 return
 
-    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_vrf_bind')
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_vrf_bind', force=force)
     # Clean ip addresses if interface configured
     interface_addresses = get_interface_ipaddresses(config_db, interface_name)
     for ip_address in interface_addresses:
@@ -7816,8 +7820,9 @@ def bind(ctx, interface_name, vrf_name):
 #
 @vrf.command()
 @click.argument('interface_name', metavar='<interface_name>', required=True)
+@dhcp_relay_util.force_option
 @click.pass_context
-def unbind(ctx, interface_name):
+def unbind(ctx, interface_name, force):
     """Unbind the interface to VRF"""
     # Get the config_db connector
     config_db = ctx.obj['config_db']
@@ -7833,7 +7838,7 @@ def unbind(ctx, interface_name):
 
     if is_interface_bind_to_vrf(config_db, interface_name) is False:
         return
-    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_vrf_unbind')
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, interface_name, 'interface_vrf_unbind', force=force)
     if table_name == "VLAN_SUB_INTERFACE":
         subintf_entry = config_db.get_entry(table_name, interface_name)
         if 'vrf_name' in subintf_entry:
@@ -8882,8 +8887,9 @@ def add_vrf(ctx, vrf_name):
 
 @vrf.command('del')
 @click.argument('vrf_name', metavar='<vrf_name>', required=True)
+@dhcp_relay_util.force_option
 @click.pass_context
-def del_vrf(ctx, vrf_name):
+def del_vrf(ctx, vrf_name, force):
     """Del vrf"""
     config_db = ValidatedConfigDBConnector(ctx.obj['config_db'])
     if not vrf_name.startswith("Vrf") and not (vrf_name == 'mgmt') and not (vrf_name == 'management'):
@@ -8906,7 +8912,7 @@ def del_vrf(ctx, vrf_name):
         if syslog_vrf == syslog_vrf_dev:
             ctx.fail("Failed to remove VRF device: {} is in use by SYSLOG_SERVER|{}".format(syslog_vrf, syslog_entry))
     # Dont proceed if the vrf is used in dhcp_relay
-    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, vrf_name, 'vrf')
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, vrf_name, 'vrf', force=force)
 
     if not is_vrf_exists(config_db, vrf_name):
         ctx.fail("VRF {} does not exist!".format(vrf_name))
@@ -10136,8 +10142,9 @@ def add_loopback(ctx, loopback_name):
 
 @loopback.command('del')
 @click.argument('loopback_name', metavar='<loopback_name>', required=True)
+@dhcp_relay_util.force_option
 @click.pass_context
-def del_loopback(ctx, loopback_name):
+def del_loopback(ctx, loopback_name, force):
     config_db = ValidatedConfigDBConnector(ctx.obj['db'])
     lo_config_db = config_db.get_table('LOOPBACK_INTERFACE')
 
@@ -10150,7 +10157,7 @@ def del_loopback(ctx, loopback_name):
             ctx.fail("{} does not exist".format(loopback_name))
 
     # Dont proceed if the loopback is used in dhcp_relay
-    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, loopback_name, 'interface')
+    dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, loopback_name, 'interface', force=force)
 
     ips = [ k[1] for k in lo_config_db if type(k) == tuple and k[0] == loopback_name ]
     for ip in ips:
@@ -11505,8 +11512,9 @@ def add_vnet(db, vnet_name, vni, vxlan_tunnel, peer_list, guid, scope, advertise
 
 @vnet.command('del')
 @click.argument('vnet_name', metavar='<vnet_name>', required=True)
+@dhcp_relay_util.force_option
 @clicommon.pass_db
-def del_vnet(db, vnet_name):
+def del_vnet(db, vnet_name, force):
     """Del Vnet"""
     ctx = click.get_current_context()
 
@@ -11520,7 +11528,7 @@ def del_vnet(db, vnet_name):
     if not is_vnet_exists(config_db, vnet_name):
         ctx.fail("VNET {} does not exist!".format(vnet_name))
     else:
-        dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, vnet_name, 'vnet')
+        dhcp_relay_util.check_dhcp_relay_dependencies(ctx, config_db, vnet_name, 'vnet', force=force)
         del_interface_bind_to_vnet(config_db, vnet_name)
         del_route_bind_to_vnet(config_db, vnet_name)
 
