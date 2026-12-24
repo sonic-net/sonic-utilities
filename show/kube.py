@@ -45,7 +45,7 @@ def config(db):
             # (<header name>, <field name>, <default val>)
             ("ip", "ip" "", False),
             ("port", "port", "6443"),
-            ("insecure", "insecure", "True"),
+            ("insecure", "insecure", "False"),
             ("disable","disable", "False")
             ]
 

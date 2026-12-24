@@ -1,4 +1,5 @@
 import mock
+import pytest
 
 from click.testing import CliRunner
 from utilities_common.db import Db
@@ -40,13 +41,13 @@ ip           port    insecure    disable
 show_server_output_5="""\
 ip           port    insecure    disable
 -----------  ------  ----------  ---------
-10.10.10.11  6443    True        False
+10.10.10.11  6443    False       False
 """
 
 show_server_output_6="""\
 ip           port    insecure    disable
 -----------  ------  ----------  ---------
-10.3.157.24  6443    True        False
+10.3.157.24  6443    False       False
 """
 
 empty_server_status="""\
@@ -147,6 +148,49 @@ class TestKube(object):
 
         result = runner.invoke(show.cli.commands["kubernetes"].commands["server"].commands["config"], [], obj=db)
         self.__check_res(result, "show command default value", show_server_output_6)
+        assert db.cfgdb.get_entry("KUBERNETES_MASTER", "SERVER") == {"ip": "10.3.157.24"}
+
+    @pytest.mark.parametrize("command, argument, expected_value", [
+        ("ip", "10.10.10.11", "10.10.10.11"),
+        ("port", "7777", "7777"),
+        ("disable", "on", "True"),
+    ])
+    @pytest.mark.parametrize("initial_config, expected_insecure", [
+        ({}, "False"),
+        ({"ip": "10.3.157.24", "port": "6443", "disable": "False"}, "False"),
+        ({"ip": "10.3.157.24", "port": "6443", "disable": "False", "insecure": "True"}, "True"),
+        ({"ip": "10.3.157.24", "port": "6443", "disable": "False", "insecure": "False"}, "False"),
+    ])
+    def test_server_update_tls_policy(
+            self, get_cmd_module, command, argument, expected_value, initial_config, expected_insecure):
+        config, _ = get_cmd_module
+        db = Db()
+        db.cfgdb.delete_table("KUBERNETES_MASTER")
+        if initial_config:
+            db.cfgdb.set_entry("KUBERNETES_MASTER", "SERVER", dict(initial_config))
+
+        result = CliRunner().invoke(
+            config.config.commands["kubernetes"].commands["server"], [command, argument], obj=db)
+
+        self.__check_res(result, "update server TLS policy", "")
+        server_config = db.cfgdb.get_entry("KUBERNETES_MASTER", "SERVER")
+        assert server_config["insecure"] == expected_insecure
+        assert server_config[command] == expected_value
+        for field, value in initial_config.items():
+            if field != command:
+                assert server_config[field] == value
+
+    @pytest.mark.parametrize("option, expected_insecure", [("on", "True"), ("off", "False")])
+    def test_set_insecure_empty_server(self, get_cmd_module, option, expected_insecure):
+        config, _ = get_cmd_module
+        db = Db()
+        db.cfgdb.delete_table("KUBERNETES_MASTER")
+
+        result = CliRunner().invoke(
+            config.config.commands["kubernetes"].commands["server"], ["insecure", option], obj=db)
+
+        self.__check_res(result, "set explicit server TLS policy", "")
+        assert db.cfgdb.get_entry("KUBERNETES_MASTER", "SERVER")["insecure"] == expected_insecure
 
 
     def test_kube_server_status(self, get_cmd_module):
