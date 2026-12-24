@@ -1,6 +1,8 @@
 import os
 import traceback
 from unittest import mock
+
+import pytest
 from mock import patch
 
 from click.testing import CliRunner
@@ -114,8 +116,7 @@ class TestConfigIP(object):
         print(result.exit_code, result.output)
         assert "Interface PortChannel1001 is a member of vlan" in result.output
 
-
-    def test_add_del_interface_valid_ipv4(self):
+    def test_add_del_interface_valid_ipv4(self, no_yang_references):
         db = Db()
         runner = CliRunner()
         obj = {'config_db':db.cfgdb}
@@ -359,7 +360,7 @@ class TestConfigIP(object):
 
     '''  Tests for IPv6 '''
 
-    def test_add_del_interface_valid_ipv6(self):
+    def test_add_del_interface_valid_ipv6(self, no_yang_references):
         db = Db()
         runner = CliRunner()
         obj = {'config_db':db.cfgdb}
@@ -402,7 +403,7 @@ class TestConfigIP(object):
             assert mock_run_command.call_count == 1
             assert ('Eth36.10', '3210:1db8:11a3:19d7:1f34:8a2e:17a0:765d/34') not in db.cfgdb.get_table('VLAN_SUB_INTERFACE')
 
-    def test_del_interface_case_sensitive_ipv6(self):
+    def test_del_interface_case_sensitive_ipv6(self, no_yang_references):
         db = Db()
         runner = CliRunner()
         obj = {'config_db':db.cfgdb}
@@ -440,7 +441,7 @@ class TestConfigIP(object):
         assert result.exit_code != 0
         assert ERROR_MSG in result.output
 
-    def test_add_del_interface_ipv6_with_leading_zeros(self):
+    def test_add_del_interface_ipv6_with_leading_zeros(self, no_yang_references):
         db = Db()
         runner = CliRunner()
         obj = {'config_db':db.cfgdb}
@@ -459,7 +460,7 @@ class TestConfigIP(object):
             assert mock_run_command.call_count == 1
             assert ('Ethernet68', '2001:db8:11a3:9d7:1f34:8a2e:7a0:765d/34') not in db.cfgdb.get_table('INTERFACE')
 
-    def test_add_del_interface_shortened_ipv6_with_leading_zeros(self):
+    def test_add_del_interface_shortened_ipv6_with_leading_zeros(self, no_yang_references):
         db = Db()
         runner = CliRunner()
         obj = {'config_db':db.cfgdb}
@@ -478,8 +479,79 @@ class TestConfigIP(object):
             assert mock_run_command.call_count == 1
             assert ('Ethernet68', '3000::1/64') not in db.cfgdb.get_table('INTERFACE')
 
-    def test_remove_last_vlan_ip_with_dhcp_servers(self):
-        db = Db()
+    @pytest.mark.parametrize("operation", ["remove", "unbind", "del"])
+    def test_referenced_loopback_survives_implicit_deletion(self, empty_config_db, operation):
+        db = empty_config_db.cfgdb
+        obj = {"config_db": db, "namespace": ""}
+        db.set_entry("VRF", "Vrf1", {"NULL": "NULL"})
+        binding = {"vrf_name": "Vrf1"} if operation != "remove" else {"NULL": "NULL"}
+        db.set_entry("LOOPBACK_INTERFACE", "Loopback1", binding)
+        address = ("Loopback1", "2001:0DB8::1/128")
+        db.set_entry("LOOPBACK_INTERFACE", address, {"NULL": "NULL"})
+        db.set_entry("NTP", "global", {"src_intf": ["Loopback1"]})
+        interface = config.config.commands["interface"].commands
+        command, args = {
+            "remove": (interface["ip"].commands["remove"], ["Loopback1", "2001:db8::1/128"]),
+            "unbind": (interface["vrf"].commands["unbind"], ["Loopback1"]),
+            "del": (config.config.commands["vrf"].commands["del"], ["Vrf1"]),
+        }[operation]
+
+        with mock.patch("utilities_common.cli.run_command") as flush, mock.patch.object(db, "set_entry") as write:
+            result = CliRunner().invoke(command, args, obj=obj)
+        assert result.exit_code == 2, result.output
+        assert "/NTP/global/src_intf/0" in result.output
+        assert "/LOOPBACK_INTERFACE/" not in result.output
+        flush.assert_not_called()
+        write.assert_not_called()
+
+        db.set_entry("NTP", "global", None)
+        with mock.patch("utilities_common.cli.run_command"):
+            result = CliRunner().invoke(command, args, obj=obj)
+        assert result.exit_code == 0, result.output
+        assert not db.get_keys("LOOPBACK_INTERFACE")
+
+    def test_keep_referenced_loopback_on_ip_removal_and_bind(self, empty_config_db):
+        db = empty_config_db.cfgdb
+        obj = {"config_db": db, "namespace": ""}
+        db.set_entry("VRF", "Vrf1", {"NULL": "NULL"})
+        db.set_entry("LOOPBACK_INTERFACE", "Loopback1", {"NULL": "NULL"})
+        db.set_entry("NTP", "global", {"src_intf": ["Loopback1"]})
+        for prefix in ("10.0.0.1/32", "2001:db8::1/128"):
+            db.set_entry("LOOPBACK_INTERFACE", ("Loopback1", prefix), {"NULL": "NULL"})
+        interface = config.config.commands["interface"].commands
+        runner = CliRunner()
+        with mock.patch("utilities_common.cli.run_command"):
+            result = runner.invoke(interface["ip"].commands["remove"], ["Loopback1", "10.0.0.1/32"], obj=obj)
+        assert result.exit_code == 0, result.output
+        assert ("Loopback1", "2001:db8::1/128") in db.get_keys("LOOPBACK_INTERFACE")
+
+        with mock.patch.object(config, "SonicV2Connector") as state:
+            state.return_value.exists.return_value = False
+            result = runner.invoke(interface["vrf"].commands["bind"], ["Loopback1", "Vrf1"], obj=obj)
+        assert result.exit_code == 0, result.output
+        assert db.get_table("LOOPBACK_INTERFACE") == {"Loopback1": {"vrf_name": "Vrf1"}}
+
+    def test_bind_stops_before_address_removal_on_lookup_error(self, empty_config_db):
+        db = empty_config_db.cfgdb
+        db.set_entry("VRF", "Vrf1", {"NULL": "NULL"})
+        db.set_entry("LOOPBACK_INTERFACE", "Loopback1", {"NULL": "NULL"})
+        db.set_entry("LOOPBACK_INTERFACE", ("Loopback1", "10.0.0.1/32"), {"NULL": "NULL"})
+        db.set_entry("NTP", "global", {"src_intf": ["Loopback99"]})
+        command = config.config.commands["interface"].commands["vrf"].commands["bind"]
+        with mock.patch.object(db, "set_entry") as write:
+            result = CliRunner().invoke(command, ["Loopback1", "Vrf1"], obj={"config_db": db, "namespace": ""})
+        assert result.exit_code == 2, result.output
+        assert "failed to check YANG references" in result.output
+        write.assert_not_called()
+
+    def test_remove_last_vlan_ip_with_dhcp_servers(self, empty_config_db):
+        db = empty_config_db
+        db.cfgdb.set_entry("VLAN", "Vlan1000", {"vlanid": "1000", "dhcp_servers": [
+            "192.0.0.1", "192.0.0.2", "192.0.0.3", "192.0.0.4"]})
+        db.cfgdb.set_entry("VLAN_INTERFACE", "Vlan1000", {"NULL": "NULL"})
+        for prefix in ("192.168.0.1/21", "fc02:1000::1/64"):
+            db.cfgdb.set_entry("VLAN_INTERFACE", ("Vlan1000", prefix), {"NULL": "NULL"})
+        db.cfgdb.set_entry("DHCP_RELAY", "Vlan1000", {"dhcpv6_servers": ["fc02:2000::1"]})
         runner = CliRunner()
         obj = {'config_db': db.cfgdb}
         remove = config.config.commands["interface"].commands["ip"].commands["remove"]
@@ -528,6 +600,36 @@ class TestConfigIP(object):
         assert result.exit_code == 0
         assert ('Vlan1000', '10.0.0.1/24') not in db.cfgdb.get_table('VLAN_INTERFACE')
 
+    @pytest.mark.parametrize("operation,field,server,prefix", [
+        ("bind", "dhcp_servers", "192.0.2.10", None),
+        ("bind", "dhcpv6_servers", "2001:db8::10", None),
+        ("bind", "dhcp_servers", "192.0.2.10", "2001:db8::1/64"),
+        ("unbind", "dhcpv6_servers", "2001:db8::10", None),
+        ("del", "dhcp_servers", "192.0.2.10", None),
+    ])
+    def test_vrf_change_checks_missing_dhcp_address_family(self, empty_config_db, operation, field, server, prefix):
+        db = empty_config_db.cfgdb
+        db.set_entry("VRF", "Vrf1", {"NULL": "NULL"})
+        db.set_entry("VLAN", "Vlan100", {"vlanid": "100", field: [server]})
+        if operation != "bind":
+            db.set_entry("VLAN_INTERFACE", "Vlan100", {"vrf_name": "Vrf1"})
+        if prefix:
+            db.set_entry("VLAN_INTERFACE", "Vlan100", {"NULL": "NULL"})
+            db.set_entry("VLAN_INTERFACE", ("Vlan100", prefix), {"NULL": "NULL"})
+
+        vrf = config.config.commands["interface"].commands["vrf"]
+        command, args = {
+            "bind": (vrf.commands["bind"], ["Vlan100", "Vrf1"]),
+            "unbind": (vrf.commands["unbind"], ["Vlan100"]),
+            "del": (config.config.commands["vrf"].commands["del"], ["Vrf1"]),
+        }[operation]
+        with mock.patch.object(db, "set_entry") as write, mock.patch.object(config, "SonicV2Connector") as state:
+            state.return_value.exists.return_value = False
+            result = CliRunner().invoke(command, args, obj={"config_db": db, "namespace": ""})
+        assert result.exit_code == 2, result.output
+        assert f"config vlan dhcp_relay del 100 {server} --relay-type legacy" in result.output
+        write.assert_not_called()
+
     def test_vrf_bind_unbind_del_vlan_with_dhcp_servers(self):
         runner = CliRunner()
         db = Db()
@@ -551,15 +653,23 @@ class TestConfigIP(object):
             assert db.cfgdb.get_entry('VLAN_INTERFACE', 'Vlan1000').get('vrf_name') == 'Vrf1'
             assert ('Vlan1000', '192.168.0.1/21') in db.cfgdb.get_table('VLAN_INTERFACE')
 
-    def test_vrf_del_reports_all_dhcp_relay_problems(self):
+    def test_vrf_del_reports_all_dhcp_relay_problems(self, empty_config_db):
         runner = CliRunner()
-        db = Db()
+        db = empty_config_db
         obj = {'config_db': db.cfgdb, 'namespace': db.db.namespace}
 
-        db.cfgdb.mod_entry('VLAN_INTERFACE', 'Vlan1000', {'vrf_name': 'Vrf1'})
-        db.cfgdb.mod_entry('VLAN', 'Vlan1000', {'dhcpv6_servers': ['fc02:2000::1']})
+        db.cfgdb.set_entry('VRF', 'Vrf1', {'NULL': 'NULL'})
+        db.cfgdb.set_entry('VLAN', 'Vlan1000', {
+            'vlanid': '1000', 'dhcp_servers': ['192.0.0.1', '192.0.0.2', '192.0.0.3', '192.0.0.4'],
+            'dhcpv6_servers': ['fc02:2000::1']
+        })
+        db.cfgdb.set_entry('VLAN_INTERFACE', 'Vlan1000', {'vrf_name': 'Vrf1'})
+        for prefix in ('192.168.0.1/21', 'fc02:1000::1/64'):
+            db.cfgdb.set_entry('VLAN_INTERFACE', ('Vlan1000', prefix), {'NULL': 'NULL'})
+        db.cfgdb.set_entry('VLAN', 'Vlan2000', {'vlanid': '2000'})
         db.cfgdb.set_entry('DHCPV4_RELAY', 'Vlan2000', {
             'dhcpv4_servers': ['192.0.2.1'],
+            'source_interface': 'Vlan1000',
             'server_vrf': 'Vrf1',
             'link_selection': 'enable',
             'vrf_selection': 'enable',
@@ -574,17 +684,18 @@ class TestConfigIP(object):
                 "192.0.0.4 --relay-type legacy\n"
                 "Cannot leave interface Vlan1000 without an IPv6 address, legacy DHCP servers are still "
                 "configured, remove them first: config vlan dhcp_relay del 1000 fc02:2000::1 --relay-type legacy\n"
-                "VRF 'Vrf1' is in use for dhcp_relay configurations for Vlan2000, remove it first: "
-                "config dhcpv4_relay del Vlan2000 --server-vrf\n") in result.output
+                "Cannot remove Vrf1. Remove these references first:\n"
+                "/DHCPV4_RELAY/Vlan2000/server_vrf\n") in result.output
         assert 'Vrf1' in db.cfgdb.get_table('VRF')
         assert ('Vlan1000', '192.168.0.1/21') in db.cfgdb.get_table('VLAN_INTERFACE')
 
-    def test_remove_loopback_used_as_dhcpv4_relay_source_interface(self):
-        db = Db()
+    def test_remove_loopback_used_as_dhcpv4_relay_source_interface(self, empty_config_db):
+        db = empty_config_db
+        db.cfgdb.set_entry("VRF", "Vrf1", {"NULL": "NULL"})
+        db.cfgdb.set_entry("VLAN", "Vlan1000", {"vlanid": "1000"})
         runner = CliRunner()
         obj = {'config_db': db.cfgdb, 'namespace': db.db.namespace}
-        error = ("Interface 'Loopback1' is in use by Vlan1000, remove it first: "
-                 "config dhcpv4_relay del Vlan1000 --source-interface")
+        error = "Remove these references first:\n/DHCPV4_RELAY/Vlan1000/source_interface\n"
         db.cfgdb.set_entry('LOOPBACK_INTERFACE', 'Loopback1', {})
         db.cfgdb.set_entry('LOOPBACK_INTERFACE', ('Loopback1', '10.10.10.10/32'), {})
         db.cfgdb.set_entry('DHCPV4_RELAY', 'Vlan1000', {'dhcpv4_servers': ['192.0.2.1'],
@@ -627,10 +738,13 @@ class TestConfigIP(object):
         assert result.exit_code == 0
         assert db.cfgdb.get_entry('LOOPBACK_INTERFACE', 'Loopback1').get('vrf_name') == 'Vrf2'
 
-    def test_vnet_del_vlan_with_dhcp_servers(self):
+    def test_vnet_del_vlan_with_dhcp_servers(self, empty_config_db):
         runner = CliRunner()
-        db = Db()
-        db.cfgdb.set_entry("VXLAN_TUNNEL", "tunnel1", {"src_ip": "10.1.0.1", "dst_port": "4789"})
+        db = empty_config_db
+        db.cfgdb.set_entry("VLAN", "Vlan1000", {"vlanid": "1000", "dhcp_servers": ["192.0.2.1"]})
+        db.cfgdb.set_entry("VLAN_INTERFACE", "Vlan1000", {"NULL": "NULL"})
+        db.cfgdb.set_entry("VLAN_INTERFACE", ("Vlan1000", "192.168.0.1/21"), {"NULL": "NULL"})
+        db.cfgdb.set_entry("VXLAN_TUNNEL", "tunnel1", {"src_ip": "10.1.0.1"})
         result = runner.invoke(config.config.commands["vnet"].commands["add"], ["Vnet_1000", "222", "tunnel1"], obj=db)
         assert result.exit_code == 0
         result = runner.invoke(config.config.commands["vnet"].commands["add-route"],
@@ -639,16 +753,20 @@ class TestConfigIP(object):
         db.cfgdb.mod_entry('VLAN_INTERFACE', 'Vlan1000', {'vnet_name': 'Vnet_1000'})
 
         route_key = ("Vnet_1000", "9.9.9.9/32")
+        db.cfgdb.set_entry("BGP_PEER_RANGE", ("Vnet_1000", "PEERS"), {"ip_range": ["192.0.2.0/24"]})
         result = runner.invoke(config.config.commands["vnet"].commands["del"], ["Vnet_1000"], obj=db)
         print(result.exit_code, result.output)
         assert result.exit_code != 0
         assert "Cannot leave interface Vlan1000 without an IPv4 address" in result.output
+        assert "/BGP_PEER_RANGE/Vnet_1000|PEERS" in result.output
+        assert "/VNET_ROUTE_TUNNEL/" not in result.output
         assert "Vnet_1000" in db.cfgdb.get_table('VNET')
         assert db.cfgdb.get_entry('VLAN_INTERFACE', 'Vlan1000').get('vnet_name') == 'Vnet_1000'
         assert ('Vlan1000', '192.168.0.1/21') in db.cfgdb.get_table('VLAN_INTERFACE')
         assert route_key in db.cfgdb.get_table('VNET_ROUTE_TUNNEL')
 
-        # Succeeds once the legacy DHCPv4 servers are removed
+        # Succeeds once both the YANG reference and the legacy DHCPv4 servers are removed.
+        db.cfgdb.set_entry("BGP_PEER_RANGE", ("Vnet_1000", "PEERS"), None)
         vlan = db.cfgdb.get_entry('VLAN', 'Vlan1000')
         vlan.pop('dhcp_servers')
         db.cfgdb.set_entry('VLAN', 'Vlan1000', vlan)
@@ -659,9 +777,11 @@ class TestConfigIP(object):
         assert ('Vlan1000', '192.168.0.1/21') not in db.cfgdb.get_table('VLAN_INTERFACE')
         assert route_key not in db.cfgdb.get_table('VNET_ROUTE_TUNNEL')
 
-    def test_intf_vrf_bind_unbind(self):
+    def test_intf_vrf_bind_unbind(self, empty_config_db):
         runner = CliRunner()
-        db = Db()
+        db = empty_config_db
+        db.cfgdb.set_entry("VRF", "Vrf1", {"NULL": "NULL"})
+        db.cfgdb.set_entry("PORT", "Ethernet64", {"lanes": "64,65,66,67", "speed": "100000"})
         obj = {'config_db':db.cfgdb, 'namespace':db.db.namespace}
 
         result = runner.invoke(config.config.commands["interface"].commands["vrf"].commands["bind"], ["Ethernet64", "Vrf1"], obj=obj)
@@ -672,12 +792,13 @@ class TestConfigIP(object):
         print(result.exit_code, result.output)
         assert result.exit_code == 0
 
-    def test_intf_vnet_bind_unbind(self):
+    def test_intf_vnet_bind_unbind(self, empty_config_db):
         runner = CliRunner()
-        db = Db()
+        db = empty_config_db
+        db.cfgdb.set_entry("PORT", "Ethernet64", {"lanes": "64,65,66,67", "speed": "100000"})
         obj = {'config_db': db.cfgdb, 'namespace': db.db.namespace}
 
-        db.cfgdb.set_entry("VXLAN_TUNNEL", "tunnel1", {"src_ip": "10.1.0.1", "dst_port": "4789"})
+        db.cfgdb.set_entry("VXLAN_TUNNEL", "tunnel1", {"src_ip": "10.1.0.1"})
 
         # Create vnet
         result = runner.invoke(config.config.commands["vnet"].commands["add"], ["Vnet_1000", "222", "tunnel1"], obj=db)
@@ -751,7 +872,7 @@ class TestConfigIP(object):
     @patch("validated_config_db_connector.device_info.is_yang_config_validation_enabled", mock.Mock(return_value=True))
     @patch("config.main.is_vrf_exists", mock.Mock(return_value=True))
     @patch("config.main.ConfigDBConnector.get_entry", mock.Mock(return_value={"mgmtVrfEnabled": "true"}))
-    def test_del_vrf_invalid_configdb_yang_validation(self):
+    def test_del_vrf_invalid_configdb_yang_validation(self, no_yang_references):
         runner = CliRunner()
         db = Db()
         obj = {'config_db':db.cfgdb, 'namespace':db.db.namespace}
