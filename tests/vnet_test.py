@@ -1,5 +1,8 @@
 import importlib
 import os
+from unittest import mock
+
+import pytest
 from click.testing import CliRunner
 from swsscommon.swsscommon import SonicV2Connector
 from utilities_common.db import Db
@@ -185,13 +188,13 @@ Vnet_103     Po0002.101
         assert result.exit_code == 0
         assert result.output == expected_output
 
-    def test_vnet_add_del(self):
+    def test_vnet_add_del(self, empty_config_db):
         runner = CliRunner()
-        db = Db()
+        db = empty_config_db
         expected_output = """\
 Error: 'vnet_name' must begin with 'Vnet'.
 """
-        db.cfgdb.set_entry("VXLAN_TUNNEL", "tunnel1", {"src_ip": "10.1.0.1", "dst_port": "4789"})
+        db.cfgdb.set_entry("VXLAN_TUNNEL", "tunnel1", {"src_ip": "10.1.0.1"})
 
         # Test vnet add using length of vnet name
         vnet_name = "Vnet_ypfbjjhyzivaythuaxlbcibgdgjkqgapedmiosjgsv"
@@ -246,6 +249,69 @@ Error: 'vnet_name' must begin with 'Vnet'.
         assert result.exit_code != 0
         assert ('Vnet_3') not in db.cfgdb.get_table('VNET')
         assert "VNET Vnet_3 does not exist!" in result.output
+
+    @pytest.mark.parametrize("table,key,entry", [
+        ("BGP_NEIGHBOR", ("Vnet_1", "192.0.2.1"), {"local_asn": "65001"}),
+        ("BGP_NEIGHBOR_AF", ("Vnet_1", "192.0.2.1", "ipv4_unicast"), {"admin_status": "up"}),
+        ("BGP_PEER_RANGE", ("Vnet_1", "PEERS"), {"ip_range": ["192.0.2.0/24"]}),
+        ("DASH_HA_GLOBAL_CONFIG", "global", {"dpu_vnet": "Vnet_1"}),
+        ("DASH_HA_GLOBAL_CONFIG", "global", {"vnet_name": "Vnet_1"}),
+    ])
+    def test_del_referenced_vnet_keeps_interfaces_and_routes(self, empty_config_db, table, key, entry):
+        db = empty_config_db
+        runner = CliRunner()
+        command = config.config.commands["vnet"].commands["del"]
+        route = ("Vnet_1", "192.0.2.0/24")
+        db.cfgdb.set_entry("VXLAN_TUNNEL", "tunnel1", {"src_ip": "10.1.0.1"})
+        db.cfgdb.set_entry("VNET", "Vnet_1", {"vni": "1000", "vxlan_tunnel": "tunnel1"})
+        db.cfgdb.set_entry("PORT", "Ethernet0", {"lanes": "0,1,2,3", "speed": "100000"})
+        db.cfgdb.set_entry("INTERFACE", "Ethernet0", {"vnet_name": "Vnet_1"})
+        db.cfgdb.set_entry("VNET_ROUTE", route, {"ifname": "Ethernet0", "nexthop": "10.0.0.1"})
+        db.cfgdb.set_entry("VNET_ROUTE_TUNNEL", route, {"endpoint": "10.0.0.1"})
+        if table == "BGP_NEIGHBOR_AF":
+            db.cfgdb.set_entry("BGP_NEIGHBOR", key[:2], {"local_asn": "65001"})
+        db.cfgdb.set_entry(table, key, entry)
+
+        result = runner.invoke(command, ["Vnet_1"], obj=db)
+        assert result.exit_code == 2, result.output
+        row = "|".join(key) if isinstance(key, tuple) else key
+        assert f"/{table}/{row}" in result.output
+        assert "/INTERFACE/" not in result.output
+        assert "/VNET_ROUTE" not in result.output
+        assert "Vnet_1" in db.cfgdb.get_keys("VNET")
+        assert db.cfgdb.get_entry("INTERFACE", "Ethernet0").get("vnet_name") == "Vnet_1"
+        assert route in db.cfgdb.get_keys("VNET_ROUTE")
+        assert route in db.cfgdb.get_keys("VNET_ROUTE_TUNNEL")
+
+        db.cfgdb.set_entry(table, key, None)
+        if table == "BGP_NEIGHBOR_AF":
+            db.cfgdb.set_entry("BGP_NEIGHBOR", key[:2], None)
+        # A template name is not a VNET reference.
+        db.cfgdb.set_entry("BGP_PEER_RANGE", "Vnet_1", {"ip_range": ["192.0.2.0/24"]})
+        result = runner.invoke(command, ["Vnet_1"], obj=db)
+        assert result.exit_code == 0, result.output
+        assert "Vnet_1" not in db.cfgdb.get_keys("VNET")
+        assert "Ethernet0" not in db.cfgdb.get_keys("INTERFACE")
+        assert route not in db.cfgdb.get_keys("VNET_ROUTE")
+        assert route not in db.cfgdb.get_keys("VNET_ROUTE_TUNNEL")
+
+    def test_del_vnet_checks_bound_loopbacks(self, empty_config_db):
+        db = empty_config_db
+        db.cfgdb.set_entry("VNET", "Vnet_1", {"vni": "1000", "vxlan_tunnel": "tunnel1"})
+        db.cfgdb.set_entry("LOOPBACK_INTERFACE", "Loopback1", {"vnet_name": "Vnet_1"})
+        db.cfgdb.set_entry("LOOPBACK_INTERFACE", "Loopback10", {"vnet_name": "Vnet_10"})
+        db.cfgdb.set_entry("NTP", "global", {"src_intf": ["Loopback1"]})
+        command = config.config.commands["vnet"].commands["del"]
+        # Older YANG models do not yet support LOOPBACK_INTERFACE.vnet_name.
+        refs = ["/LOOPBACK_INTERFACE/Loopback1/vnet_name", "/NTP/global/src_intf/0"]
+        with mock.patch("config.removal.PathAddressing.find_ref_paths", return_value=refs) as lookup, \
+                mock.patch.object(db.cfgdb, "set_entry") as write:
+            result = CliRunner().invoke(command, ["Vnet_1"], obj=db)
+        assert result.exit_code == 2
+        assert set(lookup.call_args.args[0]) == {"/VNET/Vnet_1", "/LOOPBACK_INTERFACE/Loopback1"}
+        assert "/NTP/global/src_intf/0" in result.output
+        assert "/LOOPBACK_INTERFACE/" not in result.output
+        write.assert_not_called()
 
     def test_vnet_add_del_route(self):
         runner = CliRunner()

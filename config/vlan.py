@@ -1,13 +1,13 @@
 from utilities_common.redis_transport import cli_uses_unix_socket
 import click
 import utilities_common.cli as clicommon
-import utilities_common.dhcp_relay_util as dhcp_relay_util
 import utilities_common.multi_asic as multi_asic_util
 from sonic_py_common import multi_asic
 
 from jsonpatch import JsonPatchConflict
 from time import sleep
 from .utils import log
+from .removal import check_config_removal
 from .validated_config_db_connector import ValidatedConfigDBConnector
 from . import stp
 
@@ -219,7 +219,7 @@ def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
                              "First remove vxlan mapping '{}' assigned to VLAN".format(
                               vid, '|'.join(vxmap_key)))
 
-            dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db.cfgdb, vlan, 'vlan')
+            check_config_removal(ctx, db.cfgdb, vlan, 'VLAN')
             # Legacy DHCP servers in the VLAN entry are removed with it
             set_dhcp_relay_table('VLAN', db.cfgdb, vlan, None)
 
