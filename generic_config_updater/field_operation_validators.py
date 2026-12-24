@@ -37,9 +37,14 @@ def get_asic_name():
     if asic_type == 'marvell-teralynx':
         asic = "marvell-teralynx"
     elif asic_type == 'mellanox' or asic_type == 'vs' or asic_type == 'broadcom':
-        proc = subprocess.Popen(GET_HWSKU_CMD, shell=True, universal_newlines=True, stdout=subprocess.PIPE)
+        proc = subprocess.Popen(GET_HWSKU_CMD, shell=True, universal_newlines=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         output, err = proc.communicate()
-        hwsku = output.rstrip('\n')
+        if proc.returncode:
+            raise GenericConfigUpdaterError(f"sonic-cfggen failed to read HWSKU (rc={proc.returncode}): {err.strip()}")
+        hwsku = output.strip()
+        if not hwsku:
+            raise GenericConfigUpdaterError("sonic-cfggen returned an empty HWSKU")
         if asic_type == 'mellanox' or asic_type == 'vs':
             spc1_hwskus = asic_mapping["mellanox_asics"]["spc1"]
             spc2_hwskus = asic_mapping["mellanox_asics"]["spc2"]
