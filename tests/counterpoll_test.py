@@ -616,6 +616,38 @@ class TestCounterpoll(object):
         table = db.cfgdb.get_table("FLEX_COUNTER_TABLE")
         assert test_interval == table["TUNNEL"]["POLL_INTERVAL"]
 
+    @pytest.mark.parametrize("interval", ["100", "5000", "30000"])
+    def test_rif_interval(self, interval):
+        runner = CliRunner()
+        db = Db()
+        result = runner.invoke(counterpoll.cli.commands["rif"].commands["interval"],
+                               [interval], obj=db.cfgdb)
+        print(result.exit_code, result.output)
+        assert result.exit_code == 0
+        table = db.cfgdb.get_table("FLEX_COUNTER_TABLE")
+        assert interval == table["RIF"]["POLL_INTERVAL"]
+
+    @pytest.mark.parametrize("args, expected", [
+        (["99"], "99 is not in the range 100<=x<=30000."),
+        (["30001"], "30001 is not in the range 100<=x<=30000."),
+        (["0"], "0 is not in the range 100<=x<=30000."),
+        (["--", "-1"], "-1 is not in the range 100<=x<=30000."),
+        (["abc"], "'abc' is not a valid integer"),
+        (["1.5"], "'1.5' is not a valid integer"),
+        ([""], "'' is not a valid integer"),
+    ])
+    def test_rif_interval_invalid(self, args, expected):
+        runner = CliRunner()
+        db = Db()
+        db.cfgdb.mod_entry("FLEX_COUNTER_TABLE", "RIF", {"POLL_INTERVAL": "2000"})
+        result = runner.invoke(counterpoll.cli.commands["rif"].commands["interval"],
+                               args, obj=db.cfgdb)
+        print(result.exit_code, result.output)
+        assert result.exit_code == 2
+        assert "Invalid value for 'POLL_INTERVAL': " + expected in result.output
+        table = db.cfgdb.get_table("FLEX_COUNTER_TABLE")
+        assert table["RIF"]["POLL_INTERVAL"] == "2000"
+
     def test_register_dynamic_commands_survives_db_connect_failure(self):
         # Importing counterpoll.main must not require a live CONFIG_DB. The
         # build-time bash-completion generator imports every CLI module in a
