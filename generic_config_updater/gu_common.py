@@ -10,6 +10,7 @@ import re
 import os
 import hashlib
 from sonic_py_common import logger, multi_asic
+from utilities_common import dhcp_relay_migration
 from enum import Enum
 from functools import cmp_to_key
 
@@ -193,6 +194,13 @@ class ConfigWrapper:
         Some fields in ConfigDB are restricted and may not allow third-party addition, replacement, or removal.
         Because YANG only validates state and not transitions, this method helps to JsonPatch operations/transitions for the specified fields.
         """
+        selector = dhcp_relay_migration.SELECTOR
+        old_metadata = old_config.get("DEVICE_METADATA", {}).get("localhost", {})
+        target_metadata = target_config.get("DEVICE_METADATA", {}).get("localhost", {})
+        if dhcp_relay_migration.native_only() and selector in old_metadata and selector not in target_metadata:
+            raise IllegalPatchOperationError(
+                "Cannot remove DEVICE_METADATA/localhost/{} on a native-only DHCP relay image".format(selector))
+
         patch = jsonpatch.JsonPatch.from_diff(old_config, target_config)
 
         # illegal_operations_to_fields_map['remove'] yields a list of fields for which `remove` is an illegal operation

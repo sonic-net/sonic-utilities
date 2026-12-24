@@ -2,6 +2,7 @@ import ipaddress
 from types import SimpleNamespace
 import click
 import utilities_common.cli as clicommon
+from utilities_common import dhcp_relay_migration
 
 DHCPV4_RELAY_TABLE = "DHCPV4_RELAY"
 DHCP_RELAY_TABLE = "DHCP_RELAY"
@@ -104,7 +105,11 @@ def _check_legacy_dhcpv4_relay_dependencies(db, after_removal):
     # VLAN the command leaves without IPv4 and reject the command while VLAN.dhcp_servers is set.
     problems = []
     for interface_name in after_removal.no_ipv4:
-        dhcp_servers = db.get_entry("VLAN", interface_name).get(DHCPV4_SERVERS)
+        # IPv6 values retained in this deprecated field are inactive. They
+        # must not prevent changing the VLAN's IPv4 address or VRF binding.
+        dhcp_servers = db.get_entry("VLAN", interface_name).get(DHCPV4_SERVERS, [])
+        if dhcp_relay_migration.native_only():
+            dhcp_servers = [server for server in dhcp_servers if ipaddress.ip_address(server).version == 4]
         if dhcp_servers:
             problems.append(
                 "Cannot leave interface {} without an IPv4 address, legacy DHCP servers are still configured,"
