@@ -52,5 +52,17 @@
     },
     "VLAN_MEMBER_TABLE:Vlan8:Ethernet72": {
         "tagging_mode": "tagged"
+    },
+    "VLAN_TABLE:Vlan9": {
+        "admin_status": "up",
+        "host_ifname": "",
+        "mac": "7c:fe:90:f5:36:40",
+        "mtu": "9100"
+    },
+    "VLAN_MEMBER_TABLE:Vlan9:Ethernet4": {
+        "tagging_mode": "tagged"
+    },
+    "VLAN_MEMBER_TABLE:Vlan9:Ethernet40": {
+        "tagging_mode": "tagged"
     }
 }

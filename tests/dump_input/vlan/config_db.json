@@ -52,5 +52,14 @@
     },
     "VLAN_MEMBER|Vlan8|Ethernet72": {
         "tagging_mode": "tagged"
+    },
+    "VLAN|Vlan9": {
+        "vlanid" : "9"
+    },
+    "VLAN_MEMBER|Vlan9|Ethernet4": {
+        "tagging_mode": "tagged"
+    },
+    "VLAN_MEMBER|Vlan9|Ethernet40": {
+        "tagging_mode": "tagged"
     }
 }
