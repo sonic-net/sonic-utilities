@@ -85,15 +85,17 @@ class TestResetMgmtInterfaceIfUsbNotRunning(object):
     @patch("builtins.open", side_effect=_open_mock_operstate("down\n"))
     @patch("config.main.os.path.realpath", return_value="/sys/bus/usb/devices/usb1")
     @patch("config.main.get_mgmt_interface", return_value="eth0")
-    def test_runs_ip_link_when_usb_and_not_up(self, _gm, _rp, _op, _echo, sub):
+    def test_runs_ifdown_then_ifup_when_usb_and_not_up(self, _gm, _rp, _op, _echo, sub):
         reset_mgmt_interface_if_usb_not_running()
-        sub.assert_any_call(["ip", "link", "set", "eth0", "down"], check=True)
-        sub.assert_any_call(["ip", "link", "set", "eth0", "up"], check=True)
+        assert sub.call_args_list == [
+            mock.call(["ifdown", "--force", "eth0"], check=True),
+            mock.call(["ifup", "eth0"], check=True),
+        ]
 
     @patch("config.main.log.log_warning")
     @patch(
         "config.main.subprocess.run",
-        side_effect=subprocess.CalledProcessError(1, ["ip"]),
+        side_effect=subprocess.CalledProcessError(1, ["ifdown", "--force", "eth0"]),
     )
     @patch("config.main.click.echo")
     @patch("builtins.open", side_effect=_open_mock_operstate("down\n"))
