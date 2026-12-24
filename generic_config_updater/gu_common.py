@@ -211,6 +211,7 @@ class ConfigWrapper:
 
         self.illegal_dataacl_check(old_config, target_config)
         self.illegal_hw_pfcwd_global_check(old_config, target_config)
+        self.illegal_hw_pfcwd_timer_check(old_config, target_config)
 
         def _invoke_validating_function(cmd, jsonpatch_element):
             # cmd is in the format as <package/module name>.<method name>
@@ -303,6 +304,59 @@ class ConfigWrapper:
         if (mechanism or "").upper() == "HARDWARE":
             raise IllegalPatchOperationError(
                 "PFC_WD|GLOBAL {} is not supported with hardware based PFC watchdog".format(", ".join(changed)))
+
+    def illegal_hw_pfcwd_timer_check(self, old_config, target_config):
+        '''
+        Refuse a PFC_WD port row the patch adds or changes whose timer the hardware watchdog would
+        reject. Timers are read, and ranges taken, as pfcwd/hw_range.py does for 'pfcwd start'.
+        '''
+        old_table = old_config.get("PFC_WD", {})
+        changed = {port: row for port, row in target_config.get("PFC_WD", {}).items()
+                   if port != "GLOBAL" and old_table.get(port) != row}
+        if not changed:
+            return
+        try:
+            from pfcwd import hw_range
+        except ImportError:
+            # the standalone sonic-gcu wheel takes pfcwd from the host, which may predate hw_range.py
+            genericUpdaterLogging.get_logger(title="PFC_WD timer check").log_warning(
+                "pfcwd/hw_range.py not found; PFC_WD timers are not checked against the hardware range")
+            return
+        fields = [field for field, _, _ in hw_range.HW_TIMERS]
+        rows = {port: row for port, row in changed.items() if any(f in row for f in fields)}
+        if not rows:
+            return
+
+        from . import field_operation_validators
+        limits = hw_range.parse_hw_recovery_limits(
+            field_operation_validators.read_statedb_fields(self.scope, "PFC_WD_STATE_TABLE", "PFC_WD"))
+        if limits is None:
+            return
+        ranges = hw_range.configurable_limits(limits)
+
+        timers = {field: (name, yang) for field, name, yang in hw_range.HW_TIMERS}
+        refused = []
+        for port in sorted(rows):
+            outside, unreadable = hw_range.timers_outside_range(rows[port], ranges)
+            for field in fields:
+                value = rows[port].get(field)
+                if field in unreadable:
+                    refused.append("{} {} \"{}\" is not a number orchagent reads".format(port, field, value))
+                elif field in outside:
+                    number = outside[field]
+                    low, high = ranges[field]
+                    name, (yang_low, yang_high) = timers[field]
+                    hardware = "{}-{} ms".format(limits[name + '_min'], limits[name + '_max'])
+                    shown = "{} ms".format(number) if str(value) == str(number) else "{} ({} ms)".format(value, number)
+                    if low > high:
+                        refused.append("{} {} {}: no value is in both the hardware range {} and "
+                                       "sonic-pfcwd.yang's {}-{} ms".format(port, field, shown, hardware,
+                                                                            yang_low, yang_high))
+                    else:
+                        refused.append("{} {} {} is outside {}-{} ms (hardware {}, sonic-pfcwd.yang {}-{} ms)".format(
+                            port, field, shown, low, high, hardware, yang_low, yang_high))
+        if refused:
+            raise IllegalPatchOperationError("PFC_WD: {}".format("; ".join(refused)))
 
     def validate_lanes(self, config_db):
         if "PORT" not in config_db:
