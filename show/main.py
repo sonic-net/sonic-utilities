@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import os
 import subprocess
@@ -1634,6 +1635,155 @@ def interfaces(namespace, display):
     cmd += ['-d', str(display)]
 
     clicommon.run_command(cmd)
+
+
+#
+# 'nd' group ("show ipv6 nd ...")
+#
+
+# Tables where ND configuration fields may live, keyed by interface type
+_ND_INTERFACE_TABLES = ("INTERFACE", "PORTCHANNEL_INTERFACE", "VLAN_INTERFACE",
+                        "VLAN_SUB_INTERFACE")
+
+# Dedicated per-prefix ND Router Advertisement tables
+_ND_PREFIX_TABLES = ("INTERFACE_ND_PREFIX", "PORTCHANNEL_INTERFACE_ND_PREFIX",
+                     "VLAN_INTERFACE_ND_PREFIX", "VLAN_SUB_INTERFACE_ND_PREFIX")
+
+# Mapping of CONFIG_DB field -> display column header for 'show ipv6 nd interfaces'
+_ND_INTERFACE_FIELDS = [
+    ("nd_reachable_time", "Reachable Time (ms)"),
+    ("nd_ra_interval", "RA Interval (s)"),
+    ("nd_ra_interval_msec", "RA Interval (ms)"),
+    ("nd_ra_lifetime", "RA Lifetime (s)"),
+    ("nd_ra_hop_limit", "RA Hop Limit"),
+    ("nd_ra_retrans_interval", "Retrans Interval (ms)"),
+    ("nd_router_preference", "Router Preference"),
+    ("nd_mtu", "MTU"),
+    ("nd_managed_config_flag", "Managed Flag"),
+    ("nd_other_config_flag", "Other Flag"),
+    ("nd_adv_interval_option", "Adv Interval Option"),
+    ("nd_ra_fast_retrans", "Fast Retrans"),
+    ("nd_suppress_ra", "Suppress RA"),
+]
+
+# Mapping of CONFIG_DB field -> display column header for 'show ipv6 nd prefix'
+_ND_PREFIX_FIELDS = [
+    ("nd_prefix_no_advertise", "No Advertise"),
+    ("nd_prefix_valid_lifetime", "Valid Lifetime (s)"),
+    ("nd_prefix_preferred_lifetime", "Preferred Lifetime (s)"),
+    ("nd_prefix_router_address", "Router Address"),
+    ("nd_prefix_off_link", "Off-Link"),
+    ("disable_autoconfiguration", "No Autoconfig"),
+]
+
+
+@ipv6.group(cls=clicommon.AliasedGroup, name='nd')
+def ipv6_nd():
+    """Show IPv6 Neighbor Discovery (Router Advertisement) configuration"""
+    pass
+
+
+def _nd_resolve_interface_name(interface_name):
+    """Convert an alias to the real interface name, if needed, for show commands."""
+    if interface_name is None:
+        return None
+    if clicommon.get_interface_naming_mode() == "alias":
+        real_name = iface_alias_converter.alias_to_name(interface_name)
+        if real_name is not None:
+            return real_name
+    return interface_name
+
+
+def _nd_collect_entries(config_db, interface_name, tables=_ND_INTERFACE_TABLES):
+    """Collect (table, key, entry) tuples for all nd_* configured interfaces,
+    optionally filtered to a single interface_name."""
+    collected = []
+    for table in tables:
+        table_data = config_db.get_table(table)
+        for key, entry in table_data.items():
+            # key may be a plain interface name, or a tuple for compound keys (e.g. prefix entries)
+            if isinstance(key, tuple):
+                key_interface = key[0]
+            else:
+                key_interface = key
+            if interface_name is not None and key_interface != interface_name:
+                continue
+            collected.append((table, key, entry))
+    return collected
+
+
+@ipv6_nd.command('interfaces')
+@click.argument('interface_name', metavar='[<interface_name>]', required=False)
+@multi_asic_util.multi_asic_click_option_namespace
+def nd_show_interfaces(interface_name, namespace):
+    """Show IPv6 ND/RA configuration per interface"""
+    interface_name = _nd_resolve_interface_name(interface_name)
+    multi_asic_mode = multi_asic.is_multi_asic()
+
+    header = (["Asic"] if multi_asic_mode else []) + ["Interface"] + [col for _, col in _ND_INTERFACE_FIELDS]
+    body = []
+
+    masic = multi_asic_util.MultiAsic(namespace_option=namespace)
+    for ns in masic.get_ns_list_based_on_options():
+        config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket(), namespace=ns)
+        config_db.connect()
+
+        for table, key, entry in _nd_collect_entries(config_db, interface_name):
+            if isinstance(key, tuple):
+                # Skip prefix entries (compound keys); those belong to 'show ipv6 nd prefix'
+                continue
+            if not any(field in entry for field, _ in _ND_INTERFACE_FIELDS):
+                continue
+            row = ([ns] if multi_asic_mode else []) + [key]
+            for field, _ in _ND_INTERFACE_FIELDS:
+                row.append(entry.get(field, ""))
+            body.append(row)
+
+    body = natsorted(body, key=lambda r: (r[0], r[1]) if multi_asic_mode else r[0])
+    click.echo(tabulate(body, header, tablefmt="simple"))
+
+
+def _is_ipv6_prefix(value):
+    """Return True if value is an IPv6 network/interface address."""
+    try:
+        return ipaddress.ip_interface(value).version == 6
+    except ValueError:
+        return False
+
+
+@ipv6_nd.command('prefix')
+@click.argument('interface_name', metavar='[<interface_name>]', required=False)
+@multi_asic_util.multi_asic_click_option_namespace
+def nd_show_prefix(interface_name, namespace):
+    """Show IPv6 ND Router Advertisement prefix configuration"""
+    interface_name = _nd_resolve_interface_name(interface_name)
+    multi_asic_mode = multi_asic.is_multi_asic()
+
+    header = (["Asic"] if multi_asic_mode else []) + ["Interface", "Prefix"] + [col for _, col in _ND_PREFIX_FIELDS]
+    body = []
+
+    masic = multi_asic_util.MultiAsic(namespace_option=namespace)
+    for ns in masic.get_ns_list_based_on_options():
+        config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket(), namespace=ns)
+        config_db.connect()
+
+        for table, key, entry in _nd_collect_entries(config_db, interface_name, _ND_PREFIX_TABLES):
+            if not isinstance(key, tuple):
+                # ND prefix rows are always compound (<interface>|<prefix>).
+                continue
+
+            intf, prefix = key[0], key[1]
+            if not _is_ipv6_prefix(prefix):
+                continue
+
+            # Show even default-advertised prefixes (no explicit nd_prefix_* fields set).
+            row = ([ns] if multi_asic_mode else []) + [intf, prefix]
+            for field, _ in _ND_PREFIX_FIELDS:
+                row.append(entry.get(field, ""))
+            body.append(row)
+
+    body = natsorted(body, key=lambda r: (r[0], r[1], r[2]) if multi_asic_mode else (r[0], r[1]))
+    click.echo(tabulate(body, header, tablefmt="simple"))
 
 
 #
