@@ -234,6 +234,55 @@ class TestIPv6LinkLocal(object):
         assert result.exit_code != 0
         assert 'Error: Ethernet40 is a router interface!' in result.output
 
+    def test_config_enable_disable_ipv6_link_local_on_nonexistent_vlan(self):
+        runner = CliRunner()
+        db = Db()
+        obj = {'config_db': db.cfgdb}
+
+        # Enable ipv6 link local on nonexistent Vlan10
+        result = runner.invoke(
+            config.config.commands["interface"].commands["ipv6"].commands["enable"].commands["use-link-local-only"],
+            ["Vlan10"], obj=obj)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code != 0
+        assert 'Error: Vlan10 is nonexistent. Please create vlan first!!' in result.output
+
+        # Disable ipv6 link local on nonexistent Vlan10
+        result = runner.invoke(
+            config.config.commands["interface"].commands["ipv6"].commands["disable"].commands["use-link-local-only"],
+            ["Vlan10"], obj=obj)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code != 0
+        assert 'Error: Vlan10 is nonexistent. Please create vlan first!!' in result.output
+
+    def test_config_enable_disable_ipv6_link_local_on_vlan_without_ip(self):
+        runner = CliRunner()
+        db = Db()
+        obj = {'config_db': db.cfgdb}
+
+        # Vlan4000 exists but has no VLAN_INTERFACE entry
+        assert db.cfgdb.get_entry('VLAN_INTERFACE', 'Vlan4000') == {}
+
+        # Enable ipv6 link local on Vlan4000
+        result = runner.invoke(
+            config.config.commands["interface"].commands["ipv6"].commands["enable"].commands["use-link-local-only"],
+            ["Vlan4000"], obj=obj)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code == 0
+        assert db.cfgdb.get_entry('VLAN_INTERFACE', 'Vlan4000') == {'ipv6_use_link_local_only': 'enable'}
+
+        # Disable ipv6 link local on Vlan4000
+        result = runner.invoke(
+            config.config.commands["interface"].commands["ipv6"].commands["disable"].commands["use-link-local-only"],
+            ["Vlan4000"], obj=obj)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code == 0
+        assert db.cfgdb.get_entry('VLAN_INTERFACE', 'Vlan4000') == {}
+
     @classmethod
     def teardown_class(cls):
         print("TEARDOWN")
