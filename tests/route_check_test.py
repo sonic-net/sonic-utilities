@@ -210,6 +210,17 @@ def set_mock(mock_table, mock_conn, mock_sel, mock_subs, mock_config_db):
     mock_config_db.side_effect = config_db_side_effect
 
 
+REAL_GET_BGP_JSON = route_check.get_bgp_json
+
+
+@pytest.fixture(autouse=True)
+def no_bgp_neighbors():
+    # Keep the BGP neighbor check away from a real vtysh; tests of that
+    # check patch get_bgp_json with their own data.
+    with patch('route_check.get_bgp_json', return_value={}):
+        yield
+
+
 class TestRouteCheck(object):
     def setup_method(self):
         pass
@@ -1008,3 +1019,87 @@ class TestFetchRoutesCleanup(object):
             self._run_fetch_routes()
 
         assert 'start_new_session' not in captured['kwargs']
+
+
+BGP_V4_SUMMARY = {"peers": {
+    "10.0.0.1": {"state": "Established", "pfxRcd": 5},
+    "10.0.0.5": {"state": "Clearing", "pfxRcd": 3},
+    "10.0.0.9": {"state": "Active", "pfxRcd": 2, "peerState": "NSF passive"},
+    "10.0.0.13": {"state": "Idle", "pfxRcd": 0},
+    "10.0.0.33": {"state": "Active", "pfxRcd": 3},
+}}
+
+BGP_V4_PEER_ROUTES = {"routes": {
+    "10.200.47.128/25": [{"valid": True}],
+    "10.200.47.0/26": [{"valid": True, "stale": True}],
+    "10.200.48.0/26": [{"valid": True, "removed": True}, {"valid": True}],
+}}
+
+
+class TestStuckBgpRoutes(object):
+    def fake_bgp_json(self, calls):
+        def get_bgp_json(namespace, command):
+            calls.append(command)
+            if command == "show bgp ipv4 unicast summary json":
+                return BGP_V4_SUMMARY
+            if command == "show bgp ipv4 unicast neighbors 10.0.0.33 routes json":
+                return BGP_V4_PEER_ROUTES
+            return {}
+        return get_bgp_json
+
+    def test_reports_ordinary_paths_from_down_peer_only(self):
+        calls = []
+        with patch('route_check.get_bgp_json', side_effect=self.fake_bgp_json(calls)):
+            stuck = route_check.check_stuck_bgp_routes('')
+
+        assert stuck == [
+            {"prefix": "10.200.47.128/25", "peer": "10.0.0.33", "afi": "ipv4", "state": "Active"},
+            {"prefix": "10.200.48.0/26", "peer": "10.0.0.33", "afi": "ipv4", "state": "Active"},
+        ]
+        # Established, clearing, graceful-restart and empty peers are never queried
+        assert calls == [
+            "show bgp ipv4 unicast summary json",
+            "show bgp ipv4 unicast neighbors 10.0.0.33 routes json",
+            "show bgp ipv6 unicast summary json",
+        ]
+
+    def test_read_failure_is_not_reported_as_stuck_routes(self):
+        with patch('route_check.get_bgp_json',
+                   side_effect=subprocess.CalledProcessError(1, 'vtysh')), \
+                patch('route_check.print_message') as log:
+            assert route_check.check_stuck_bgp_routes('') == []
+        assert log.call_args_list[0][0][0] == syslog.LOG_WARNING
+
+    def test_unexpected_route_json_is_not_reported_as_stuck_routes(self):
+        def get_bgp_json(namespace, command):
+            if command == "show bgp ipv4 unicast summary json":
+                return BGP_V4_SUMMARY
+            return {"warning": "No such neighbor in this view/vrf"}
+
+        with patch('route_check.get_bgp_json', side_effect=get_bgp_json), \
+                patch('route_check.print_message') as log:
+            assert route_check.check_stuck_bgp_routes('') == []
+        assert log.call_args_list[0][0][0] == syslog.LOG_WARNING
+
+    def test_stuck_routes_fail_route_check(self, capsys):
+        with patch('route_check.get_bgp_json', side_effect=self.fake_bgp_json([])), \
+                patch('route_check.get_route_db_mismatches', return_value=({}, [], [], [])), \
+                patch('route_check.check_frr_pending_routes', return_value=([], [])), \
+                patch('route_check.multi_asic.get_namespace_list', return_value=['']), \
+                patch('route_check.report_level', syslog.LOG_WARNING), \
+                patch('route_check.PRINT_MSG_LEN_MAX', 1000):  # other tests change these globals
+            ret, res = route_check.check_routes('')
+
+        assert ret == -1
+        assert list(res) == ['']
+        assert list(res['']) == ['stuck_BGP_routes']
+        assert len(res['']['stuck_BGP_routes']) == 2
+        # monit alerts carry the start of stdout; keep the short summary first
+        assert capsys.readouterr().out.startswith('Route mismatch counts: {"":{"stuck_BGP_routes":2}}')
+
+    @pytest.mark.parametrize('namespace, asic_args', [('', []), ('asic1', ['-n', '1'])])
+    def test_vtysh_runs_in_peer_namespace(self, namespace, asic_args):
+        with patch('route_check.subprocess.check_output', return_value='{"peers": {}}') as run, \
+                patch('route_check.multi_asic.get_asic_id_from_name', return_value=1):
+            assert REAL_GET_BGP_JSON(namespace, 'show bgp ipv4 unicast summary json') == {"peers": {}}
+        assert run.call_args[0][0] == ['sudo', 'vtysh'] + asic_args + ['-c', 'show bgp ipv4 unicast summary json']
