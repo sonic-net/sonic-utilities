@@ -391,6 +391,7 @@ def mock_run_command_side_effect_disabled_timer(*args, **kwargs):
 # Load sonic-cfggen from source since /usr/local/bin/sonic-cfggen does not have .py extension.
 sonic_cfggen = load_module_from_source('sonic_cfggen', '/usr/local/bin/sonic-cfggen')
 
+
 @contextlib.contextmanager
 def mock_cfggen_dump():
     """Make 'sonic-cfggen -d --print-data' return an empty config."""

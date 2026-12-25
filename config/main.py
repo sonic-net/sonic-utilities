@@ -2398,7 +2398,7 @@ def list_checkpoints(ctx, time, verbose):
 @click.option('-n', '--no_service_restart', default=False, is_flag=True, help='Do not restart docker services')
 @click.option('-f', '--force', default=False, is_flag=True, help='Force config reload without system checks')
 @click.option('-t', '--file_format', default='config_db',type=click.Choice(['config_yang', 'config_db']),show_default=True,help='specify the file format')
-@click.option('-b', '--bypass-lock', default=False, is_flag=True, help='Do reload without acquiring the config lock')
+@click.option('-b', '--bypass-lock', default=False, is_flag=True, help='Do reload without the config lock')
 @click.argument('filename', required=False)
 @clicommon.pass_db
 @config_lock(CONFIG_LOCK, exclusive=True)
@@ -2687,7 +2687,7 @@ def load_mgmt_config(filename):
 @click.option('-t', '--traffic_shift_away', default=False, is_flag=True, help='Keep device in maintenance with TSA')
 @click.option('-o', '--override_config', default=False, is_flag=True, help='Enable config override. Proceed with default path.')
 @click.option('-p', '--golden_config_path', help='Provide golden config path to override. Use with --override_config')
-@click.option('-b', '--bypass-lock', default=False, is_flag=True, help='Do load minigraph without acquiring the config lock')
+@click.option('-b', '--bypass-lock', default=False, is_flag=True, help='Do load minigraph without the config lock')
 @clicommon.pass_db
 @config_lock(CONFIG_LOCK, exclusive=True)
 def load_minigraph(db, no_service_restart, traffic_shift_away, override_config, golden_config_path, bypass_lock):
