@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import datetime
 import pytest
@@ -53,7 +54,6 @@ load_minigraph_platform_path = os.path.join(load_minigraph_input_path, "platform
 load_minigraph_platform_false_path = os.path.join(load_minigraph_input_path, "platform_false")
 
 load_minigraph_command_output="""\
-Acquired lock on {0}
 Disabling container, routeCheck and memory monitoring ...
 Running command: sudo systemctl stop featured.timer
 Stopping SONiC target ...
@@ -64,15 +64,11 @@ Restarting SONiC target ...
 Enabling container, routeCheck and memory monitoring ...
 Reloading Monit configuration ...
 Please note setting loaded from minigraph will be lost after system reboot. To preserve setting, run `config save`.
-Released lock on {0}
 """
 
-load_minigraph_lock_failure_output = """\
-Failed to acquire lock on {0}
-"""
+load_minigraph_lock_failure_output = "config is busy"
 
 load_minigraph_command_bypass_lock_output = """\
-Bypass lock on {}
 Running command: sudo systemctl stop featured.timer
 Stopping SONiC target ...
 Running command: /usr/local/bin/sonic-cfggen -H -m --write-to-db
@@ -84,7 +80,6 @@ Please note setting loaded from minigraph will be lost after system reboot. To p
 """
 
 load_minigraph_platform_plugin_command_output="""\
-Acquired lock on {0}
 Running command: sudo systemctl stop featured.timer
 Stopping SONiC target ...
 Running command: /usr/local/bin/sonic-cfggen -H -m --write-to-db
@@ -94,7 +89,6 @@ Running Platform plugin ............!
 Restarting SONiC target ...
 Reloading Monit configuration ...
 Please note setting loaded from minigraph will be lost after system reboot. To preserve setting, run `config save`.
-Released lock on {0}
 """
 
 load_mgmt_config_command_ipv4_only_output="""\
@@ -169,21 +163,16 @@ Exit: 4. Command: kill 104 failed.
 """
 
 RELOAD_CONFIG_DB_OUTPUT = """\
-Acquired lock on {0}
 Running command: sudo systemctl stop featured.timer
 Stopping SONiC target ...
 Running command: /usr/local/bin/sonic-cfggen -j /tmp/config.json --write-to-db
 Restarting SONiC target ...
 Reloading Monit configuration ...
-Released lock on {0}
 """
 
-RELOAD_CONFIG_DB_LOCK_FAILURE_OUTPUT = """\
-Failed to acquire lock on {0}
-"""
+RELOAD_CONFIG_DB_LOCK_FAILURE_OUTPUT = "config is busy"
 
 RELOAD_CONFIG_DB_BYPASS_LOCK_OUTPUT = """\
-Bypass lock on {0}
 Running command: sudo systemctl stop featured.timer
 Stopping SONiC target ...
 Running command: /usr/local/bin/sonic-cfggen -j /tmp/config.json --write-to-db
@@ -192,17 +181,14 @@ Reloading Monit configuration ...
 """
 
 RELOAD_YANG_CFG_OUTPUT = """\
-Acquired lock on {0}
 Running command: sudo systemctl stop featured.timer
 Stopping SONiC target ...
 Running command: /usr/local/bin/sonic-cfggen -Y /tmp/config.json --write-to-db
 Restarting SONiC target ...
 Reloading Monit configuration ...
-Released lock on {0}
 """
 
 RELOAD_MASIC_CONFIG_DB_OUTPUT = """\
-Acquired lock on {0}
 Running command: sudo systemctl stop featured.timer
 Stopping SONiC target ...
 Running command: /usr/local/bin/sonic-cfggen -j /tmp/config.json --write-to-db
@@ -210,33 +196,26 @@ Running command: /usr/local/bin/sonic-cfggen -j /tmp/config0.json -n asic0 --wri
 Running command: /usr/local/bin/sonic-cfggen -j /tmp/config1.json -n asic1 --write-to-db
 Restarting SONiC target ...
 Reloading Monit configuration ...
-Released lock on {0}
 """
 
 reload_config_with_sys_info_command_output="""\
-Acquired lock on {0}
 Running command: /usr/local/bin/sonic-cfggen -H -k Seastone-DX010-25-50 --write-to-db"""
 
 reload_config_with_disabled_service_output="""\
-Acquired lock on {0}
 Stopping SONiC target ...
 Running command: /usr/local/bin/sonic-cfggen -j /tmp/config.json --write-to-db
 Restarting SONiC target ...
 Reloading Monit configuration ...
-Released lock on {0}
 """
 
 reload_config_masic_onefile_output = """\
-Acquired lock on {0}
 Running command: sudo systemctl stop featured.timer
 Stopping SONiC target ...
 Restarting SONiC target ...
 Reloading Monit configuration ...
-Released lock on {0}
 """
 
 reload_config_masic_onefile_gen_sysinfo_output = """\
-Acquired lock on {0}
 Running command: sudo systemctl stop featured.timer
 Stopping SONiC target ...
 Running command: /usr/local/bin/sonic-cfggen -H -k Mellanox-SN3800-D112C8 --write-to-db
@@ -244,27 +223,26 @@ Running command: /usr/local/bin/sonic-cfggen -H -k multi_asic -n asic0 --write-t
 Running command: /usr/local/bin/sonic-cfggen -H -k multi_asic -n asic1 --write-to-db
 Restarting SONiC target ...
 Reloading Monit configuration ...
-Released lock on {0}
 """
 
 save_config_output = """\
-Running command: /usr/local/bin/sonic-cfggen -d --redis-unix-socket --print-data > /etc/sonic/config_db.json
+Running command: /usr/local/bin/sonic-cfggen -d --redis-unix-socket --print-data
 """
 
 save_config_filename_output = """\
-Running command: /usr/local/bin/sonic-cfggen -d --redis-unix-socket --print-data > /tmp/config_db.json
+Running command: /usr/local/bin/sonic-cfggen -d --redis-unix-socket --print-data
 """
 
 save_config_masic_output = """\
-Running command: /usr/local/bin/sonic-cfggen -d --redis-unix-socket --print-data > /etc/sonic/config_db.json
-Running command: /usr/local/bin/sonic-cfggen -n asic0 -d --redis-unix-socket --print-data > /etc/sonic/config_db0.json
-Running command: /usr/local/bin/sonic-cfggen -n asic1 -d --redis-unix-socket --print-data > /etc/sonic/config_db1.json
+Running command: /usr/local/bin/sonic-cfggen -d --redis-unix-socket --print-data
+Running command: /usr/local/bin/sonic-cfggen -n asic0 -d --redis-unix-socket --print-data
+Running command: /usr/local/bin/sonic-cfggen -n asic1 -d --redis-unix-socket --print-data
 """
 
 save_config_filename_masic_output = """\
-Running command: /usr/local/bin/sonic-cfggen -d --redis-unix-socket --print-data > config_db.json
-Running command: /usr/local/bin/sonic-cfggen -n asic0 -d --redis-unix-socket --print-data > config_db0.json
-Running command: /usr/local/bin/sonic-cfggen -n asic1 -d --redis-unix-socket --print-data > config_db1.json
+Running command: /usr/local/bin/sonic-cfggen -d --redis-unix-socket --print-data
+Running command: /usr/local/bin/sonic-cfggen -n asic0 -d --redis-unix-socket --print-data
+Running command: /usr/local/bin/sonic-cfggen -n asic1 -d --redis-unix-socket --print-data
 """
 
 save_config_onefile_masic_output = """\
@@ -413,6 +391,14 @@ def mock_run_command_side_effect_disabled_timer(*args, **kwargs):
 # Load sonic-cfggen from source since /usr/local/bin/sonic-cfggen does not have .py extension.
 sonic_cfggen = load_module_from_source('sonic_cfggen', '/usr/local/bin/sonic-cfggen')
 
+@contextlib.contextmanager
+def mock_cfggen_dump():
+    """Make 'sonic-cfggen -d --print-data' return an empty config."""
+    with mock.patch('config.main.subprocess.run',
+                    mock.MagicMock(return_value=mock.MagicMock(returncode=0, stdout='{}'))) as mock_run:
+        yield mock_run
+
+
 class TestHelper(object):
     def setup_method(self):
         print("SETUP")
@@ -498,19 +484,7 @@ class TestConfigSave(object):
         importlib.reload(config.main)
 
     def test_config_save(self, get_cmd_module, setup_single_broadcom_asic):
-        def read_json_file_side_effect(filename):
-            return {}
-
-        mock_file = MagicMock()
-        mock_file.fileno.return_value = 1
-        mock_file.__enter__.return_value = mock_file
-        mock_file.__exit__.return_value = None
-        with mock.patch("utilities_common.cli.run_command",
-                        mock.MagicMock(side_effect=mock_run_command_side_effect)),\
-            mock.patch('config.main.read_json_file',
-                       mock.MagicMock(side_effect=read_json_file_side_effect)),\
-            mock.patch('config.main.open',
-                       mock.MagicMock(return_value=mock_file)):
+        with mock_cfggen_dump(), mock.patch('config.main._atomic_write_json'):
             (config, show) = get_cmd_module
 
             runner = CliRunner()
@@ -525,19 +499,7 @@ class TestConfigSave(object):
             assert "\n".join([li.rstrip() for li in result.output.split('\n')]) == save_config_output
 
     def test_config_save_filename(self, get_cmd_module, setup_single_broadcom_asic):
-        def read_json_file_side_effect(filename):
-            return {}
-
-        mock_file = MagicMock()
-        mock_file.fileno.return_value = 1
-        mock_file.__enter__.return_value = mock_file
-        mock_file.__exit__.return_value = None
-        with mock.patch("utilities_common.cli.run_command",
-                        mock.MagicMock(side_effect=mock_run_command_side_effect)),\
-            mock.patch('config.main.read_json_file',
-                       mock.MagicMock(side_effect=read_json_file_side_effect)),\
-            mock.patch('config.main.open',
-                       mock.MagicMock(return_value=mock_file)):
+        with mock_cfggen_dump(), mock.patch('config.main._atomic_write_json'):
 
             (config, show) = get_cmd_module
 
@@ -555,32 +517,73 @@ class TestConfigSave(object):
                 "\n".join([li.rstrip() for li in result.output.split('\n')])
                 == save_config_filename_output)
 
-    def test_config_save_calls_flush_and_fsync(
-            self, get_cmd_module, setup_single_broadcom_asic):
-        """Verify config save calls flush() and fsync() for persistence."""
-        def read_json_file_side_effect(filename):
-            return {}
-
-        mock_file = MagicMock()
-        mock_file.fileno.return_value = 1
-        mock_file.__enter__.return_value = mock_file
-        mock_file.__exit__.return_value = None
-        with mock.patch("utilities_common.cli.run_command",
-                        mock.MagicMock(
-                            side_effect=mock_run_command_side_effect)), \
-                mock.patch('config.main.read_json_file',
-                           mock.MagicMock(
-                               side_effect=read_json_file_side_effect)), \
-                mock.patch('config.main.open',
-                           mock.MagicMock(return_value=mock_file)), \
-                mock.patch('config.main.os.fsync') as mock_fsync:
+    def test_config_save_is_atomic(self, get_cmd_module, setup_single_broadcom_asic, tmp_path):
+        """config save replaces the file via a temp file in the same directory, with fsync."""
+        target = tmp_path / "config_db.json"
+        target.write_text('{"old": {}}')
+        target.chmod(0o640)
+        dump = '{"B": {"k": {"f": "v"}}, "A": {}}'
+        with mock.patch('config.main.subprocess.run',
+                        mock.MagicMock(return_value=mock.MagicMock(returncode=0, stdout=dump))), \
+                mock.patch('config.main.os.replace', wraps=os.replace) as mock_replace, \
+                mock.patch('config.main.os.fsync', wraps=os.fsync) as mock_fsync:
             (config, show) = get_cmd_module
-            runner = CliRunner()
-            result = runner.invoke(config.config.commands["save"], ["-y"])
+            result = CliRunner().invoke(config.config.commands["save"], ["-y", str(target)])
 
+        assert result.exit_code == 0
+        tmp_src, tmp_dst = mock_replace.call_args[0]
+        assert tmp_dst == str(target)
+        assert os.path.dirname(tmp_src) == str(tmp_path)
+        assert mock_fsync.call_count >= 2
+        assert list(json.loads(target.read_text())) == ["A", "B"]
+        assert (target.stat().st_mode & 0o777) == 0o640
+        assert os.listdir(tmp_path) == ["config_db.json"]
+
+    def test_config_save_failure_keeps_old_file(self, get_cmd_module, setup_single_broadcom_asic, tmp_path):
+        target = tmp_path / "config_db.json"
+        target.write_text('{"old": {}}')
+        with mock.patch('config.main.subprocess.run',
+                        mock.MagicMock(return_value=mock.MagicMock(returncode=1, stdout=''))):
+            (config, show) = get_cmd_module
+            result = CliRunner().invoke(config.config.commands["save"], ["-y", str(target)])
+
+        assert result.exit_code == 1
+        assert json.loads(target.read_text()) == {"old": {}}
+        assert os.listdir(tmp_path) == ["config_db.json"]
+
+    def test_config_save_shared_lock(self, get_cmd_module, setup_single_broadcom_asic, tmp_path):
+        """save works while another reader holds the config lock but waits for a writer."""
+        (config, show) = get_cmd_module
+        target = str(tmp_path / "config_db.json")
+        fd = open(config.CONFIG_LOCK, 'r')
+        try:
+            assert flock.acquire_flock(fd, 0, shared=True)
+            with mock_cfggen_dump():
+                result = CliRunner().invoke(config.config.commands["save"], ["-y", target])
             assert result.exit_code == 0
-            mock_file.flush.assert_called()
-            mock_fsync.assert_called()
+            flock.release_flock(fd)
+
+            assert flock.acquire_flock(fd, 0)
+            with mock_cfggen_dump() as mock_run, mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
+                result = CliRunner().invoke(config.config.commands["save"], ["-y", target])
+            assert result.exit_code == 1
+            assert "config is busy" in result.output
+            mock_run.assert_not_called()
+        finally:
+            flock.release_flock(fd)
+            fd.close()
+
+    def test_config_save_nested_in_exclusive_does_not_deadlock(
+            self, get_cmd_module, setup_single_broadcom_asic, tmp_path):
+        (config, show) = get_cmd_module
+
+        @flock.config_lock(config.CONFIG_LOCK, exclusive=True)
+        def outer():
+            with mock_cfggen_dump():
+                return CliRunner().invoke(config.config.commands["save"], ["-y", str(tmp_path / "c.json")])
+
+        with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
+            assert outer().exit_code == 0
 
     @classmethod
     def teardown_class(cls):
@@ -632,21 +635,7 @@ class TestConfigSaveMasic(object):
                 '\n')]) == save_config_masic_output
 
     def test_config_save_filename_masic(self):
-        def read_json_file_side_effect(filename):
-            return {}
-
-        mock_file = MagicMock()
-        mock_file.fileno.return_value = 1
-        mock_file.__enter__.return_value = mock_file
-        mock_file.__exit__.return_value = None
-        with mock.patch("utilities_common.cli.run_command",
-                        mock.MagicMock(
-                            side_effect=mock_run_command_side_effect)), \
-                mock.patch('config.main.read_json_file',
-                           mock.MagicMock(
-                               side_effect=read_json_file_side_effect)), \
-                mock.patch('config.main.open',
-                           mock.MagicMock(return_value=mock_file)):
+        with mock_cfggen_dump(), mock.patch('config.main._atomic_write_json'):
 
             runner = CliRunner()
 
@@ -713,32 +702,17 @@ class TestConfigSaveMasic(object):
             )
             assert filecmp.cmp(output_file, expected_result, shallow=False)
 
-    def test_config_save_onefile_masic_calls_flush_and_fsync(self):
-        """Verify multiasic save to single file calls flush() and fsync()."""
-        def get_config_side_effect():
-            return {}
-
-        mock_file = MagicMock()
-        mock_file.fileno.return_value = 1
-        mock_file.__enter__.return_value = mock_file
-        mock_file.__exit__.return_value = None
+    def test_config_save_onefile_masic_is_atomic(self, tmp_path):
+        """Multi-ASIC single-file save also goes through the atomic writer."""
+        output_file = str(tmp_path / "all_config_db.json")
         with mock.patch('swsscommon.swsscommon.ConfigDBConnector.get_config',
-                        mock.MagicMock(
-                            side_effect=get_config_side_effect)), \
-                mock.patch('config.main.open',
-                           mock.MagicMock(return_value=mock_file)), \
-                mock.patch('config.main.os.fsync') as mock_fsync:
-            runner = CliRunner()
-            output_file = os.path.join(
-                os.sep, "tmp", "all_config_db_masic_fsync_test.json")
-            result = runner.invoke(
-                config.config.commands["save"],
-                ["-y", output_file]
-            )
+                        mock.MagicMock(return_value={})), \
+                mock.patch('config.main.os.replace', wraps=os.replace) as mock_replace:
+            result = CliRunner().invoke(config.config.commands["save"], ["-y", output_file])
 
-            assert result.exit_code == 0
-            mock_file.flush.assert_called()
-            mock_fsync.assert_called()
+        assert result.exit_code == 0
+        assert mock_replace.call_args[0][1] == output_file
+        assert os.listdir(tmp_path) == ["all_config_db.json"]
 
     @classmethod
     def teardown_class(cls):
@@ -750,6 +724,60 @@ class TestConfigSaveMasic(object):
         from .mock_tables import mock_single_asic
         importlib.reload(mock_single_asic)
         dbconnector.load_namespace_config()
+
+
+class TestConfigLockModes(object):
+    """Every command that touches the whole config takes the shared config lock in the right mode."""
+    @classmethod
+    def setup_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "1"
+        import config.main
+        importlib.reload(config.main)
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ['UTILITIES_UNIT_TESTING'] = "0"
+
+    EXCLUSIVE_COMMANDS = [
+        ("reload", ["-y", "-f"]),
+        ("load_minigraph", ["-y"]),
+        ("load", ["-y"]),
+        ("apply-patch", ["/tmp/patch.json"]),
+        ("replace", ["/tmp/target.json"]),
+        ("rollback", ["cp1"]),
+    ]
+    SHARED_COMMANDS = [
+        ("save", ["-y"]),
+        ("checkpoint", ["cp1"]),
+    ]
+
+    def _run_while_held(self, get_cmd_module, name, args, held_shared):
+        (config, _) = get_cmd_module
+        fd = open(config.CONFIG_LOCK, 'r')
+        try:
+            assert flock.acquire_flock(fd, 0, shared=held_shared)
+            with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0), \
+                    mock.patch("config.main.subprocess.run") as mock_run, \
+                    mock.patch("config.main.GenericUpdater") as mock_updater:
+                result = CliRunner().invoke(config.config.commands[name], args)
+            mock_run.assert_not_called()
+            mock_updater.assert_not_called()
+            return result
+        finally:
+            flock.release_flock(fd)
+            fd.close()
+
+    @pytest.mark.parametrize("name,args", EXCLUSIVE_COMMANDS)
+    def test_writer_waits_for_reader(self, get_cmd_module, setup_single_broadcom_asic, name, args):
+        result = self._run_while_held(get_cmd_module, name, args, held_shared=True)
+        assert result.exit_code != 0
+        assert "config is busy" in result.output
+
+    @pytest.mark.parametrize("name,args", SHARED_COMMANDS)
+    def test_reader_waits_for_writer(self, get_cmd_module, setup_single_broadcom_asic, name, args):
+        result = self._run_while_held(get_cmd_module, name, args, held_shared=False)
+        assert result.exit_code != 0
+        assert "config is busy" in result.output
 
 
 class TestConfigReload(object):
@@ -796,7 +824,7 @@ class TestConfigReload(object):
             assert result.exit_code == 0
 
             assert "\n".join([line.rstrip() for line in result.output.split('\n')][:2]) == \
-                reload_config_with_sys_info_command_output.format(config.SYSTEM_RELOAD_LOCK)
+                reload_config_with_sys_info_command_output.format(config.CONFIG_LOCK)
             mock_validate_config.assert_called_once_with(jsonfile_config)
 
     def test_config_reload_default_config_validation_failure(self, get_cmd_module, setup_single_broadcom_asic):
@@ -1047,7 +1075,7 @@ class TestConfigReload(object):
             assert result.exit_code == 0
 
             assert "\n".join([line.rstrip() for line in result.output.split('\n')][:2]) == \
-                reload_config_with_sys_info_command_output.format(config.SYSTEM_RELOAD_LOCK)
+                reload_config_with_sys_info_command_output.format(config.CONFIG_LOCK)
 
     @classmethod
     def teardown_class(cls):
@@ -1204,7 +1232,7 @@ class TestConfigReloadMasic(object):
 
             assert result.exit_code == 0
             assert "\n".join([li.rstrip() for li in result.output.split('\n')]) == \
-                reload_config_masic_onefile_output.format(config.SYSTEM_RELOAD_LOCK)
+                reload_config_masic_onefile_output.format(config.CONFIG_LOCK)
 
     def test_config_reload_onefile_gen_sysinfo_masic(self):
         def read_json_file_side_effect(filename):
@@ -1280,7 +1308,7 @@ class TestConfigReloadMasic(object):
             assert result.exit_code == 0
             assert "\n".join(
                 [li.rstrip() for li in result.output.split('\n')]
-            ) == reload_config_masic_onefile_gen_sysinfo_output.format(config.SYSTEM_RELOAD_LOCK)
+            ) == reload_config_masic_onefile_gen_sysinfo_output.format(config.CONFIG_LOCK)
 
     def test_config_reload_onefile_bad_format_masic(self):
         def read_json_file_side_effect(filename):
@@ -1333,7 +1361,7 @@ class TestConfigReloadMasic(object):
 
             assert result.exit_code == 0
             assert "\n".join([li.rstrip() for li in result.output.split('\n')]) == \
-                RELOAD_MASIC_CONFIG_DB_OUTPUT.format(config.SYSTEM_RELOAD_LOCK)
+                RELOAD_MASIC_CONFIG_DB_OUTPUT.format(config.CONFIG_LOCK)
 
     def test_config_reload_multiple_files_with_spaces(self):
         dummy_cfg_file = os.path.join(os.sep, "tmp", "config.json")
@@ -1363,7 +1391,7 @@ class TestConfigReloadMasic(object):
 
             assert result.exit_code == 0
             assert "\n".join([li.rstrip() for li in result.output.split('\n')]) == \
-                RELOAD_MASIC_CONFIG_DB_OUTPUT.format(config.SYSTEM_RELOAD_LOCK)
+                RELOAD_MASIC_CONFIG_DB_OUTPUT.format(config.CONFIG_LOCK)
 
     def test_config_reload_default_files_validate_all_namespaces(self):
         dummy_cfg_file = os.path.join(
@@ -1454,7 +1482,7 @@ class TestLoadMinigraph(object):
             traceback.print_tb(result.exc_info[2])
             assert result.exit_code == 0
             assert "\n".join([line.rstrip() for line in result.output.split('\n')]) == \
-                (load_minigraph_command_output.format(config.SYSTEM_RELOAD_LOCK))
+                (load_minigraph_command_output.format(config.CONFIG_LOCK))
             # Verify "systemctl reset-failed" is called for services under sonic.target
             mock_run_command.assert_any_call(['systemctl', 'reset-failed', 'swss'])
             mock_run_command.assert_any_call(['systemctl', 'reset-failed', 'pmon'])
@@ -1467,18 +1495,18 @@ class TestLoadMinigraph(object):
                         mock.MagicMock(side_effect=mock_run_command_side_effect)) as mock_run_command:
             (config, _) = get_cmd_module
 
-            fd = open(config.SYSTEM_RELOAD_LOCK, 'r')
+            fd = open(config.CONFIG_LOCK, 'r')
             assert flock.acquire_flock(fd, 0)
 
             try:
                 runner = CliRunner()
-                result = runner.invoke(config.config.commands["load_minigraph"], ["-y"])
+                with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
+                    result = runner.invoke(config.config.commands["load_minigraph"], ["-y"])
                 print(result.exit_code)
                 print(result.output)
                 traceback.print_tb(result.exc_info[2])
                 assert result.exit_code != 0
-                assert result.output == \
-                    (load_minigraph_lock_failure_output.format(config.SYSTEM_RELOAD_LOCK))
+                assert load_minigraph_lock_failure_output in result.output
                 assert mock_run_command.call_count == 0
             finally:
                 flock.release_flock(fd)
@@ -1490,7 +1518,7 @@ class TestLoadMinigraph(object):
                         mock.MagicMock(side_effect=mock_run_command_side_effect)) as mock_run_command:
             (config, _) = get_cmd_module
 
-            fd = open(config.SYSTEM_RELOAD_LOCK, 'r')
+            fd = open(config.CONFIG_LOCK, 'r')
             assert flock.acquire_flock(fd, 0)
 
             try:
@@ -1501,7 +1529,7 @@ class TestLoadMinigraph(object):
                 traceback.print_tb(result.exc_info[2])
                 assert result.exit_code == 0
                 assert result.output == \
-                    load_minigraph_command_bypass_lock_output.format(config.SYSTEM_RELOAD_LOCK)
+                    load_minigraph_command_bypass_lock_output
                 mock_run_command.assert_any_call(['systemctl', 'reset-failed', 'swss'])
                 mock_run_command.assert_any_call(['systemctl', 'reset-failed', 'pmon'])
                 assert mock_run_command.call_count == 17
@@ -1520,7 +1548,7 @@ class TestLoadMinigraph(object):
             traceback.print_tb(result.exc_info[2])
             assert result.exit_code == 0
             assert "\n".join([line.rstrip() for line in result.output.split('\n')]) == \
-                (load_minigraph_platform_plugin_command_output.format(config.SYSTEM_RELOAD_LOCK))
+                (load_minigraph_platform_plugin_command_output.format(config.CONFIG_LOCK))
             # Verify "systemctl reset-failed" is called for services under sonic.target
             mock_run_command.assert_any_call(['systemctl', 'reset-failed', 'swss'])
             mock_run_command.assert_any_call(['systemctl', 'reset-failed', 'pmon'])
@@ -1868,7 +1896,7 @@ class TestReloadConfig(object):
             traceback.print_tb(result.exc_info[2])
             assert result.exit_code == 0
             assert "\n".join([l.rstrip() for l in result.output.split('\n')]) \
-                == RELOAD_CONFIG_DB_OUTPUT.format(config.SYSTEM_RELOAD_LOCK)
+                == RELOAD_CONFIG_DB_OUTPUT.format(config.CONFIG_LOCK)
 
     def test_reload_config_lock_failure(self, get_cmd_module, setup_single_broadcom_asic):
         self.add_sysinfo_to_cfg_file()
@@ -1879,20 +1907,20 @@ class TestReloadConfig(object):
             (config, show) = get_cmd_module
             runner = CliRunner()
 
-            fd = open(config.SYSTEM_RELOAD_LOCK, 'r')
+            fd = open(config.CONFIG_LOCK, 'r')
             assert flock.acquire_flock(fd, 0)
 
             try:
-                result = runner.invoke(
-                    config.config.commands["reload"],
-                    [self.dummy_cfg_file, '-y', '-f'])
+                with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
+                    result = runner.invoke(
+                        config.config.commands["reload"],
+                        [self.dummy_cfg_file, '-y', '-f'])
 
                 print(result.exit_code)
                 print(result.output)
                 traceback.print_tb(result.exc_info[2])
                 assert result.exit_code != 0
-                assert "\n".join([line.rstrip() for line in result.output.split('\n')]) \
-                    == RELOAD_CONFIG_DB_LOCK_FAILURE_OUTPUT.format(config.SYSTEM_RELOAD_LOCK)
+                assert RELOAD_CONFIG_DB_LOCK_FAILURE_OUTPUT in result.output
             finally:
                 flock.release_flock(fd)
 
@@ -1905,7 +1933,7 @@ class TestReloadConfig(object):
             (config, show) = get_cmd_module
             runner = CliRunner()
 
-            fd = open(config.SYSTEM_RELOAD_LOCK, 'r')
+            fd = open(config.CONFIG_LOCK, 'r')
             assert flock.acquire_flock(fd, 0)
 
             try:
@@ -1918,7 +1946,7 @@ class TestReloadConfig(object):
                 traceback.print_tb(result.exc_info[2])
                 assert result.exit_code == 0
                 assert "\n".join([line.rstrip() for line in result.output.split('\n')]) \
-                    == RELOAD_CONFIG_DB_BYPASS_LOCK_OUTPUT.format(config.SYSTEM_RELOAD_LOCK)
+                    == RELOAD_CONFIG_DB_BYPASS_LOCK_OUTPUT
             finally:
                 flock.release_flock(fd)
 
@@ -1941,7 +1969,7 @@ class TestReloadConfig(object):
             assert result.exit_code == 0
 
             assert "\n".join([line.rstrip() for line in result.output.split('\n')]) == \
-                reload_config_with_disabled_service_output.format(config.SYSTEM_RELOAD_LOCK)
+                reload_config_with_disabled_service_output.format(config.CONFIG_LOCK)
 
     def test_reload_yang_config(self, get_cmd_module,
                                         setup_single_broadcom_asic):
@@ -1960,7 +1988,7 @@ class TestReloadConfig(object):
             traceback.print_tb(result.exc_info[2])
             assert result.exit_code == 0
             assert "\n".join([l.rstrip() for l in result.output.split('\n')]) \
-                == RELOAD_YANG_CFG_OUTPUT.format(config.SYSTEM_RELOAD_LOCK)
+                == RELOAD_YANG_CFG_OUTPUT.format(config.CONFIG_LOCK)
 
     def test_reload_config_fails_yang_validation(self, get_cmd_module, setup_single_broadcom_asic):
         with open(self.dummy_cfg_file, 'w') as f:

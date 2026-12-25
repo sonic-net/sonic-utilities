@@ -1,4 +1,7 @@
+import os
 import pytest
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -185,3 +188,106 @@ class TestFLock:
         f0_exit.clear()
         f1_exit.clear()
         f2_exit.clear()
+
+
+class TestConfigLock:
+    def _decorated(self, lock_file, exclusive, calls=None):
+        @flock.config_lock(lock_file, exclusive=exclusive)
+        def cmd(bypass_lock=False):
+            if calls is not None:
+                calls.append(os.environ.get(flock.CONFIG_LOCK_ENV))
+            return "ran"
+        return cmd
+
+    def _busy(self, cmd, capsys):
+        with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
+            with pytest.raises(SystemExit) as exc:
+                cmd()
+        assert exc.value.code == 1
+        assert "config is busy" in capsys.readouterr().err
+
+    def test_modes(self, capsys):
+        with tempfile.NamedTemporaryFile() as lock:
+            holder = open(lock.name, "r")
+            try:
+                # Readers share the lock, writers are excluded by readers.
+                assert flock.acquire_flock(holder, 0, shared=True)
+                assert self._decorated(lock.name, False)() == "ran"
+                self._busy(self._decorated(lock.name, True), capsys)
+                flock.release_flock(holder)
+
+                # A writer excludes readers and other writers.
+                assert flock.acquire_flock(holder, 0)
+                self._busy(self._decorated(lock.name, False), capsys)
+                self._busy(self._decorated(lock.name, True), capsys)
+                flock.release_flock(holder)
+
+                assert self._decorated(lock.name, True)() == "ran"
+            finally:
+                holder.close()
+
+    def test_waits_for_release(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            holder = open(lock.name, "r")
+            assert flock.acquire_flock(holder, 0)
+            timer = threading.Timer(0.5, flock.release_flock, args=(holder,))
+            timer.start()
+            try:
+                with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 10):
+                    assert self._decorated(lock.name, True)() == "ran"
+            finally:
+                timer.join()
+                holder.close()
+
+    def test_nested_does_not_deadlock(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            inner_calls = []
+            inner_shared = self._decorated(lock.name, False, inner_calls)
+            inner_excl = self._decorated(lock.name, True, inner_calls)
+
+            @flock.config_lock(lock.name, exclusive=True)
+            def outer():
+                return inner_shared(), inner_excl()
+
+            with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
+                assert outer() == ("ran", "ran")
+            assert inner_calls == [f"{lock.name}:exclusive"] * 2
+            assert flock.CONFIG_LOCK_ENV not in os.environ
+
+    def test_nested_exclusive_in_shared_fails(self, capsys):
+        with tempfile.NamedTemporaryFile() as lock:
+            inner = self._decorated(lock.name, True)
+
+            @flock.config_lock(lock.name, exclusive=False)
+            def outer():
+                inner()
+
+            with pytest.raises(SystemExit) as exc:
+                outer()
+            assert exc.value.code == 1
+            assert "exclusive config lock" in capsys.readouterr().err
+
+    def test_child_process_inherits_marker(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            child = (
+                "import sys; sys.path.insert(0, %r); import os; from utilities_common import flock;"
+                "f = flock.config_lock(%r, exclusive=False)(lambda: 'ok'); print(f())"
+                % (os.path.dirname(os.path.dirname(os.path.abspath(__file__))), lock.name)
+            )
+
+            @flock.config_lock(lock.name, exclusive=True)
+            def outer():
+                return subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=20)
+
+            result = outer()
+            assert result.returncode == 0, result.stderr
+            assert result.stdout.strip() == "ok"
+
+    def test_bypass_lock(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            holder = open(lock.name, "r")
+            try:
+                assert flock.acquire_flock(holder, 0)
+                assert self._decorated(lock.name, True)(bypass_lock=True) == "ran"
+            finally:
+                holder.close()

@@ -9558,6 +9558,16 @@ If the argument is not specified, it prompts the user to confirm whether user re
   ```
 
 
+### Config Lock
+
+The config commands that read or write the whole config share one reader-writer lock, `/run/lock/sonic-config.lock` (flock).
+
+- Exclusive (multi-step writers): `config reload`, `config load_minigraph`, `config load`, `config apply-patch`, `config replace`, `config rollback`.
+- Shared (snapshot readers): `config save`, `config checkpoint`.
+
+A command waits up to 60 seconds for the lock, then fails with a "config is busy" error. A config command started by another config command that holds the lock does not take the lock again. `config reload` and `config load_minigraph` still accept `-b|--bypass-lock` to skip the lock. The lock does not cover tools that write CONFIG_DB directly instead of going through these commands.
+
+
 ### Saving Configuration to a File for Persistence
 
 **config save**
