@@ -141,6 +141,20 @@ def _held_mode(lock_file):
     return None
 
 
+def _shared_ancestor_alive(lock_file):
+    """True if a live ancestor process exported a shared hold of lock_file."""
+    parts = os.environ.get(CONFIG_LOCK_ENV, "").rsplit(":", 2)
+    if len(parts) == 3 and parts[0] == lock_file and parts[1] == CONFIG_LOCK_SHARED and parts[2].isdigit():
+        pid = int(parts[2])
+        if pid != os.getpid():
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return False
+            return True
+    return False
+
+
 def _marker_is_live(lock_file, mode, pid):
     """Check that the exporting process still holds the exclusive lock.
 
@@ -246,6 +260,11 @@ def config_lock_context(exclusive=True, lock_file=None, owner=None):
             sys.exit(1)
         yield
         return
+
+    if exclusive and _shared_ancestor_alive(lock_file):
+        click.echo(f"Error: {owner} needs the exclusive config lock "
+                   f"but the caller only holds it shared", err=True)
+        sys.exit(1)
 
     # Root only: a reader of a world-readable lock file could hold it forever
     fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)

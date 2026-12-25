@@ -342,6 +342,19 @@ class TestConfigLock:
             with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: marker}):
                 assert flock._held_mode(lock.name) is None
 
+    def test_exclusive_child_of_shared_holder_is_rejected(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            code = ("import sys; sys.path.insert(0, {!r}); from utilities_common import flock; "
+                    "flock.CONFIG_LOCK_TIMEOUT = 5; "
+                    "flock.config_lock_context(True, {!r}, 'child').__enter__()").format(
+                        os.path.dirname(os.path.dirname(os.path.abspath(flock.__file__))), lock.name)
+            with flock.config_lock_context(False, lock.name, "parent"):
+                start = time.time()
+                result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+            assert result.returncode == 1
+            assert "only holds it shared" in result.stderr
+            assert time.time() - start < 4
+
     def test_worker_thread_shares_hold(self):
         with tempfile.NamedTemporaryFile() as lock:
             worker = self._decorated(lock.name, True)
