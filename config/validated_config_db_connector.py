@@ -5,6 +5,7 @@ from jsonpointer import JsonPointer
 from sonic_py_common import device_info, multi_asic
 from generic_config_updater.generic_updater import GenericUpdater, ConfigFormat
 from generic_config_updater.gu_common import genericUpdaterLogging
+from utilities_common.flock import config_lock_context
 
 class ValidatedConfigDBConnector(object):
     
@@ -103,6 +104,11 @@ class ValidatedConfigDBConnector(object):
                                                      sort=False)
 
     def validated_delete_table(self, table):
+        # Take the config lock before reading the DB so the patch is built from the state it is applied to
+        with config_lock_context(owner="validated_delete_table"):
+            self._validated_delete_table(table)
+
+    def _validated_delete_table(self, table):
         gcu_patch = self.create_gcu_patch("remove", table)
         format = ConfigFormat.CONFIGDB.name
         config_format = ConfigFormat[format.upper()]
@@ -115,6 +121,10 @@ class ValidatedConfigDBConnector(object):
             logger.log_notice("Unable to remove entry, as doing so will result in invalid config. Error: {}".format(e))
 
     def validated_mod_entry(self, table, key, value):
+        with config_lock_context(owner="validated_mod_entry"):
+            self._validated_mod_entry(table, key, value)
+
+    def _validated_mod_entry(self, table, key, value):
         if isinstance(value, dict) and len(value) == 1 and list(value.values())[0] == "":
             op = "remove"        
         elif value is not None:
@@ -126,6 +136,10 @@ class ValidatedConfigDBConnector(object):
         self.apply_patch(gcu_patch, table)
 
     def validated_set_entry(self, table, key, value):
+        with config_lock_context(owner="validated_set_entry"):
+            self._validated_set_entry(table, key, value)
+
+    def _validated_set_entry(self, table, key, value):
         if isinstance(value, dict) and len(value) == 1 and list(value.values())[0] == "":
             op = "remove"        
         elif value is not None:

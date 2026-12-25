@@ -295,6 +295,22 @@ class TestConfigLock:
             finally:
                 holder.close()
 
+    def test_shared_if_callable_decides_from_arguments(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            @flock.config_lock(lock.name, exclusive=True, shared_if=lambda args: args["dry_run"] and not args["multi"])
+            def cmd(dry_run, multi):
+                return "ran"
+
+            holder = open(lock.name, "r")
+            try:
+                assert flock.acquire_flock(holder, 0, shared=True)
+                assert cmd(dry_run=True, multi=False) == "ran"
+                with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
+                    with pytest.raises(SystemExit):
+                        cmd(dry_run=True, multi=True)
+            finally:
+                holder.close()
+
     def test_worker_thread_shares_hold(self):
         with tempfile.NamedTemporaryFile() as lock:
             worker = self._decorated(lock.name, True)

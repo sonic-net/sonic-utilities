@@ -38,8 +38,9 @@ from generic_config_updater.gu_common import (
     GenericConfigUpdaterError,
 )
 from sonic_py_common import multi_asic
-from utilities_common.atomic_file import atomic_write_json
-from utilities_common.flock import adopt_held, config_lock, config_lock_context, held_snapshot
+from generic_config_updater.lock_compat import (
+    adopt_held, atomic_write_json, config_lock, config_lock_context, held_snapshot
+)
 from utilities_common.general import load_db_config
 
 logger = logging.getLogger(__name__)

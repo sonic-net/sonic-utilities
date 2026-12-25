@@ -154,6 +154,12 @@ UDP_PORT_RANGE = click.IntRange(min=1, max=65535)
 ADHOC_VALIDATION = True
 
 CONFIG_LOCK = config_lock_path()
+CONFIG_RELOAD_NOT_READY = 1
+
+
+def _dry_run_without_namespaces(arguments):
+    # Multi-ASIC replace and rollback build per-namespace workers that ignore --dry-run, so they stay exclusive
+    return bool(arguments['dry_run']) and not multi_asic.is_multi_asic()
 
 if os.environ.get("UTILITIES_UNIT_TESTING", "0") in ("1", "2"):
     temp_sampling_lockfile = tempfile.NamedTemporaryFile()
@@ -2253,7 +2259,7 @@ def apply_patch(
     hidden=True,
 )
 @click.pass_context
-@config_lock(CONFIG_LOCK, exclusive=True, shared_if='dry_run')
+@config_lock(CONFIG_LOCK, exclusive=True, shared_if=_dry_run_without_namespaces)
 def replace(ctx, target_file_path, format, dry_run, ignore_non_yang_tables, ignore_path, verbose, path_trace):
     """Replace the whole config with the specified config. The config is replaced with minimum disruption e.g.
        if ACL config is different between current and target config only ACL config is updated, and other config/services
@@ -2300,7 +2306,7 @@ def replace(ctx, target_file_path, format, dry_run, ignore_non_yang_tables, igno
 @click.option('-i', '--ignore-path', multiple=True, help='ignore validation for config specified by given path which is a JsonPointer', hidden=True)
 @click.option('-v', '--verbose', is_flag=True, default=False, help='print additional details of what the operation is doing')
 @click.pass_context
-@config_lock(CONFIG_LOCK, exclusive=True, shared_if='dry_run')
+@config_lock(CONFIG_LOCK, exclusive=True, shared_if=_dry_run_without_namespaces)
 def rollback(ctx, checkpoint_name, dry_run, ignore_non_yang_tables, ignore_path, verbose):
     """Rollback the whole config to the specified checkpoint. The config is rolled back with minimum disruption e.g.
        if ACL config is different between current and checkpoint config only ACL config is updated, and other config/services
@@ -2378,7 +2384,6 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
     """Clear current configuration and import a previous saved config DB dump file.
        <filename> : Names of configuration file(s) to load, separated by comma with no spaces in between
     """
-    CONFIG_RELOAD_NOT_READY = 1
     if not force and not no_service_restart:
         if _is_system_starting():
             click.echo("System is not up. Retry later or use -f to avoid system checks")

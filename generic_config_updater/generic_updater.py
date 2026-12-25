@@ -16,7 +16,7 @@ from .patch_sorter import StrictPatchSorter, NonStrictPatchSorter, ConfigSplitte
 from .change_applier import ChangeApplier, DryRunChangeApplier
 from sonic_py_common import multi_asic
 from utilities_common import port_mirror
-from utilities_common.flock import config_lock_context
+from generic_config_updater.lock_compat import config_lock_context, atomic_write_json
 
 CHECKPOINTS_DIR = "/etc/sonic/checkpoints"
 CHECKPOINT_EXT = ".cp.json"
@@ -407,8 +407,7 @@ class Util:
         os.makedirs(self.checkpoints_dir, exist_ok=True)
 
     def save_json_file(self, path, json_content):
-        with open(path, "w") as fh:
-            fh.write(json.dumps(json_content))
+        atomic_write_json(json_content, path)
 
     def get_checkpoint_content(self, checkpoint_name):
         path = self.get_checkpoint_full_path(checkpoint_name)

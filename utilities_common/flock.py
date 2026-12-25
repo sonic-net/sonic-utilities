@@ -254,7 +254,8 @@ def config_lock(lock_file=None, exclusive=True, shared_if=None, name=None):
     """Decorator to run a config command under the config reader-writer lock.
 
     See config_lock_context. shared_if names a boolean argument of the command
-    (such as dry_run) that downgrades the lock to shared when set. A command
+    (such as dry_run) that downgrades the lock to shared when set; it may also be
+    a callable that takes the bound arguments and returns True. A command
     with a true bypass_lock argument runs without the lock.
     """
     def _decorator(func):
@@ -268,8 +269,10 @@ def config_lock(lock_file=None, exclusive=True, shared_if=None, name=None):
                 func_ba.apply_defaults()
                 if func_ba.arguments.get("bypass_lock"):
                     return func(*args, **kwargs)
-                if shared_if and func_ba.arguments[shared_if]:
-                    wants_exclusive = False
+                if shared_if:
+                    shared = shared_if(func_ba.arguments) if callable(shared_if) else func_ba.arguments[shared_if]
+                    if shared:
+                        wants_exclusive = False
             with config_lock_context(wants_exclusive, lock_file, name or func.__name__):
                 return func(*args, **kwargs)
         return _wrapper
