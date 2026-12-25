@@ -1799,14 +1799,21 @@ def _atomic_write_json(data, filename):
     directory is flushed, fsynced and renamed over the target, so readers never
     see a partial file.
     """
-    directory = os.path.dirname(os.path.abspath(filename))
+    filename = os.path.realpath(filename)
+    directory = os.path.dirname(filename)
+    owner = None
+    mode = 0o600
     try:
         st = os.stat(filename)
-        mode, owner = stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid)
     except FileNotFoundError:
-        umask = os.umask(0)
-        os.umask(umask)
-        mode, owner = 0o666 & ~umask, None
+        pass
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            # Device, FIFO and the like cannot be replaced by rename
+            with open(filename, 'w') as out_file:
+                json.dump(data, out_file, indent=4)
+            return
+        mode, owner = stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid)
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".{}.".format(os.path.basename(filename)), suffix=".tmp")
     try:
         with os.fdopen(fd, 'w') as tmp_file:

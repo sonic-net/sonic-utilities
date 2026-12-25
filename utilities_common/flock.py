@@ -122,6 +122,35 @@ def _held_mode(lock_file):
     return None
 
 
+_env_mutex = threading.Lock()
+_env_holders = 0
+_env_previous = None
+
+
+def _enter_held(lock_file, mode):
+    """Record that this thread holds lock_file and export the marker for child processes."""
+    global _env_holders, _env_previous
+    _held.modes[lock_file] = mode
+    with _env_mutex:
+        if _env_holders == 0:
+            _env_previous = os.environ.get(CONFIG_LOCK_ENV)
+        _env_holders += 1
+        os.environ[CONFIG_LOCK_ENV] = f"{lock_file}:{mode}:{os.getpid()}"
+
+
+def _exit_held(lock_file):
+    """Undo _enter_held; the marker is restored once the last holder in this process is done."""
+    global _env_holders
+    del _held.modes[lock_file]
+    with _env_mutex:
+        _env_holders -= 1
+        if _env_holders == 0:
+            if _env_previous is None:
+                os.environ.pop(CONFIG_LOCK_ENV, None)
+            else:
+                os.environ[CONFIG_LOCK_ENV] = _env_previous
+
+
 def config_lock(lock_file, exclusive=True):
     """Decorator to run a config command under the config reader-writer lock.
 
@@ -160,17 +189,11 @@ def config_lock(lock_file, exclusive=True):
                 click.echo(msg, err=True)
                 sys.exit(1)
 
-            previous_env = os.environ.get(CONFIG_LOCK_ENV)
-            os.environ[CONFIG_LOCK_ENV] = f"{lock_file}:{mode}:{os.getpid()}"
-            _held.modes[lock_file] = mode
+            _enter_held(lock_file, mode)
             try:
                 return func(*args, **kwargs)
             finally:
-                del _held.modes[lock_file]
-                if previous_env is None:
-                    os.environ.pop(CONFIG_LOCK_ENV, None)
-                else:
-                    os.environ[CONFIG_LOCK_ENV] = previous_env
+                _exit_held(lock_file)
                 release_flock(fd)
                 os.close(fd)
         return _wrapper

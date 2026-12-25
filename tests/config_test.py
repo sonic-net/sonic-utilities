@@ -540,6 +540,24 @@ class TestConfigSave(object):
         assert (target.stat().st_mode & 0o777) == 0o640
         assert os.listdir(tmp_path) == ["config_db.json"]
 
+    def test_atomic_write_json_targets(self, get_cmd_module, tmp_path):
+        (config, show) = get_cmd_module
+        # New files are private, whatever the umask is
+        new_file = tmp_path / "new.json"
+        config._atomic_write_json({"a": 1}, str(new_file))
+        assert (new_file.stat().st_mode & 0o777) == 0o600
+
+        # A symlink stays a symlink; its target is replaced
+        link = tmp_path / "link.json"
+        link.symlink_to(new_file)
+        config._atomic_write_json({"a": 2}, str(link))
+        assert link.is_symlink()
+        assert json.loads(new_file.read_text()) == {"a": 2}
+
+        # A device is written in place, not replaced by a regular file
+        config._atomic_write_json({"a": 3}, os.devnull)
+        assert not os.path.isfile(os.devnull)
+
     def test_config_save_failure_keeps_old_file(self, get_cmd_module, setup_single_broadcom_asic, tmp_path):
         target = tmp_path / "config_db.json"
         target.write_text('{"old": {}}')
