@@ -142,18 +142,24 @@ def _held_mode(lock_file):
 
 
 def _marker_is_live(lock_file, mode, pid):
-    """Check that the exporting process is alive and its flock is still held.
+    """Check that the exporting process still holds the exclusive lock.
 
-    A marker inherited from a killed parent must not let a child that outlives it skip the lock.
+    A marker inherited from a killed parent, or from one that released the lock, must not let a child skip it.
+    Only an exclusive hold can be proven: its holder writes its pid into the lock file. A child of a shared
+    holder takes the shared lock itself, which cannot deadlock because shared holders do not block each other.
     """
+    if mode != CONFIG_LOCK_EXCLUSIVE:
+        return False
     try:
         os.kill(pid, 0)
         fd = os.open(lock_file, os.O_RDONLY)
     except OSError:
         return False
     try:
-        # A probe in the opposite mode only succeeds when the exporter no longer holds the lock
-        fcntl.flock(fd, (fcntl.LOCK_SH if mode == CONFIG_LOCK_EXCLUSIVE else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        if not (_lock_owner(fd) or "").endswith(f"pid {pid}"):
+            return False
+        # The record is cleared before the lock is released, so a record of a live holder means it holds the lock
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except OSError:
         return True
     finally:

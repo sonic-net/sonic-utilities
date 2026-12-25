@@ -311,21 +311,34 @@ class TestConfigLock:
             finally:
                 holder.close()
 
-    def test_inherited_marker_needs_a_live_holder(self):
+    def test_inherited_marker_needs_the_exporter_to_hold_the_lock(self):
         with tempfile.NamedTemporaryFile() as lock:
             parent = os.getppid()
-            # The marker names a live process, but nobody holds the flock: not trusted
-            marker = "{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_EXCLUSIVE, parent)
+            exclusive = flock.CONFIG_LOCK_EXCLUSIVE
+            marker = "{}:{}:{}".format(lock.name, exclusive, parent)
             with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: marker}):
+                # Nobody holds the lock
                 assert flock._held_mode(lock.name) is None
-                holder = open(lock.name, "r")
+                holder = open(lock.name, "r+")
                 try:
                     assert flock.acquire_flock(holder, 0, shared=False)
-                    assert flock._held_mode(lock.name) == flock.CONFIG_LOCK_EXCLUSIVE
+                    # An unrelated writer holds it, not the exporter
+                    holder.write("other, pid 1\n")
+                    holder.flush()
+                    assert flock._held_mode(lock.name) is None
+                    holder.seek(0)
+                    holder.truncate()
+                    holder.write("config, pid {}\n".format(parent))
+                    holder.flush()
+                    assert flock._held_mode(lock.name) == exclusive
                 finally:
                     holder.close()
+            # A shared hold cannot be proven, the child takes its own shared lock
+            marker = "{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_SHARED, parent)
+            with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: marker}):
+                assert flock._held_mode(lock.name) is None
             # The exporting process is gone
-            marker = "{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_EXCLUSIVE, 2 ** 22 + 12345)
+            marker = "{}:{}:{}".format(lock.name, exclusive, 2 ** 22 + 12345)
             with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: marker}):
                 assert flock._held_mode(lock.name) is None
 

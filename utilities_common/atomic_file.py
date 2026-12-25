@@ -22,7 +22,17 @@ def atomic_write_json(data, filename):
     """
     owner = None
     mode = 0o666 & ~_current_umask()
-    # Resolve first so that the type check and the replacement act on the same path
+    try:
+        st = os.stat(filename)
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            # Device, FIFO and the like (e.g. /dev/stdout) cannot be replaced by rename
+            with open(filename, 'w') as out_file:
+                json.dump(data, out_file, indent=4)
+            return
+    # Resolve symlinks once and act on the resolved path only
     filename = os.path.realpath(filename)
     try:
         st = os.stat(filename)
@@ -30,10 +40,7 @@ def atomic_write_json(data, filename):
         pass
     else:
         if not stat.S_ISREG(st.st_mode):
-            # Device, FIFO and the like cannot be replaced by rename
-            with open(filename, 'w') as out_file:
-                json.dump(data, out_file, indent=4)
-            return
+            raise OSError("{} is not a regular file".format(filename))
         mode, owner = stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid)
     directory = os.path.dirname(filename)
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".{}.".format(os.path.basename(filename)), suffix=".tmp")
