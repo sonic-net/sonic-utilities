@@ -44,7 +44,8 @@ def atomic_write_json(data, filename):
             if not stat.S_ISREG(st.st_mode):
                 raise OSError("{} is not a regular file".format(filename))
             mode, owner = stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid)
-        tmp_name = ".{}.{}.tmp".format(name, uuid.uuid4().hex)
+        # Not derived from the target name, which may already be close to the filename length limit
+        tmp_name = ".atomic.{}.tmp".format(uuid.uuid4().hex)
         fd = os.open(tmp_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=dir_fd)
         try:
             with os.fdopen(fd, 'w') as tmp_file:
