@@ -5,6 +5,7 @@ import functools
 import inspect
 import os
 import sys
+import threading
 import time
 
 from sonic_py_common import logger
@@ -97,6 +98,30 @@ CONFIG_LOCK_EXCLUSIVE = "exclusive"
 CONFIG_LOCK_SHARED = "shared"
 
 
+class _Held(threading.local):
+    """Config locks held by the current thread."""
+    def __init__(self):
+        self.modes = {}
+
+
+_held = _Held()
+
+
+def _held_mode(lock_file):
+    """Return the mode in which a caller already holds lock_file, or None.
+
+    The caller is either an enclosing command of this thread, or an ancestor
+    process that exported CONFIG_LOCK_ENV. The marker is ignored in the process
+    that set it so that other threads wait for the lock like any other client.
+    """
+    if lock_file in _held.modes:
+        return _held.modes[lock_file]
+    parts = os.environ.get(CONFIG_LOCK_ENV, "").rsplit(":", 2)
+    if len(parts) == 3 and parts[0] == lock_file and parts[2].isdigit() and int(parts[2]) != os.getpid():
+        return parts[1]
+    return None
+
+
 def config_lock(lock_file, exclusive=True):
     """Decorator to run a config command under the config reader-writer lock.
 
@@ -118,11 +143,11 @@ def config_lock(lock_file, exclusive=True):
                 if func_ba.arguments["bypass_lock"]:
                     return func(*args, **kwargs)
 
-            held_path, _, held_mode = os.environ.get(CONFIG_LOCK_ENV, "").rpartition(":")
-            if held_path == lock_file:
+            held_mode = _held_mode(lock_file)
+            if held_mode:
                 if exclusive and held_mode != CONFIG_LOCK_EXCLUSIVE:
                     click.echo(f"Error: {func.__name__} needs the exclusive config lock "
-                               f"but this process tree only holds it shared", err=True)
+                               f"but the caller only holds it shared", err=True)
                     sys.exit(1)
                 return func(*args, **kwargs)
 
@@ -135,11 +160,17 @@ def config_lock(lock_file, exclusive=True):
                 click.echo(msg, err=True)
                 sys.exit(1)
 
-            os.environ[CONFIG_LOCK_ENV] = f"{lock_file}:{mode}"
+            previous_env = os.environ.get(CONFIG_LOCK_ENV)
+            os.environ[CONFIG_LOCK_ENV] = f"{lock_file}:{mode}:{os.getpid()}"
+            _held.modes[lock_file] = mode
             try:
                 return func(*args, **kwargs)
             finally:
-                os.environ.pop(CONFIG_LOCK_ENV, None)
+                del _held.modes[lock_file]
+                if previous_env is None:
+                    os.environ.pop(CONFIG_LOCK_ENV, None)
+                else:
+                    os.environ[CONFIG_LOCK_ENV] = previous_env
                 release_flock(fd)
                 os.close(fd)
         return _wrapper

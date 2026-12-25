@@ -1801,15 +1801,23 @@ def _atomic_write_json(data, filename):
     """
     directory = os.path.dirname(os.path.abspath(filename))
     try:
-        mode = stat.S_IMODE(os.stat(filename).st_mode)
+        st = os.stat(filename)
+        mode, owner = stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid)
     except FileNotFoundError:
-        mode = 0o644
+        umask = os.umask(0)
+        os.umask(umask)
+        mode, owner = 0o666 & ~umask, None
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".{}.".format(os.path.basename(filename)), suffix=".tmp")
     try:
         with os.fdopen(fd, 'w') as tmp_file:
             json.dump(data, tmp_file, indent=4)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
+        if owner is not None:
+            try:
+                os.chown(tmp_path, *owner)
+            except PermissionError:
+                pass
         os.chmod(tmp_path, mode)
         os.replace(tmp_path, filename)
     except BaseException:

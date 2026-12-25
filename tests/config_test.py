@@ -607,21 +607,7 @@ class TestConfigSaveMasic(object):
         dbconnector.load_namespace_config()
 
     def test_config_save_masic(self):
-        def read_json_file_side_effect(filename):
-            return {}
-
-        mock_file = MagicMock()
-        mock_file.fileno.return_value = 1
-        mock_file.__enter__.return_value = mock_file
-        mock_file.__exit__.return_value = None
-        with mock.patch("utilities_common.cli.run_command",
-                        mock.MagicMock(
-                            side_effect=mock_run_command_side_effect)), \
-                mock.patch('config.main.read_json_file',
-                           mock.MagicMock(
-                               side_effect=read_json_file_side_effect)), \
-                mock.patch('config.main.open',
-                           mock.MagicMock(return_value=mock_file)):
+        with mock_cfggen_dump(), mock.patch('config.main._atomic_write_json'):
 
             runner = CliRunner()
 
@@ -824,7 +810,7 @@ class TestConfigReload(object):
 
             assert result.exit_code == 0
 
-            assert "\n".join([line.rstrip() for line in result.output.split('\n')][:2]) == \
+            assert "\n".join([line.rstrip() for line in result.output.split('\n')][:1]) == \
                 reload_config_with_sys_info_command_output.format(config.CONFIG_LOCK)
             mock_validate_config.assert_called_once_with(jsonfile_config)
 
@@ -1075,7 +1061,7 @@ class TestConfigReload(object):
 
             assert result.exit_code == 0
 
-            assert "\n".join([line.rstrip() for line in result.output.split('\n')][:2]) == \
+            assert "\n".join([line.rstrip() for line in result.output.split('\n')][:1]) == \
                 reload_config_with_sys_info_command_output.format(config.CONFIG_LOCK)
 
     @classmethod

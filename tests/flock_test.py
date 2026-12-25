@@ -251,8 +251,27 @@ class TestConfigLock:
 
             with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
                 assert outer() == ("ran", "ran")
-            assert inner_calls == [f"{lock.name}:exclusive"] * 2
+            assert inner_calls == [f"{lock.name}:exclusive:{os.getpid()}"] * 2
             assert flock.CONFIG_LOCK_ENV not in os.environ
+
+    def test_other_thread_is_not_nested(self, capsys):
+        with tempfile.NamedTemporaryFile() as lock:
+            inside = threading.Event()
+            leave = threading.Event()
+
+            @flock.config_lock(lock.name, exclusive=True)
+            def holder():
+                inside.set()
+                leave.wait(10)
+
+            thread = threading.Thread(target=holder)
+            thread.start()
+            try:
+                assert inside.wait(10)
+                self._busy(self._decorated(lock.name, True), capsys)
+            finally:
+                leave.set()
+                thread.join()
 
     def test_nested_exclusive_in_shared_fails(self, capsys):
         with tempfile.NamedTemporaryFile() as lock:
