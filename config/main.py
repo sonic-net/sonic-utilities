@@ -3635,7 +3635,8 @@ def validate_mirror_sample_source_overlap(ctx, database, port, directions, pendi
 def apply_mirror_sample_bindings(ctx, database, namespace, entries, update=False):
     """Submit all requested bindings in this namespace as one validated patch.
 
-    The lock covers reading the current table, building the patch and applying it.
+    The lock covers reading the current table, building the patch and applying it. The sample commands
+    already hold it across their own validation, so they are not invalidated before the write.
     """
     try:
         if device_info.is_yang_config_validation_enabled(database):
@@ -3691,6 +3692,7 @@ def sample():
 @click.option('--disabled', is_flag=True, help='Create a disabled binding (admin_state=down).')
 @click.pass_context
 @try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
+@config_lock(CONFIG_LOCK, exclusive=True, name='mirror_session sample')
 def sample_add(ctx, session_name, port, direction, sample_rate, truncate_size, disabled):
     """Add sampled mirror bindings for one or more source ports."""
     databases = port_mirror.config_databases()
@@ -3737,6 +3739,7 @@ def sample_add(ctx, session_name, port, direction, sample_rate, truncate_size, d
 @click.argument('direction', type=click.Choice(['rx', 'tx', 'both']))
 @click.pass_context
 @try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
+@config_lock(CONFIG_LOCK, exclusive=True, name='mirror_session sample')
 def sample_remove(ctx, session_name, port, direction):
     """Remove sampled mirror bindings for one or more source ports."""
     databases = port_mirror.config_databases()
@@ -3791,6 +3794,7 @@ def set_mirror_sample_admin_state(ctx, session_name, port, direction, admin_stat
 @click.argument('direction', type=click.Choice(['rx', 'tx', 'both']))
 @click.pass_context
 @try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
+@config_lock(CONFIG_LOCK, exclusive=True, name='mirror_session sample')
 def sample_enable(ctx, session_name, port, direction):
     """Enable existing sampled mirror bindings without changing their policy."""
     set_mirror_sample_admin_state(ctx, session_name, port, direction, 'up')
@@ -3802,6 +3806,7 @@ def sample_enable(ctx, session_name, port, direction):
 @click.argument('direction', type=click.Choice(['rx', 'tx', 'both']))
 @click.pass_context
 @try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
+@config_lock(CONFIG_LOCK, exclusive=True, name='mirror_session sample')
 def sample_disable(ctx, session_name, port, direction):
     """Disable existing sampled mirror bindings without removing their configuration."""
     set_mirror_sample_admin_state(ctx, session_name, port, direction, 'down')
