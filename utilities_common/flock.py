@@ -245,6 +245,53 @@ def _lock_owner(fd):
 
 
 @contextlib.contextmanager
+def _takeover_watch(lock_file, mode, owner):
+    """Pick up the config lock when the ancestor that holds it goes away before this command is done.
+
+    The ancestor normally waits for its child, so the lock is never free while the child runs. If the
+    ancestor is killed, the lock is released, and this watcher takes it within one poll so that another
+    writer does not start in the middle of the child's operation.
+    """
+    stop = threading.Event()
+    exclusive = mode == CONFIG_LOCK_EXCLUSIVE
+
+    def _watch():
+        try:
+            fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError:
+            return
+        try:
+            while not stop.is_set():
+                if _try_flock(fd, exclusive):
+                    if exclusive:
+                        os.ftruncate(fd, 0)
+                        os.pwrite(fd, f"{owner}, pid {os.getpid()}\n".encode(), 0)
+                    stop.wait()
+                    if exclusive:
+                        os.ftruncate(fd, 0)
+                    return
+                stop.wait(0.2)
+        finally:
+            os.close(fd)
+
+    watcher = threading.Thread(target=_watch, daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        watcher.join()
+
+
+def _try_flock(fd, exclusive):
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+@contextlib.contextmanager
 def config_lock_context(exclusive=True, lock_file=None, owner=None):
     """Hold the config reader-writer lock for the duration of the block.
 
@@ -265,7 +312,12 @@ def config_lock_context(exclusive=True, lock_file=None, owner=None):
             click.echo(f"Error: {owner} needs the exclusive config lock "
                        f"but the caller only holds it shared", err=True)
             sys.exit(1)
-        yield
+        if lock_file in _held.modes:
+            yield
+            return
+        # The hold belongs to an ancestor process. Take the lock over if it dies while this command still runs.
+        with _takeover_watch(lock_file, held_mode, owner):
+            yield
         return
 
     if exclusive and _shared_ancestor_alive(lock_file):

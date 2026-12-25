@@ -362,6 +362,30 @@ class TestConfigLock:
                 with flock.config_lock_context(True, lock.name, "child"):
                     pass
 
+    def test_child_takes_lock_over_when_exclusive_parent_dies(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            parent = os.getppid()
+            marker = "{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_EXCLUSIVE, parent)
+            holder = open(lock.name, "r+")
+            assert flock.acquire_flock(holder, 0, shared=False)
+            holder.write("config, pid {}\n".format(parent))
+            holder.flush()
+            with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: marker}):
+                with flock.config_lock_context(True, lock.name, "child"):
+                    # The parent goes away: its lock is released
+                    holder.close()
+                    time.sleep(0.6)
+                    other = open(lock.name, "r")
+                    try:
+                        assert not flock.acquire_flock(other, 0, shared=True)
+                    finally:
+                        other.close()
+                other = open(lock.name, "r")
+                try:
+                    assert flock.acquire_flock(other, 0, shared=False)
+                finally:
+                    other.close()
+
     def test_worker_thread_shares_hold(self):
         with tempfile.NamedTemporaryFile() as lock:
             worker = self._decorated(lock.name, True)
