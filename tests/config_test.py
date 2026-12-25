@@ -532,9 +532,12 @@ class TestConfigSave(object):
             result = CliRunner().invoke(config.config.commands["save"], ["-y", str(target)])
 
         assert result.exit_code == 0
+        # The temp file and the target are named relative to one pinned directory descriptor
         tmp_src, tmp_dst = mock_replace.call_args[0]
-        assert tmp_dst == str(target)
-        assert os.path.dirname(tmp_src) == str(tmp_path)
+        replace_kwargs = mock_replace.call_args[1]
+        assert tmp_dst == "config_db.json"
+        assert os.path.dirname(tmp_src) == ""
+        assert replace_kwargs["src_dir_fd"] == replace_kwargs["dst_dir_fd"]
         assert mock_fsync.call_count >= 2
         assert list(json.loads(target.read_text())) == ["A", "B"]
         assert (target.stat().st_mode & 0o777) == 0o640
@@ -720,7 +723,8 @@ class TestConfigSaveMasic(object):
             result = CliRunner().invoke(config.config.commands["save"], ["-y", output_file])
 
         assert result.exit_code == 0
-        assert mock_replace.call_args[0][1] == output_file
+        assert mock_replace.call_args[0][1] == "all_config_db.json"
+        assert mock_replace.call_args[1]["src_dir_fd"] == mock_replace.call_args[1]["dst_dir_fd"]
         assert os.listdir(tmp_path) == ["all_config_db.json"]
 
     @classmethod
