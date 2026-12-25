@@ -2,7 +2,7 @@
 import json
 import os
 import stat
-import tempfile
+import uuid
 
 
 def _current_umask():
@@ -19,52 +19,52 @@ def atomic_write_json(data, filename):
     directory is flushed, fsynced and renamed over the target, so readers never
     see a partial file. An existing file keeps its mode and owner, a new file
     follows the umask.
+
+    The destination directory is opened once and every later step goes through
+    that descriptor, so replacing the directory path cannot redirect the write.
     """
-    owner = None
-    mode = 0o666 & ~_current_umask()
     try:
-        st = os.stat(filename)
-    except FileNotFoundError:
-        pass
-    else:
-        if not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(os.stat(filename).st_mode):
             # Device, FIFO and the like (e.g. /dev/stdout) cannot be replaced by rename
             with open(filename, 'w') as out_file:
                 json.dump(data, out_file, indent=4)
             return
-    # Resolve symlinks once and act on the resolved path only
-    filename = os.path.realpath(filename)
-    try:
-        st = os.stat(filename)
     except FileNotFoundError:
         pass
-    else:
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError("{} is not a regular file".format(filename))
-        mode, owner = stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid)
-    directory = os.path.dirname(filename)
-    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".{}.".format(os.path.basename(filename)), suffix=".tmp")
+    filename = os.path.realpath(filename)
+    name = os.path.basename(filename)
+    dir_fd = os.open(os.path.dirname(filename), os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with os.fdopen(fd, 'w') as tmp_file:
-            # Set owner and mode through the descriptor so a swapped path cannot redirect them
-            if owner is not None:
-                try:
-                    os.fchown(tmp_file.fileno(), *owner)
-                except PermissionError:
-                    pass
-            os.fchmod(tmp_file.fileno(), mode)
-            json.dump(data, tmp_file, indent=4)
-            tmp_file.flush()
-            os.fsync(tmp_file.fileno())
-        os.replace(tmp_path, filename)
-    except BaseException:
+        mode, owner = 0o666 & ~_current_umask(), None
         try:
-            os.unlink(tmp_path)
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         except FileNotFoundError:
             pass
-        raise
-    dir_fd = os.open(directory, os.O_RDONLY)
-    try:
+        else:
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError("{} is not a regular file".format(filename))
+            mode, owner = stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid)
+        tmp_name = ".{}.{}.tmp".format(name, uuid.uuid4().hex)
+        fd = os.open(tmp_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, 'w') as tmp_file:
+                # Set owner and mode through the descriptor so a swapped path cannot redirect them
+                if owner is not None:
+                    try:
+                        os.fchown(tmp_file.fileno(), *owner)
+                    except PermissionError:
+                        pass
+                os.fchmod(tmp_file.fileno(), mode)
+                json.dump(data, tmp_file, indent=4)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+            raise
         os.fsync(dir_fd)
     finally:
         os.close(dir_fd)

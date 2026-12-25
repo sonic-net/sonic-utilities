@@ -142,16 +142,23 @@ def _held_mode(lock_file):
 
 
 def _shared_ancestor_alive(lock_file):
-    """True if a live ancestor process exported a shared hold of lock_file."""
+    """True if a live ancestor exported a shared hold of lock_file that is still in force."""
     parts = os.environ.get(CONFIG_LOCK_ENV, "").rsplit(":", 2)
     if len(parts) == 3 and parts[0] == lock_file and parts[1] == CONFIG_LOCK_SHARED and parts[2].isdigit():
         pid = int(parts[2])
         if pid != os.getpid():
             try:
                 os.kill(pid, 0)
+                fd = os.open(lock_file, os.O_RDONLY)
             except OSError:
                 return False
-            return True
+            try:
+                # If an exclusive probe succeeds nobody holds the lock, so the parent has released it
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            finally:
+                os.close(fd)
     return False
 
 

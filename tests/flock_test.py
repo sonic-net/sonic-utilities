@@ -355,6 +355,13 @@ class TestConfigLock:
             assert "only holds it shared" in result.stderr
             assert time.time() - start < 4
 
+    def test_exclusive_after_parent_released_shared_lock_is_allowed(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            marker = "{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_SHARED, os.getppid())
+            with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: marker}):
+                with flock.config_lock_context(True, lock.name, "child"):
+                    pass
+
     def test_worker_thread_shares_hold(self):
         with tempfile.NamedTemporaryFile() as lock:
             worker = self._decorated(lock.name, True)
