@@ -316,8 +316,13 @@ def config_lock_context(exclusive=True, lock_file=None, owner=None):
             yield
             return
         # The hold belongs to an ancestor process. Take the lock over if it dies while this command still runs.
-        with _takeover_watch(lock_file, held_mode, owner):
-            yield
+        # Record the hold for this thread so nested calls and worker threads reuse it
+        _held.modes[lock_file] = held_mode
+        try:
+            with _takeover_watch(lock_file, held_mode, owner):
+                yield
+        finally:
+            del _held.modes[lock_file]
         return
 
     if exclusive and _shared_ancestor_alive(lock_file):

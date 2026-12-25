@@ -372,14 +372,20 @@ class TestConfigLock:
             holder.flush()
             with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: marker}):
                 with flock.config_lock_context(True, lock.name, "child"):
+                    assert flock.held_snapshot() == {lock.name: flock.CONFIG_LOCK_EXCLUSIVE}
                     # The parent goes away: its lock is released
                     holder.close()
                     time.sleep(0.6)
+                    # A nested call and a worker thread reuse the hold instead of waiting on the watcher's lock
+                    with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
+                        with flock.config_lock_context(True, lock.name, "nested"):
+                            pass
                     other = open(lock.name, "r")
                     try:
                         assert not flock.acquire_flock(other, 0, shared=True)
                     finally:
                         other.close()
+                assert flock.held_snapshot() == {}
                 other = open(lock.name, "r")
                 try:
                     assert flock.acquire_flock(other, 0, shared=False)
