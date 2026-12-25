@@ -9558,6 +9558,20 @@ If the argument is not specified, it prompts the user to confirm whether user re
   ```
 
 
+### Config Lock
+
+The config commands that read or write the whole config share one reader-writer lock, `/run/sonic-config.lock` (flock). `/run` is writable by root only.
+
+- Exclusive (multi-step writers): `config reload`, `config load_minigraph`, `config load`, `config apply-patch`, `config replace`, `config rollback`.
+- Shared (snapshot readers): `config save`, `config checkpoint`, and `--dry-run` of `config apply-patch`, `config replace` and `config rollback`.
+
+The lock is taken in the operations themselves, so `gcu-standalone`, YANG-validated config commands and `config mirror_session sample` are covered as well. `config reload` and `config load` ask for confirmation before they take the lock.
+
+A command waits up to 60 seconds for the lock. If it cannot get it, it does nothing, prints a "config is busy" error that names the exclusive holder (command and pid) and exits with status 75 (`EX_TEMPFAIL`), so a script can tell "try again later" from a real failure. A config command started by another config command that holds the lock does not take the lock again (an exclusive holder passes the hold to its child commands; if the holder is killed while a child still runs, the child takes the lock over within a second). `config reload` and `config load_minigraph` still accept `-b|--bypass-lock` to skip the lock. The lock does not cover tools that write CONFIG_DB directly instead of going through these commands.
+
+`config save` writes each file atomically (temp file in the same directory, fsync, rename). A new file follows the umask; an existing file keeps its mode and owner.
+
+
 ### Saving Configuration to a File for Persistence
 
 **config save**
