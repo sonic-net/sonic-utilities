@@ -136,8 +136,29 @@ def _held_mode(lock_file):
         return _held.modes[lock_file]
     parts = os.environ.get(CONFIG_LOCK_ENV, "").rsplit(":", 2)
     if len(parts) == 3 and parts[0] == lock_file and parts[2].isdigit() and int(parts[2]) != os.getpid():
-        return parts[1]
+        if _marker_is_live(lock_file, parts[1], int(parts[2])):
+            return parts[1]
     return None
+
+
+def _marker_is_live(lock_file, mode, pid):
+    """Check that the exporting process is alive and its flock is still held.
+
+    A marker inherited from a killed parent must not let a child that outlives it skip the lock.
+    """
+    try:
+        os.kill(pid, 0)
+        fd = os.open(lock_file, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        # A probe in the opposite mode only succeeds when the exporter no longer holds the lock
+        fcntl.flock(fd, (fcntl.LOCK_SH if mode == CONFIG_LOCK_EXCLUSIVE else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
 
 
 _env_mutex = threading.Lock()

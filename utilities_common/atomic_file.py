@@ -22,6 +22,8 @@ def atomic_write_json(data, filename):
     """
     owner = None
     mode = 0o666 & ~_current_umask()
+    # Resolve first so that the type check and the replacement act on the same path
+    filename = os.path.realpath(filename)
     try:
         st = os.stat(filename)
     except FileNotFoundError:
@@ -33,7 +35,6 @@ def atomic_write_json(data, filename):
                 json.dump(data, out_file, indent=4)
             return
         mode, owner = stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid)
-    filename = os.path.realpath(filename)
     directory = os.path.dirname(filename)
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".{}.".format(os.path.basename(filename)), suffix=".tmp")
     try:

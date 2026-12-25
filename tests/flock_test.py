@@ -311,6 +311,24 @@ class TestConfigLock:
             finally:
                 holder.close()
 
+    def test_inherited_marker_needs_a_live_holder(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            parent = os.getppid()
+            # The marker names a live process, but nobody holds the flock: not trusted
+            marker = "{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_EXCLUSIVE, parent)
+            with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: marker}):
+                assert flock._held_mode(lock.name) is None
+                holder = open(lock.name, "r")
+                try:
+                    assert flock.acquire_flock(holder, 0, shared=False)
+                    assert flock._held_mode(lock.name) == flock.CONFIG_LOCK_EXCLUSIVE
+                finally:
+                    holder.close()
+            # The exporting process is gone
+            marker = "{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_EXCLUSIVE, 2 ** 22 + 12345)
+            with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: marker}):
+                assert flock._held_mode(lock.name) is None
+
     def test_worker_thread_shares_hold(self):
         with tempfile.NamedTemporaryFile() as lock:
             worker = self._decorated(lock.name, True)
