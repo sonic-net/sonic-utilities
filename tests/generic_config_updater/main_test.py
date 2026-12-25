@@ -3,6 +3,8 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+import threading
 import unittest
 from argparse import Namespace
 from unittest import mock
@@ -15,6 +17,23 @@ sys.path.insert(0, _ROOT_DIR)
 from generic_config_updater.generic_updater import ConfigFormat  # noqa: E402
 from generic_config_updater.gu_common import GenericConfigUpdaterError  # noqa: E402
 import generic_config_updater.main as gcu_main  # noqa: E402
+from utilities_common import flock  # noqa: E402
+
+_lock_file = None
+_lock_patcher = None
+
+
+def setUpModule():
+    # Keep the tests off the real /run/sonic-config.lock
+    global _lock_file, _lock_patcher
+    _lock_file = tempfile.NamedTemporaryFile()
+    _lock_patcher = mock.patch.object(flock, 'config_lock_path', return_value=_lock_file.name)
+    _lock_patcher.start()
+
+
+def tearDownModule():
+    _lock_patcher.stop()
+    _lock_file.close()
 
 
 # ---------------------------------------------------------------------------
@@ -501,20 +520,14 @@ class TestMultiasicSaveToSinglefile(unittest.TestCase):
                 result.stdout = json.dumps(host_config)
             return result
 
-        mock_open_obj = mock.mock_open()
         with mock.patch('subprocess.run', side_effect=fake_run):
             with mock.patch('sonic_py_common.multi_asic.get_namespace_list',
                             return_value=['asic0']):
-                with mock.patch('builtins.open', mock_open_obj):
+                with mock.patch('generic_config_updater.main.atomic_write_json') as mock_write:
                     gcu_main.multiasic_save_to_singlefile('/tmp/all_config.json')
 
-        written = ''.join(
-            call.args[0]
-            for call in mock_open_obj().write.call_args_list
-        )
-        saved = json.loads(written)
-        self.assertIn('localhost', saved)
-        self.assertIn('asic0', saved)
+        mock_write.assert_called_once_with(
+            {'localhost': host_config, 'asic0': asic_config}, '/tmp/all_config.json')
 
 
 # ---------------------------------------------------------------------------
@@ -721,13 +734,13 @@ class TestSaveConfigSubcommand(unittest.TestCase):
             r.stdout = fake_cfg
             return r
 
-        mock_open_obj = mock.mock_open()
         with mock.patch('subprocess.run', side_effect=fake_run):
             with mock.patch('sonic_py_common.multi_asic.is_multi_asic', return_value=False):
-                with mock.patch('builtins.open', mock_open_obj):
+                with mock.patch('generic_config_updater.main.atomic_write_json') as mock_write:
                     with mock.patch('generic_config_updater.main.print_success') as mock_ps:
                         gcu_main.save_config(self._make_args())
         mock_ps.assert_called_once()
+        mock_write.assert_called_once_with({"PORT": {}}, gcu_main.DEFAULT_CONFIG_DB_FILE)
 
     def test_save_with_explicit_filename_verbose(self):
         fake_cfg = json.dumps({})
@@ -737,10 +750,9 @@ class TestSaveConfigSubcommand(unittest.TestCase):
             r.stdout = fake_cfg
             return r
 
-        mock_open_obj = mock.mock_open()
         with mock.patch('subprocess.run', side_effect=fake_run):
             with mock.patch('sonic_py_common.multi_asic.is_multi_asic', return_value=False):
-                with mock.patch('builtins.open', mock_open_obj):
+                with mock.patch('generic_config_updater.main.atomic_write_json'):
                     captured = io.StringIO()
                     with mock.patch('sys.stdout', captured):
                         with mock.patch('generic_config_updater.main.print_success'):
@@ -766,6 +778,71 @@ class TestSaveConfigSubcommand(unittest.TestCase):
             with mock.patch('sonic_py_common.multi_asic.is_multi_asic', return_value=False):
                 with self.assertRaises(SystemExit):
                     gcu_main.save_config(self._make_args())
+
+
+class TestStandaloneConfigLock(unittest.TestCase):
+    """gcu-standalone takes the shared config lock: exclusive for writers, shared for readers."""
+
+    def _hold(self, shared):
+        fd = open(flock.config_lock_path(), 'r')
+        self.addCleanup(fd.close)
+        self.assertTrue(flock.acquire_flock(fd, 0, shared=shared))
+        self.addCleanup(flock.release_flock, fd)
+
+    def _patch_file(self):
+        return mock.mock_open(read_data=json.dumps([{"op": "add", "path": "/TABLE/key", "value": "v"}]))
+
+    def test_apply_patch_waits_for_reader(self):
+        self._hold(shared=True)
+        mock_updater = mock.Mock()
+        with mock.patch.object(flock, 'CONFIG_LOCK_TIMEOUT', 0), \
+                mock.patch('builtins.open', self._patch_file()), \
+                mock.patch('generic_config_updater.main.GenericUpdater', return_value=mock_updater):
+            with self.assertRaises(SystemExit) as ctx:
+                gcu_main.apply_patch_from_file('/fake/patch.json', 'CONFIGDB', False, False, False, False, (),
+                                               preprocess=False)
+        self.assertEqual(ctx.exception.code, os.EX_TEMPFAIL)
+        mock_updater.apply_patch.assert_not_called()
+
+    def test_dry_run_apply_patch_shares_with_reader(self):
+        self._hold(shared=True)
+        mock_updater = mock.Mock()
+        with mock.patch.object(flock, 'CONFIG_LOCK_TIMEOUT', 0), \
+                mock.patch('builtins.open', self._patch_file()), \
+                mock.patch('generic_config_updater.main.extract_scope', return_value=('', '/TABLE/key')), \
+                mock.patch('generic_config_updater.main.GenericUpdater', return_value=mock_updater):
+            gcu_main.apply_patch_from_file('/fake/patch.json', 'CONFIGDB', False, True, False, False, (),
+                                           preprocess=False)
+        mock_updater.apply_patch.assert_called_once()
+
+    def test_parallel_workers_share_the_hold(self):
+        """Workers run on other threads and must not wait for the lock their parent holds."""
+        patch_ops = [{"op": "add", "path": "/A/k", "value": "v"}, {"op": "add", "path": "/B/k", "value": "v"}]
+        seen = []
+
+        def fake_apply(scope_changes, results, *args):
+            with flock.config_lock_context(exclusive=True):
+                seen.append(threading.current_thread() is not threading.main_thread())
+            results[scope_changes[0]] = {"success": True, "message": "Success"}
+
+        with mock.patch.object(flock, 'CONFIG_LOCK_TIMEOUT', 0), \
+                mock.patch('builtins.open', mock.mock_open(read_data=json.dumps(patch_ops))), \
+                mock.patch('generic_config_updater.main.extract_scope',
+                           side_effect=lambda path: ('asic0' if path.startswith('/B') else '', path)), \
+                mock.patch('generic_config_updater.main.apply_patch_for_scope', side_effect=fake_apply):
+            gcu_main.apply_patch_from_file('/fake/patch.json', 'CONFIGDB', False, False, True, False, (),
+                                           preprocess=False)
+        self.assertEqual(seen, [True, True])
+
+    def test_save_waits_for_writer_and_shares_with_reader(self):
+        args = Namespace(filename='/tmp/out.json', verbose=False)
+        self._hold(shared=False)
+        with mock.patch.object(flock, 'CONFIG_LOCK_TIMEOUT', 0), \
+                mock.patch('subprocess.run') as mock_run:
+            with self.assertRaises(SystemExit) as ctx:
+                gcu_main.save_config(args)
+        self.assertEqual(ctx.exception.code, os.EX_TEMPFAIL)
+        mock_run.assert_not_called()
 
 
 class TestRollbackConfigSubcommand(unittest.TestCase):

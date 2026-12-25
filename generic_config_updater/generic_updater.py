@@ -3,6 +3,7 @@ import jsonpatch
 import jsonpointer
 import os
 import subprocess
+import threading
 
 from datetime import datetime, timezone
 from enum import Enum
@@ -15,6 +16,7 @@ from .patch_sorter import StrictPatchSorter, NonStrictPatchSorter, ConfigSplitte
 from .change_applier import ChangeApplier, DryRunChangeApplier
 from sonic_py_common import multi_asic
 from utilities_common import port_mirror
+from utilities_common.flock import config_lock_context
 
 CHECKPOINTS_DIR = "/etc/sonic/checkpoints"
 CHECKPOINT_EXT = ".cp.json"
@@ -77,13 +79,18 @@ def get_config_json():
 
 
 class ConfigLock:
-    def acquire_lock(self):
-        # TODO: Implement ConfigLock
-        pass
+    """Holds the shared config lock (utilities_common.flock) for a write action."""
+    def __init__(self):
+        self._stacks = threading.local()
+
+    def acquire_lock(self, exclusive=True, owner=None):
+        stack = self._stacks.__dict__.setdefault("stack", [])
+        context = config_lock_context(exclusive=exclusive, owner=owner)
+        context.__enter__()
+        stack.append(context)
 
     def release_lock(self):
-        # TODO: Implement ConfigLock
-        pass
+        self._stacks.stack.pop().__exit__(None, None, None)
 
 
 class ConfigFormat(Enum):
@@ -520,10 +527,11 @@ class ConfigLockDecorator(Decorator):
         self.execute_write_action(Decorator.rollback, self, checkpoint_name)
 
     def checkpoint(self, checkpoint_name):
-        self.execute_write_action(Decorator.checkpoint, self, checkpoint_name)
+        # A checkpoint only reads the config, so it can share the lock with other readers
+        self.execute_write_action(Decorator.checkpoint, self, checkpoint_name, exclusive=False)
 
-    def execute_write_action(self, action, *args, **kwargs):
-        self.config_lock.acquire_lock()
+    def execute_write_action(self, action, *args, exclusive=True, **kwargs):
+        self.config_lock.acquire_lock(exclusive=exclusive, owner=action.__name__)
         try:
             action(*args, **kwargs)
         finally:

@@ -1,10 +1,12 @@
 """File lock utilities."""
 import click
+import contextlib
 import fcntl
 import functools
 import inspect
 import os
 import sys
+import tempfile
 import threading
 import time
 
@@ -93,9 +95,25 @@ def try_lock(lock_file, timeout=-1):
 # Reader-writer lock shared by every config CLI command that reads or writes the
 # config as a whole (CONFIG_DB and /etc/sonic/config_db*.json).
 CONFIG_LOCK_TIMEOUT = 60
+# Exit code of a command that gave up waiting for the lock and did nothing
+CONFIG_LOCK_BUSY_EXIT = os.EX_TEMPFAIL
 CONFIG_LOCK_ENV = "SONIC_CONFIG_LOCK_HELD"
 CONFIG_LOCK_EXCLUSIVE = "exclusive"
 CONFIG_LOCK_SHARED = "shared"
+
+# /run is root-only, unlike the world-writable /run/lock
+CONFIG_LOCK_FILE = "/run/sonic-config.lock"
+_unit_test_lockfile = None
+
+
+def config_lock_path():
+    """Return the config lock file; a private temporary file in unit tests."""
+    global _unit_test_lockfile
+    if os.environ.get("UTILITIES_UNIT_TESTING", "0") in ("1", "2"):
+        if _unit_test_lockfile is None:
+            _unit_test_lockfile = tempfile.NamedTemporaryFile()
+        return _unit_test_lockfile.name
+    return CONFIG_LOCK_FILE
 
 
 class _Held(threading.local):
@@ -151,55 +169,108 @@ def _exit_held(lock_file):
                 os.environ[CONFIG_LOCK_ENV] = _env_previous
 
 
-def config_lock(lock_file, exclusive=True):
-    """Decorator to run a config command under the config reader-writer lock.
+def held_snapshot():
+    """Return the config locks held by the current thread, to hand to a worker thread."""
+    return dict(_held.modes)
+
+
+@contextlib.contextmanager
+def adopt_held(snapshot):
+    """Run a worker thread under the config lock hold of the thread that started it."""
+    previous = _held.modes
+    _held.modes = dict(snapshot)
+    try:
+        yield
+    finally:
+        _held.modes = previous
+
+
+def _lock_owner(fd):
+    """Return the "<command>, pid <n>" record of a live exclusive holder, or None."""
+    try:
+        record = os.pread(fd, 256, 0).decode(errors="replace").strip()
+        pid = int(record.rsplit("pid", 1)[1])
+        os.kill(pid, 0)
+    except (OSError, IndexError, ValueError):
+        return None
+    return record
+
+
+@contextlib.contextmanager
+def config_lock_context(exclusive=True, lock_file=None, owner=None):
+    """Hold the config reader-writer lock for the duration of the block.
 
     exclusive=True is for multi-step writers, exclusive=False is for snapshot
-    readers. Waits up to CONFIG_LOCK_TIMEOUT seconds, then exits with a
-    "config is busy" error. While the lock is held, CONFIG_LOCK_ENV is set so
-    that a nested config command (in-process or a child process) does not take
-    the lock again.
+    readers. Waits up to CONFIG_LOCK_TIMEOUT seconds, then exits with
+    CONFIG_LOCK_BUSY_EXIT and a "config is busy" error. The exclusive holder
+    records its command and pid in the lock file. While the lock is held,
+    CONFIG_LOCK_ENV is set so that a nested config command (in-process or a
+    child process) does not take the lock again.
     """
+    lock_file = lock_file or config_lock_path()
     mode = CONFIG_LOCK_EXCLUSIVE if exclusive else CONFIG_LOCK_SHARED
+    owner = owner or os.path.basename(sys.argv[0])
 
+    held_mode = _held_mode(lock_file)
+    if held_mode:
+        if exclusive and held_mode != CONFIG_LOCK_EXCLUSIVE:
+            click.echo(f"Error: {owner} needs the exclusive config lock "
+                       f"but the caller only holds it shared", err=True)
+            sys.exit(1)
+        yield
+        return
+
+    # Root only: a reader of a world-readable lock file could hold it forever
+    fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except PermissionError:
+        pass
+    if not acquire_flock(fd, CONFIG_LOCK_TIMEOUT, shared=not exclusive):
+        holder = _lock_owner(fd)
+        os.close(fd)
+        msg = (f"Error: config is busy, could not get the {mode} config lock "
+               f"{lock_file} within {CONFIG_LOCK_TIMEOUT}s"
+               f"{f', held by {holder}' if holder else ''}. Try again later.")
+        log.log_notice(f"{owner}: {msg}")
+        click.echo(msg, err=True)
+        sys.exit(CONFIG_LOCK_BUSY_EXIT)
+
+    if exclusive:
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, f"{owner}, pid {os.getpid()}\n".encode(), 0)
+    _enter_held(lock_file, mode)
+    try:
+        yield
+    finally:
+        _exit_held(lock_file)
+        if exclusive:
+            os.ftruncate(fd, 0)
+        release_flock(fd)
+        os.close(fd)
+
+
+def config_lock(lock_file=None, exclusive=True, shared_if=None, name=None):
+    """Decorator to run a config command under the config reader-writer lock.
+
+    See config_lock_context. shared_if names a boolean argument of the command
+    (such as dry_run) that downgrades the lock to shared when set. A command
+    with a true bypass_lock argument runs without the lock.
+    """
     def _decorator(func):
+        func_signature = inspect.signature(func)
+
         @functools.wraps(func)
         def _wrapper(*args, **kwargs):
-            func_signature = inspect.signature(func)
-            if "bypass_lock" in func_signature.parameters:
+            wants_exclusive = exclusive
+            if "bypass_lock" in func_signature.parameters or shared_if:
                 func_ba = func_signature.bind(*args, **kwargs)
                 func_ba.apply_defaults()
-                if func_ba.arguments["bypass_lock"]:
+                if func_ba.arguments.get("bypass_lock"):
                     return func(*args, **kwargs)
-
-            held_mode = _held_mode(lock_file)
-            if held_mode:
-                if exclusive and held_mode != CONFIG_LOCK_EXCLUSIVE:
-                    click.echo(f"Error: {func.__name__} needs the exclusive config lock "
-                               f"but the caller only holds it shared", err=True)
-                    sys.exit(1)
+                if shared_if and func_ba.arguments[shared_if]:
+                    wants_exclusive = False
+            with config_lock_context(wants_exclusive, lock_file, name or func.__name__):
                 return func(*args, **kwargs)
-
-            # Root only: a reader of a world-readable lock file could hold it forever
-            fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                os.fchmod(fd, 0o600)
-            except PermissionError:
-                pass
-            if not acquire_flock(fd, CONFIG_LOCK_TIMEOUT, shared=not exclusive):
-                os.close(fd)
-                msg = (f"Error: config is busy, could not get the {mode} config lock "
-                       f"{lock_file} within {CONFIG_LOCK_TIMEOUT}s. Try again later.")
-                log.log_notice(f"{func.__name__}: {msg}")
-                click.echo(msg, err=True)
-                sys.exit(1)
-
-            _enter_held(lock_file, mode)
-            try:
-                return func(*args, **kwargs)
-            finally:
-                _exit_held(lock_file)
-                release_flock(fd)
-                os.close(fd)
         return _wrapper
     return _decorator

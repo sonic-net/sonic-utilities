@@ -542,10 +542,14 @@ class TestConfigSave(object):
 
     def test_atomic_write_json_targets(self, get_cmd_module, tmp_path):
         (config, show) = get_cmd_module
-        # New files are private, whatever the umask is
+        # New files follow the umask, as the old shell redirect did
         new_file = tmp_path / "new.json"
-        config._atomic_write_json({"a": 1}, str(new_file))
-        assert (new_file.stat().st_mode & 0o777) == 0o600
+        old_umask = os.umask(0o027)
+        try:
+            config._atomic_write_json({"a": 1}, str(new_file))
+        finally:
+            os.umask(old_umask)
+        assert (new_file.stat().st_mode & 0o777) == 0o640
 
         # A symlink stays a symlink; its target is replaced
         link = tmp_path / "link.json"
@@ -585,7 +589,7 @@ class TestConfigSave(object):
             assert flock.acquire_flock(fd, 0)
             with mock_cfggen_dump() as mock_run, mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
                 result = CliRunner().invoke(config.config.commands["save"], ["-y", target])
-            assert result.exit_code == 1
+            assert result.exit_code == os.EX_TEMPFAIL
             assert "config is busy" in result.output
             mock_run.assert_not_called()
         finally:
@@ -775,13 +779,48 @@ class TestConfigLockModes(object):
     @pytest.mark.parametrize("name,args", EXCLUSIVE_COMMANDS)
     def test_writer_waits_for_reader(self, get_cmd_module, setup_single_broadcom_asic, name, args):
         result = self._run_while_held(get_cmd_module, name, args, held_shared=True)
-        assert result.exit_code != 0
+        assert result.exit_code == os.EX_TEMPFAIL
         assert "config is busy" in result.output
+
+    @pytest.mark.parametrize("name,args", [
+        ("apply-patch", ["--dry-run", "/tmp/patch.json"]),
+        ("replace", ["--dry-run", "/tmp/target.json"]),
+        ("rollback", ["--dry-run", "cp1"]),
+    ])
+    def test_dry_run_takes_shared_lock(self, get_cmd_module, setup_single_broadcom_asic, name, args):
+        (config, _) = get_cmd_module
+        fd = open(config.CONFIG_LOCK, 'r')
+        try:
+            assert flock.acquire_flock(fd, 0, shared=True)
+            with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0), \
+                    mock.patch("config.main.GenericUpdater"), \
+                    mock.patch("config.main._gcu_apply_patch_from_file"):
+                result = CliRunner().invoke(config.config.commands[name], args)
+            assert "config is busy" not in result.output
+        finally:
+            flock.release_flock(fd)
+            fd.close()
+
+    @pytest.mark.parametrize("name,args", [("reload", ["-f"]), ("load", [])])
+    def test_confirmation_is_asked_before_taking_the_lock(
+            self, get_cmd_module, setup_single_broadcom_asic, name, args):
+        """Declining the prompt must neither wait for nor take the lock."""
+        (config, _) = get_cmd_module
+        fd = open(config.CONFIG_LOCK, 'r')
+        try:
+            assert flock.acquire_flock(fd, 0)
+            with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
+                result = CliRunner().invoke(config.config.commands[name], args, input="n\n")
+            assert "Aborted" in result.output
+            assert "config is busy" not in result.output
+        finally:
+            flock.release_flock(fd)
+            fd.close()
 
     @pytest.mark.parametrize("name,args", SHARED_COMMANDS)
     def test_reader_waits_for_writer(self, get_cmd_module, setup_single_broadcom_asic, name, args):
         result = self._run_while_held(get_cmd_module, name, args, held_shared=False)
-        assert result.exit_code != 0
+        assert result.exit_code == os.EX_TEMPFAIL
         assert "config is busy" in result.output
 
 

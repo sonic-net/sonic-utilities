@@ -9,7 +9,6 @@ import netaddr
 import netifaces
 import os
 import re
-import stat
 import subprocess
 import sys
 import time
@@ -48,7 +47,8 @@ from utilities_common.helper import get_port_pbh_binding, get_port_acl_binding, 
 from utilities_common.general import load_db_config, load_module_from_source
 from .validated_config_db_connector import ValidatedConfigDBConnector
 import utilities_common.multi_asic as multi_asic_util
-from utilities_common.flock import try_lock, config_lock
+from utilities_common.atomic_file import atomic_write_json as _atomic_write_json
+from utilities_common.flock import try_lock, config_lock, config_lock_path
 from utilities_common import hft as hft_common
 from utilities_common import port_mirror
 from utilities_common.redis_transport import RedisPolicyGroup, redis_all_namespaces, redis_socket_is_protected
@@ -153,13 +153,12 @@ GRE_TYPE_RANGE = click.IntRange(min=0, max=65535)
 UDP_PORT_RANGE = click.IntRange(min=1, max=65535)
 ADHOC_VALIDATION = True
 
+CONFIG_LOCK = config_lock_path()
+
 if os.environ.get("UTILITIES_UNIT_TESTING", "0") in ("1", "2"):
-    temp_config_lockfile = tempfile.NamedTemporaryFile()
-    CONFIG_LOCK = temp_config_lockfile.name
     temp_sampling_lockfile = tempfile.NamedTemporaryFile()
     SAMPLING_CONFIG_LOCK = temp_sampling_lockfile.name
 else:
-    CONFIG_LOCK = "/run/lock/sonic-config.lock"
     SAMPLING_CONFIG_LOCK = "/etc/sonic/sampling.lock"
 
 # Load sonic-cfggen from source since /usr/local/bin/sonic-cfggen does not have .py extension.
@@ -1794,52 +1793,6 @@ def validate_gre_type(ctx, _, value):
         raise click.UsageError("{} is not a valid GRE type".format(value))
 
 
-def _atomic_write_json(data, filename):
-    """Write data as JSON to filename atomically: a unique temp file in the same
-    directory is flushed, fsynced and renamed over the target, so readers never
-    see a partial file.
-    """
-    owner = None
-    mode = 0o600
-    try:
-        st = os.stat(filename)
-    except FileNotFoundError:
-        pass
-    else:
-        if not stat.S_ISREG(st.st_mode):
-            # Device, FIFO and the like cannot be replaced by rename
-            with open(filename, 'w') as out_file:
-                json.dump(data, out_file, indent=4)
-            return
-        mode, owner = stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid)
-    filename = os.path.realpath(filename)
-    directory = os.path.dirname(filename)
-    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".{}.".format(os.path.basename(filename)), suffix=".tmp")
-    try:
-        with os.fdopen(fd, 'w') as tmp_file:
-            json.dump(data, tmp_file, indent=4)
-            tmp_file.flush()
-            os.fsync(tmp_file.fileno())
-        if owner is not None:
-            try:
-                os.chown(tmp_path, *owner)
-            except PermissionError:
-                pass
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, filename)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except FileNotFoundError:
-            pass
-        raise
-    dir_fd = os.open(directory, os.O_RDONLY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
-
-
 def _dump_config_db(namespace=None):
     """Return the sorted CONFIG_DB content of the host (namespace None) or of an ASIC namespace."""
     command = [SONIC_CFGGEN_PATH]
@@ -2148,7 +2101,6 @@ def save(db, filename):
 @config.command()
 @click.option('-y', '--yes', is_flag=True)
 @click.argument('filename', required=False)
-@config_lock(CONFIG_LOCK, exclusive=True)
 def load(filename, yes):
     """Import a previous saved config DB dump file.
        <filename> : Names of configuration file(s) to load, separated by comma with no spaces in between
@@ -2158,9 +2110,15 @@ def load(filename, yes):
     else:
         message = 'Load config from the file(s) {} ?'.format(filename)
 
+    # Confirm first so that waiting for an answer does not hold the config lock
     if not yes:
         click.confirm(message, abort=True)
 
+    _load(filename)
+
+
+@config_lock(CONFIG_LOCK, exclusive=True, name='load')
+def _load(filename):
     num_asic = multi_asic.get_num_asics()
     cfg_files = []
 
@@ -2232,7 +2190,7 @@ def print_dry_run_message(dry_run):
 )
 
 @click.pass_context
-@config_lock(CONFIG_LOCK, exclusive=True)
+@config_lock(CONFIG_LOCK, exclusive=True, shared_if='dry_run')
 def apply_patch(
     ctx,
     patch_file_path,
@@ -2295,7 +2253,7 @@ def apply_patch(
     hidden=True,
 )
 @click.pass_context
-@config_lock(CONFIG_LOCK, exclusive=True)
+@config_lock(CONFIG_LOCK, exclusive=True, shared_if='dry_run')
 def replace(ctx, target_file_path, format, dry_run, ignore_non_yang_tables, ignore_path, verbose, path_trace):
     """Replace the whole config with the specified config. The config is replaced with minimum disruption e.g.
        if ACL config is different between current and target config only ACL config is updated, and other config/services
@@ -2342,7 +2300,7 @@ def replace(ctx, target_file_path, format, dry_run, ignore_non_yang_tables, igno
 @click.option('-i', '--ignore-path', multiple=True, help='ignore validation for config specified by given path which is a JsonPointer', hidden=True)
 @click.option('-v', '--verbose', is_flag=True, default=False, help='print additional details of what the operation is doing')
 @click.pass_context
-@config_lock(CONFIG_LOCK, exclusive=True)
+@config_lock(CONFIG_LOCK, exclusive=True, shared_if='dry_run')
 def rollback(ctx, checkpoint_name, dry_run, ignore_non_yang_tables, ignore_path, verbose):
     """Rollback the whole config to the specified checkpoint. The config is rolled back with minimum disruption e.g.
        if ACL config is different between current and checkpoint config only ACL config is updated, and other config/services
@@ -2416,7 +2374,6 @@ def list_checkpoints(ctx, time, verbose):
 @click.option('-b', '--bypass-lock', default=False, is_flag=True, help='Do reload without the config lock')
 @click.argument('filename', required=False)
 @clicommon.pass_db
-@config_lock(CONFIG_LOCK, exclusive=True)
 def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_format, bypass_lock):
     """Clear current configuration and import a previous saved config DB dump file.
        <filename> : Names of configuration file(s) to load, separated by comma with no spaces in between
@@ -2436,9 +2393,15 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
     else:
         message = 'Clear current config and reload config in {} from the file(s) {} ?'.format(file_format, filename)
 
+    # Confirm first so that waiting for an answer does not hold the config lock
     if not yes:
         click.confirm(message, abort=True)
 
+    _reload(filename, load_sysinfo, no_service_restart, force, file_format, bypass_lock)
+
+
+@config_lock(CONFIG_LOCK, exclusive=True, name='reload')
+def _reload(filename, load_sysinfo, no_service_restart, force, file_format, bypass_lock):
     argv_str = ' '.join(['config', *sys.argv[1:]])
     log.log_notice(f"'reload' executing with command: {argv_str}")
 

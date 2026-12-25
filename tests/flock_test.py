@@ -203,8 +203,10 @@ class TestConfigLock:
         with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
             with pytest.raises(SystemExit) as exc:
                 cmd()
-        assert exc.value.code == 1
-        assert "config is busy" in capsys.readouterr().err
+        assert exc.value.code == os.EX_TEMPFAIL
+        err = capsys.readouterr().err
+        assert "config is busy" in err
+        return err
 
     def test_modes(self, capsys):
         with tempfile.NamedTemporaryFile() as lock:
@@ -268,10 +270,51 @@ class TestConfigLock:
             thread.start()
             try:
                 assert inside.wait(10)
-                self._busy(self._decorated(lock.name, True), capsys)
+                err = self._busy(self._decorated(lock.name, True), capsys)
+                assert f"held by holder, pid {os.getpid()}" in err
             finally:
                 leave.set()
                 thread.join()
+            # The record of the holder is gone once it is done
+            with open(lock.name) as record:
+                assert record.read() == ""
+
+    def test_shared_if_downgrades_to_shared(self, capsys):
+        with tempfile.NamedTemporaryFile() as lock:
+            @flock.config_lock(lock.name, exclusive=True, shared_if="dry_run")
+            def cmd(dry_run):
+                return "ran"
+
+            holder = open(lock.name, "r")
+            try:
+                assert flock.acquire_flock(holder, 0, shared=True)
+                assert cmd(dry_run=True) == "ran"
+                with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
+                    with pytest.raises(SystemExit):
+                        cmd(dry_run=False)
+            finally:
+                holder.close()
+
+    def test_worker_thread_shares_hold(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            worker = self._decorated(lock.name, True)
+
+            @flock.config_lock(lock.name, exclusive=True)
+            def outer():
+                held = flock.held_snapshot()
+                results = []
+
+                def run(snapshot):
+                    with flock.adopt_held(snapshot):
+                        results.append(worker())
+
+                thread = threading.Thread(target=run, args=(held,))
+                thread.start()
+                thread.join()
+                return results
+
+            with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
+                assert outer() == ["ran"]
 
     def test_nested_exclusive_in_shared_fails(self, capsys):
         with tempfile.NamedTemporaryFile() as lock:

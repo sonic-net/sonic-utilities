@@ -1259,9 +1259,38 @@ class TestConfigLockDecorator(unittest.TestCase):
         config_lock_decorator.checkpoint(self.any_checkpoint_name)
 
         # Assert
-        config_lock_decorator.config_lock.acquire_lock.assert_called_once()
+        # A checkpoint only reads the config, so it takes the shared lock
+        config_lock_decorator.config_lock.acquire_lock.assert_called_once_with(exclusive=False, owner="checkpoint")
         config_lock_decorator.decorated_config_rollbacker.checkpoint.assert_has_calls([call(self.any_checkpoint_name)])
         config_lock_decorator.config_lock.release_lock.assert_called_once()
+
+    def test_apply__lock_config_exclusively(self):
+        config_lock_decorator = self.__create_config_lock_decorator()
+
+        config_lock_decorator.apply(Files.SINGLE_OPERATION_SONIC_YANG_PATCH)
+
+        config_lock_decorator.config_lock.acquire_lock.assert_called_once_with(exclusive=True, owner="apply")
+
+    def test_config_lock__is_exclusive_and_nests(self):
+        import tempfile
+        from utilities_common import flock
+
+        with tempfile.NamedTemporaryFile() as lock_file, \
+                patch.object(flock, "config_lock_path", return_value=lock_file.name), \
+                patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
+            config_lock = gu.ConfigLock()
+            other = open(lock_file.name, "r")
+            try:
+                config_lock.acquire_lock()
+                # A nested hold in the same thread does not wait for itself
+                config_lock.acquire_lock(exclusive=True)
+                config_lock.release_lock()
+                # Another process is kept out until the outer hold is released
+                self.assertFalse(flock.acquire_flock(other, 0, shared=True))
+                config_lock.release_lock()
+                self.assertTrue(flock.acquire_flock(other, 0))
+            finally:
+                other.close()
 
     def test_replace__failure_releases_config_lock(self):
         config_lock_decorator = self.__create_config_lock_decorator()

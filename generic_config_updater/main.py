@@ -38,6 +38,8 @@ from generic_config_updater.gu_common import (
     GenericConfigUpdaterError,
 )
 from sonic_py_common import multi_asic
+from utilities_common.atomic_file import atomic_write_json
+from utilities_common.flock import adopt_held, config_lock, config_lock_context, held_snapshot
 from utilities_common.general import load_db_config
 
 logger = logging.getLogger(__name__)
@@ -282,9 +284,14 @@ def apply_patch_for_scope(scope_changes, results, config_format,
         logger.error("apply-patch failed for %s: %s", scope_for_log, e)
 
 
-def _apply_patch_wrapper(args):
-    """Thin wrapper so ``ThreadPoolExecutor.submit`` can unpack a tuple."""
-    return apply_patch_for_scope(*args)
+def _apply_patch_wrapper(args, held=None):
+    """Thin wrapper so ``ThreadPoolExecutor.submit`` can unpack a tuple.
+
+    held is the config lock hold of the submitting thread, which the worker
+    shares instead of taking the lock again.
+    """
+    with adopt_held(held or {}):
+        return apply_patch_for_scope(*args)
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +301,18 @@ def _apply_patch_wrapper(args):
 def apply_patch_from_file(patch_file_path, config_format_name, verbose,
                           dry_run, parallel, ignore_non_yang_tables,
                           ignore_path, preprocess=True, trace_io=None):
+    """Apply a JSON-Patch file under the config lock: exclusive, or shared for a
+    dry run. One hold covers reading the running config and all per-scope
+    workers. See _apply_patch_from_file for the parameters."""
+    with config_lock_context(exclusive=not dry_run, owner="apply-patch"):
+        _apply_patch_from_file(patch_file_path, config_format_name, verbose,
+                               dry_run, parallel, ignore_non_yang_tables,
+                               ignore_path, preprocess, trace_io)
+
+
+def _apply_patch_from_file(patch_file_path, config_format_name, verbose,
+                           dry_run, parallel, ignore_non_yang_tables,
+                           ignore_path, preprocess=True, trace_io=None):
     """Read a JSON-Patch file and apply it — the single implementation
     used by all entry points. Requires exclusive access to sampling configuration.
 
@@ -375,8 +394,9 @@ def apply_patch_from_file(patch_file_path, config_format_name, verbose,
                  ignore_non_yang_tables, ignore_path, trace_io)
                 for sc in changes_by_scope.items()
             ]
+            held = held_snapshot()
             futures = [
-                executor.submit(_apply_patch_wrapper, arg)
+                executor.submit(_apply_patch_wrapper, arg, held)
                 for arg in arguments
             ]
             concurrent.futures.wait(futures)
@@ -423,8 +443,7 @@ def multiasic_save_to_singlefile(filename):
         all_configs[namespace] = asic_config
 
     # Save to file
-    with open(filename, 'w') as f:
-        json.dump(all_configs, f, indent=2)
+    atomic_write_json(all_configs, filename)
 
 
 def print_error(message):
@@ -562,6 +581,7 @@ def replace_config(args):
         sys.exit(1)
 
 
+@config_lock(exclusive=False, name="save")
 def save_config(args):
     """Save the current configuration to a file."""
     try:
@@ -578,8 +598,7 @@ def save_config(args):
                 cmd, capture_output=True, text=True, check=True
             )
             config_to_save = json.loads(result.stdout)
-            with open(filename, 'w') as f:
-                json.dump(config_to_save, f, indent=2)
+            atomic_write_json(config_to_save, filename)
 
         print_success(f"Configuration saved successfully to '{filename}'.")
     except subprocess.CalledProcessError as e:
