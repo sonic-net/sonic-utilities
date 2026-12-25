@@ -1,7 +1,7 @@
 load("@rules_python//python:py_test.bzl", "py_test")
 load("@sonic_build_infra//python:site_packages.bzl", "site_packages")
 load("@utilities_test_pip//:requirements.bzl", "requirement")
-load("//bazel:packaging.bzl", "CLASSIFIERS", "ENTRY_POINTS", "EXTRA_REQUIRES", "PACKAGES", "PACKAGE_DATA", "REQUIRES", "SCRIPTS")
+load("//bazel:packaging.bzl", "CLASSIFIERS", "ENTRY_POINTS", "EXTRA_REQUIRES", "PACKAGES", "PACKAGE_DATA", "SCRIPTS")
 load("//bazel:wheel_install_contract.bzl", "utilities_wheel")
 
 package(default_visibility = ["//visibility:public"])
@@ -33,7 +33,7 @@ utilities_wheel(
     # source-built native tool and makes an 'any' platform tag dishonest.
     platform = "linux_x86_64",
     python_tag = "py3",
-    requires = REQUIRES,
+    requires_file = "install-requirements.txt",
     summary = "Command-line utilities for SONiC",
     version = "1.2",
     deps = [":wheel_payload"],
@@ -150,7 +150,7 @@ site_packages(
     platform = "linux_x86_64",
     python_tag = "py3",
     regular_file_mode = "0644",
-    requires = REQUIRES,
+    requires_file = "install-requirements.txt",
     scripts = "/usr/local/bin",
     site_packages = "/usr/local/lib/python3.13/dist-packages",
     summary = "Command-line utilities for SONiC",
