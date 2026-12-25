@@ -302,6 +302,12 @@ class TestConfigLock:
             assert result.returncode == 0, result.stderr
             assert result.stdout.strip() == "ok"
 
+    def test_lock_file_is_root_only(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            os.chmod(lock.name, 0o644)
+            assert self._decorated(lock.name, False)() == "ran"
+            assert (os.stat(lock.name).st_mode & 0o777) == 0o600
+
     def test_bypass_lock(self):
         with tempfile.NamedTemporaryFile() as lock:
             holder = open(lock.name, "r")

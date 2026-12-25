@@ -1799,8 +1799,6 @@ def _atomic_write_json(data, filename):
     directory is flushed, fsynced and renamed over the target, so readers never
     see a partial file.
     """
-    filename = os.path.realpath(filename)
-    directory = os.path.dirname(filename)
     owner = None
     mode = 0o600
     try:
@@ -1814,6 +1812,8 @@ def _atomic_write_json(data, filename):
                 json.dump(data, out_file, indent=4)
             return
         mode, owner = stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid)
+    filename = os.path.realpath(filename)
+    directory = os.path.dirname(filename)
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".{}.".format(os.path.basename(filename)), suffix=".tmp")
     try:
         with os.fdopen(fd, 'w') as tmp_file:

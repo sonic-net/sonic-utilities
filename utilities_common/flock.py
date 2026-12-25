@@ -180,7 +180,12 @@ def config_lock(lock_file, exclusive=True):
                     sys.exit(1)
                 return func(*args, **kwargs)
 
-            fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o644)
+            # Root only: a reader of a world-readable lock file could hold it forever
+            fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except PermissionError:
+                pass
             if not acquire_flock(fd, CONFIG_LOCK_TIMEOUT, shared=not exclusive):
                 os.close(fd)
                 msg = (f"Error: config is busy, could not get the {mode} config lock "
