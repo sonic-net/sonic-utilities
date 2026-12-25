@@ -38,15 +38,16 @@ def atomic_write_json(data, filename):
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".{}.".format(os.path.basename(filename)), suffix=".tmp")
     try:
         with os.fdopen(fd, 'w') as tmp_file:
+            # Set owner and mode through the descriptor so a swapped path cannot redirect them
+            if owner is not None:
+                try:
+                    os.fchown(tmp_file.fileno(), *owner)
+                except PermissionError:
+                    pass
+            os.fchmod(tmp_file.fileno(), mode)
             json.dump(data, tmp_file, indent=4)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
-        if owner is not None:
-            try:
-                os.chown(tmp_path, *owner)
-            except PermissionError:
-                pass
-        os.chmod(tmp_path, mode)
         os.replace(tmp_path, filename)
     except BaseException:
         try:

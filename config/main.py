@@ -3631,8 +3631,12 @@ def validate_mirror_sample_source_overlap(ctx, database, port, directions, pendi
                      'Remove the existing binding first.')
 
 
+@config_lock(CONFIG_LOCK, exclusive=True, name='mirror_session sample')
 def apply_mirror_sample_bindings(ctx, database, namespace, entries, update=False):
-    """Submit all requested bindings in this namespace as one validated patch."""
+    """Submit all requested bindings in this namespace as one validated patch.
+
+    The lock covers reading the current table, building the patch and applying it.
+    """
     try:
         if device_info.is_yang_config_validation_enabled(database):
             current = database.get_table(port_mirror.SAMPLE_TABLE)
