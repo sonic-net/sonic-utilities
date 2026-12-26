@@ -21,7 +21,11 @@ GLOBAL_ENTRY = {
 
 @pytest.fixture
 def db():
-    return Db()
+    db = Db()
+    # The mocked connectors keep separate stores, unlike Redis. Send the
+    # pipelined writes to the store the test reads.
+    db.cfgdb_pipe = db.cfgdb
+    return db
 
 
 @pytest.fixture(autouse=True)
@@ -151,7 +155,7 @@ def _populate_all(db):
 
 def test_reset_all(db, skip_yang_validation):
     _populate_all(db)
-    result = CliRunner().invoke(lldp_config.lldp_reset, [], obj=db)
+    result = CliRunner().invoke(lldp_config.lldp_reset, ["--yes"], obj=db)
     assert result.exit_code == 0
     assert not db.cfgdb.get_entry("LLDP", "GLOBAL")
     assert not db.cfgdb.get_table("LLDP_PORT")
@@ -162,13 +166,13 @@ def test_reset_all(db, skip_yang_validation):
 def test_reset_all_keeps_other_tables(db):
     _populate_all(db)
     db.cfgdb.set_entry("DEVICE_METADATA", "localhost", {"hostname": "sonic"})
-    result = CliRunner().invoke(lldp_config.lldp_reset, [], obj=db)
+    result = CliRunner().invoke(lldp_config.lldp_reset, ["--yes"], obj=db)
     assert result.exit_code == 0
     assert db.cfgdb.get_entry("DEVICE_METADATA", "localhost") == {"hostname": "sonic"}
 
 
 def test_reset_all_without_config(db, skip_yang_validation):
-    result = CliRunner().invoke(lldp_config.lldp_reset, [], obj=db)
+    result = CliRunner().invoke(lldp_config.lldp_reset, ["--yes"], obj=db)
     assert result.exit_code == 0
     skip_yang_validation.assert_not_called()
 
@@ -176,9 +180,33 @@ def test_reset_all_without_config(db, skip_yang_validation):
 def test_reset_all_yang_validation_failure(db):
     _populate_all(db)
     with patch.object(lldp_config, "validate_config_or_raise", side_effect=Exception("invalid")):
-        result = CliRunner().invoke(lldp_config.lldp_reset, [], obj=db)
+        result = CliRunner().invoke(lldp_config.lldp_reset, ["--yes"], obj=db)
     assert result.exit_code != 0
     assert "invalid" in result.output
     assert db.cfgdb.get_entry("LLDP", "GLOBAL") == GLOBAL_ENTRY
     assert len(db.cfgdb.get_table("LLDP_PORT")) == 2
     assert len(db.cfgdb.get_table("LLDP_CUSTOM_TLV")) == 2
+
+
+@pytest.mark.parametrize("answer, kept", [("n\n", True), ("\n", True), ("y\n", False)])
+def test_reset_all_asks_for_confirmation(db, answer, kept):
+    _populate_all(db)
+    result = CliRunner().invoke(lldp_config.lldp_reset, [], obj=db, input=answer)
+    assert "Do you wish to continue?" in result.output
+    assert (result.exit_code != 0) == kept
+    assert bool(db.cfgdb.get_entry("LLDP", "GLOBAL")) == kept
+    assert bool(db.cfgdb.get_table("LLDP_CUSTOM_TLV")) == kept
+
+
+def test_reset_all_is_a_single_write(db):
+    _populate_all(db)
+    with patch.object(db.cfgdb_pipe, "mod_config") as mod_config, \
+            patch.object(db.cfgdb, "set_entry") as set_entry:
+        result = CliRunner().invoke(lldp_config.lldp_reset, ["-y"], obj=db)
+    assert result.exit_code == 0
+    set_entry.assert_not_called()
+    mod_config.assert_called_once_with({
+        "LLDP": {"GLOBAL": None},
+        "LLDP_PORT": {"Ethernet0": None, "Ethernet4": None},
+        "LLDP_CUSTOM_TLV": {"tlv1": None, "tlv2": None},
+    })

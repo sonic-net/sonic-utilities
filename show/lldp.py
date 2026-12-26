@@ -1,7 +1,6 @@
 import click
 import utilities_common.cli as clicommon
 from natsort import natsorted
-from swsscommon.swsscommon import ConfigDBConnector
 from tabulate import tabulate
 
 LLDP_GLOBAL_TABLE = "LLDP"
@@ -10,6 +9,8 @@ LLDP_PORT_TABLE = "LLDP_PORT"
 LLDP_CUSTOM_TLV_TABLE = "LLDP_CUSTOM_TLV"
 LLDP_STATISTICS_TABLE = "LLDP_STATISTICS"
 LLDP_STATISTICS_GLOBAL_KEY = "GLOBAL"
+# Field of LLDP|GLOBAL and LLDP_PORT selecting the custom TLVs to advertise.
+LLDP_CUSTOM_TLV_NAMES = "custom_tlv_names"
 
 # COUNTERS_DB field -> CLI column. Labels and order match
 # `lldpcli show statistics`. `Deleted` is not stored in COUNTERS_DB.
@@ -37,6 +38,14 @@ def merge_global_defaults(entry):
     return {**LLDP_GLOBAL_DEFAULTS, **(entry or {})}
 
 
+def custom_tlv_names_display(*entries):
+    """Return the custom TLVs selected by the entries as one display string"""
+    names = set()
+    for entry in entries:
+        names.update((entry or {}).get(LLDP_CUSTOM_TLV_NAMES, []))
+    return ", ".join(natsorted(names)) or "-"
+
+
 def tlv_display_value(suppress):
     return "suppress" if suppress == "true" else "advertise"
 
@@ -54,6 +63,7 @@ def build_global_display_rows(entry):
         ["Mgmt-addr-interface", merged.get("mgmt_addr_interface", "-")],
         ["Mgmt-address-TLV", tlv_display_value(merged["supp_mgmt_address_tlv"])],
         ["System-capabilities-TLV", tlv_display_value(merged["supp_system_capabilities_tlv"])],
+        ["Custom-TLVs", custom_tlv_names_display(merged)],
     ]
     return rows
 
@@ -61,10 +71,11 @@ def build_global_display_rows(entry):
 def build_port_display_rows(global_entry, port_table):
     """Return header and rows for per-port effective settings.
 
-    A port without its own 'enabled' or 'mode' follows the global value.
+    A port without its own 'enabled' or 'mode' follows the global value. Its
+    custom TLVs are the global ones plus its own.
     """
     merged = merge_global_defaults(global_entry)
-    header = ["Interface", "Enabled", "Mode"]
+    header = ["Interface", "Enabled", "Mode", "Custom-TLVs"]
     body = []
     for name in natsorted(port_table.keys()):
         entry = port_table[name] or {}
@@ -72,22 +83,31 @@ def build_port_display_rows(global_entry, port_table):
             name,
             entry.get("enabled", merged["enabled"]),
             entry.get("mode", merged.get("mode", "-")),
+            custom_tlv_names_display(merged, entry),
         ])
     return header, body
 
 
-def build_custom_tlv_display_rows(table):
-    """Return header and rows for the advertised custom TLVs"""
-    header = ["Name", "Type", "OUI", "Subtype", "Value"]
+def build_custom_tlv_display_rows(table, global_entry=None, port_table=None):
+    """Return header and rows for the custom TLVs and where they are advertised"""
+    header = ["Name", "Type", "OUI", "Subtype", "Value", "Advertised-on"]
+    global_names = (global_entry or {}).get(LLDP_CUSTOM_TLV_NAMES, [])
     body = []
     for name in natsorted(table.keys()):
         entry = table.get(name) or {}
+        if name in global_names:
+            advertised_on = "all ports"
+        else:
+            advertised_on = ", ".join(natsorted(
+                port for port, port_entry in (port_table or {}).items()
+                if name in (port_entry or {}).get(LLDP_CUSTOM_TLV_NAMES, []))) or "-"
         body.append([
             name,
             entry.get("type", "127"),
             entry.get("oui", "-"),
             entry.get("oui_subtype", "-"),
             entry.get("value", "-") or "-",
+            advertised_on,
         ])
     return header, body
 
@@ -188,11 +208,10 @@ def table(verbose):
 
 # 'global' subcommand ("show lldp global")
 @lldp.command('global')
-def lldp_global():
+@clicommon.pass_db
+def lldp_global(db):
     """Show global LLDP configuration (LLDP|GLOBAL)"""
-    config_db = ConfigDBConnector()
-    config_db.connect()
-    entry = config_db.get_entry('LLDP', 'GLOBAL')
+    entry = db.cfgdb.get_entry(LLDP_GLOBAL_TABLE, LLDP_GLOBAL_KEY)
 
     header = ['Field', 'Value']
     fields = [
@@ -207,27 +226,28 @@ def lldp_global():
         ('mode', 'Mode'),
     ]
     body = [[label, entry.get(key, 'N/A')] for key, label in fields]
+    body.append(['Custom TLVs', ', '.join(entry.get(LLDP_CUSTOM_TLV_NAMES, [])) or 'N/A'])
     click.echo(tabulate(body, header))
 
 
 # 'port' subcommand ("show lldp port")
 @lldp.command('port')
 @click.argument('interfacename', required=False)
-def lldp_port(interfacename):
+@clicommon.pass_db
+def lldp_port(db, interfacename):
     """Show per-port LLDP configuration (LLDP_PORT)"""
-    config_db = ConfigDBConnector()
-    config_db.connect()
-    table = config_db.get_table('LLDP_PORT')
+    table = db.cfgdb.get_table(LLDP_PORT_TABLE)
 
     if interfacename is not None:
         interfacename = _to_port_name(interfacename)
         table = {k: v for k, v in table.items() if k == interfacename}
 
-    header = ['Interface', 'Enabled', 'Mode']
+    header = ['Interface', 'Enabled', 'Mode', 'Custom TLVs']
     body = []
     for key in natsorted(table):
         entry = table[key]
-        body.append([key, entry.get('enabled', 'N/A'), entry.get('mode', 'N/A')])
+        body.append([key, entry.get('enabled', 'N/A'), entry.get('mode', 'N/A'),
+                     ', '.join(entry.get(LLDP_CUSTOM_TLV_NAMES, [])) or 'N/A'])
     click.echo(tabulate(body, header))
 
 
@@ -250,12 +270,15 @@ def lldp_config(db):
 @lldp.command('custom-tlv')
 @clicommon.pass_db
 def lldp_custom_tlv(db):
-    """Show the advertised custom LLDP TLVs (LLDP_CUSTOM_TLV)"""
+    """Show the custom LLDP TLVs (LLDP_CUSTOM_TLV) and where they are advertised"""
     table = db.cfgdb.get_table(LLDP_CUSTOM_TLV_TABLE)
     if not table:
         click.echo("No LLDP custom TLVs configured")
         return
-    header, body = build_custom_tlv_display_rows(table)
+    header, body = build_custom_tlv_display_rows(
+        table,
+        db.cfgdb.get_entry(LLDP_GLOBAL_TABLE, LLDP_GLOBAL_KEY),
+        db.cfgdb.get_table(LLDP_PORT_TABLE))
     click.echo(tabulate(body, headers=header, tablefmt="simple"))
 
 

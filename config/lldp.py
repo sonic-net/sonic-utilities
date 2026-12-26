@@ -3,6 +3,13 @@ LLDP configuration CLI ("config lldp ...").
 
 Every command validates the resulting Config DB content against the
 sonic-lldp YANG model (through ConfigMgmt) before writing it.
+
+ValidatedConfigDBConnector is deliberately not used here:
+- it validates only when DEVICE_METADATA yang_config_validation is "enable",
+  and minigraph generates "disable", so by default invalid values would be
+  written;
+- it converts every field value with str(), which corrupts list fields such as
+  custom_tlv_names.
 """
 
 import copy
@@ -21,6 +28,8 @@ LLDP_TABLE = "LLDP"
 LLDP_GLOBAL_KEY = "GLOBAL"
 LLDP_PORT_TABLE = "LLDP_PORT"
 LLDP_CUSTOM_TLV_TABLE = "LLDP_CUSTOM_TLV"
+# Field of LLDP|GLOBAL and LLDP_PORT selecting the custom TLVs to advertise.
+LLDP_CUSTOM_TLV_NAMES = "custom_tlv_names"
 
 # "config lldp global unset" field names mapped to the LLDP|GLOBAL fields.
 LLDP_GLOBAL_FIELDS = {
@@ -209,12 +218,14 @@ def unset_entry_fields_validated(db, table, key, fields, missing_ok=False):
     db.set_entry(table, key, entry if entry else None)
 
 
-def reset_all_validated(db):
-    """ Delete LLDP|GLOBAL and every LLDP_PORT and LLDP_CUSTOM_TLV entry and
-    validate configuration. Does nothing when none of them exist.
+def reset_all_validated(db, db_pipe):
+    """ Delete LLDP|GLOBAL and every LLDP_PORT and LLDP_CUSTOM_TLV entry in one
+    transaction after validating the configuration. Does nothing when none of
+    them exist.
 
     Args:
         db (swsscommon.ConfigDBConnector): Config DB connector object.
+        db_pipe (swsscommon.ConfigDBPipeConnector): Connector used for the write.
     Raises:
         Exception: when cfg does not satisfy YANG schema.
     """
@@ -232,8 +243,85 @@ def reset_all_validated(db):
         cfg[table].pop(key)
 
     validate_config_or_raise(cfg)
+    deletions = {}
     for table, key in entries:
-        db.set_entry(table, key, None)
+        deletions.setdefault(table, {})[key] = None
+    db_pipe.mod_config(deletions)
+
+
+def custom_tlv_with_oui_subtype(cfg, name, oui, subtype):
+    """ Return the name of a custom TLV other than 'name' using the OUI (compared
+    ignoring case) and subtype, or None. """
+
+    for other, entry in cfg.get(LLDP_CUSTOM_TLV_TABLE, {}).items():
+        if (other != name and entry.get("oui", "").lower() == oui.lower()
+                and str(entry.get("oui_subtype")) == str(subtype)):
+            return other
+    return None
+
+
+def custom_tlv_users(cfg, name):
+    """ Return the LLDP|GLOBAL and LLDP_PORT entries selecting the custom TLV. """
+
+    users = []
+    if name in cfg.get(LLDP_TABLE, {}).get(LLDP_GLOBAL_KEY, {}).get(LLDP_CUSTOM_TLV_NAMES, []):
+        users.append(f"{LLDP_TABLE}|{LLDP_GLOBAL_KEY}")
+    for ifname, entry in cfg.get(LLDP_PORT_TABLE, {}).items():
+        if name in entry.get(LLDP_CUSTOM_TLV_NAMES, []):
+            users.append(f"{LLDP_PORT_TABLE}|{ifname}")
+    return users
+
+
+def select_custom_tlvs_validated(db, table, key, names):
+    """ Add custom TLV names to the selection of an entry, creating it if needed.
+
+    Args:
+        db (swsscommon.ConfigDBConnector): Config DB connector object.
+        table (str): LLDP or LLDP_PORT.
+        key (str): GLOBAL or the interface name.
+        names (Iterable[str]): Names of defined LLDP_CUSTOM_TLV entries.
+    Raises:
+        Exception: when a TLV is not defined or cfg does not satisfy YANG schema.
+    """
+
+    cfg = db.get_config()
+    selected = list(cfg.get(table, {}).get(key, {}).get(LLDP_CUSTOM_TLV_NAMES, []))
+    for name in names:
+        if name not in cfg.get(LLDP_CUSTOM_TLV_TABLE, {}):
+            raise Exception(f"Custom TLV {name} does not exist")
+        if name not in selected:
+            selected.append(name)
+
+    update_entry_validated(db, table, key, {LLDP_CUSTOM_TLV_NAMES: selected}, create_if_not_exists=True)
+
+
+def deselect_custom_tlvs_validated(db, table, key, names):
+    """ Remove custom TLV names from the selection of an entry. The entry itself
+    is deleted when no field is left.
+
+    Raises:
+        Exception: when a TLV is not selected or cfg does not satisfy YANG schema.
+    """
+
+    cfg = db.get_config()
+    selected = cfg.get(table, {}).get(key, {}).get(LLDP_CUSTOM_TLV_NAMES, [])
+    for name in names:
+        if name not in selected:
+            raise Exception(f"Custom TLV {name} is not selected on {key}")
+
+    remaining = [name for name in selected if name not in names]
+    if remaining:
+        update_entry_validated(db, table, key, {LLDP_CUSTOM_TLV_NAMES: remaining})
+    else:
+        unset_entry_fields_validated(db, table, key, [LLDP_CUSTOM_TLV_NAMES])
+
+
+def port_name_from_cli(db, ifname):
+    """ Convert an interface alias to the SONiC interface name in alias naming mode. """
+
+    if clicommon.get_interface_naming_mode() == "alias":
+        return clicommon.InterfaceAliasConverter(db).alias_to_name(ifname)
+    return ifname
 
 
 def update_global_field(db, field, value):
@@ -257,13 +345,18 @@ def lldp():
 
 
 @lldp.command(name="reset")
+@click.option("-y", "--yes", is_flag=True, help="Do not ask for confirmation")
 @clicommon.pass_db
-def lldp_reset(db):
+def lldp_reset(db, yes):
     """ Revert all LLDP configuration to the defaults: the global settings,
-the per-port overrides and the custom TLVs. """
+the per-port settings and the custom TLVs. """
+
+    if not yes:
+        click.confirm("This removes all LLDP configuration, including custom TLVs. "
+                      "Do you wish to continue?", abort=True)
 
     try:
-        reset_all_validated(db.cfgdb)
+        reset_all_validated(db.cfgdb, db.cfgdb_pipe)
     except Exception as err:
         exit_with_error(f"Error: {err}", fg="red")
 
@@ -334,7 +427,7 @@ def lldp_global_mgmt_addr_interface(db, mgmt_addr_interface):
     """ Interface whose IP is advertised in the LLDP Management
 Address TLV. lldpmgrd resolves the IP at runtime. """
 
-    update_global_field(db, "mgmt_addr_interface", mgmt_addr_interface)
+    update_global_field(db, "mgmt_addr_interface", port_name_from_cli(db, mgmt_addr_interface))
 
 
 @lldp_global.command(name="supp-system-capabilities-tlv")
@@ -397,6 +490,37 @@ def lldp_global_reset(db):
         exit_with_error(f"Error: {err}", fg="red")
 
 
+@lldp_global.group(name="custom-tlv", cls=clicommon.AliasedGroup)
+def lldp_global_custom_tlv():
+    """Custom TLVs advertised on every port"""
+
+    pass
+
+
+@lldp_global_custom_tlv.command(name="add")
+@click.argument("names", metavar="<name>...", nargs=-1, required=True)
+@clicommon.pass_db
+def lldp_global_custom_tlv_add(db, names):
+    """ Advertise defined custom TLVs on every port. """
+
+    try:
+        select_custom_tlvs_validated(db.cfgdb, LLDP_TABLE, LLDP_GLOBAL_KEY, names)
+    except Exception as err:
+        exit_with_error(f"Error: {err}", fg="red")
+
+
+@lldp_global_custom_tlv.command(name="delete")
+@click.argument("names", metavar="<name>...", nargs=-1, required=True)
+@clicommon.pass_db
+def lldp_global_custom_tlv_delete(db, names):
+    """ Stop advertising custom TLVs on every port. """
+
+    try:
+        deselect_custom_tlvs_validated(db.cfgdb, LLDP_TABLE, LLDP_GLOBAL_KEY, names)
+    except Exception as err:
+        exit_with_error(f"Error: {err}", fg="red")
+
+
 #
 # 'port' group ("config lldp port ...")
 #
@@ -423,7 +547,7 @@ def lldp_port_add(db, ifname, enabled, mode):
         data["mode"] = mode
 
     try:
-        add_entry_validated(db.cfgdb, LLDP_PORT_TABLE, ifname, data)
+        add_entry_validated(db.cfgdb, LLDP_PORT_TABLE, port_name_from_cli(db, ifname), data)
     except Exception as err:
         exit_with_error(f"Error: {err}", fg="red")
 
@@ -443,7 +567,7 @@ def lldp_port_update(db, ifname, enabled, mode):
         data["mode"] = mode
 
     try:
-        update_entry_validated(db.cfgdb, LLDP_PORT_TABLE, ifname, data)
+        update_entry_validated(db.cfgdb, LLDP_PORT_TABLE, port_name_from_cli(db, ifname), data)
     except Exception as err:
         exit_with_error(f"Error: {err}", fg="red")
 
@@ -455,7 +579,7 @@ def lldp_port_delete(db, ifname):
     """ Delete object in LLDP_PORT. """
 
     try:
-        del_entry_validated(db.cfgdb, LLDP_PORT_TABLE, ifname)
+        del_entry_validated(db.cfgdb, LLDP_PORT_TABLE, port_name_from_cli(db, ifname))
     except Exception as err:
         exit_with_error(f"Error: {err}", fg="red")
 
@@ -478,7 +602,40 @@ The object is deleted when no field is left. """
     try:
         if not fields:
             raise Exception("No field to unset, use --enabled and/or --mode")
-        unset_entry_fields_validated(db.cfgdb, LLDP_PORT_TABLE, ifname, fields)
+        unset_entry_fields_validated(db.cfgdb, LLDP_PORT_TABLE, port_name_from_cli(db, ifname), fields)
+    except Exception as err:
+        exit_with_error(f"Error: {err}", fg="red")
+
+
+@lldp_port.group(name="custom-tlv", cls=clicommon.AliasedGroup)
+def lldp_port_custom_tlv():
+    """Custom TLVs advertised on a port, in addition to the global ones"""
+
+    pass
+
+
+@lldp_port_custom_tlv.command(name="add")
+@click.argument("ifname", nargs=1, required=True)
+@click.argument("names", metavar="<name>...", nargs=-1, required=True)
+@clicommon.pass_db
+def lldp_port_custom_tlv_add(db, ifname, names):
+    """ Advertise defined custom TLVs on a port. """
+
+    try:
+        select_custom_tlvs_validated(db.cfgdb, LLDP_PORT_TABLE, port_name_from_cli(db, ifname), names)
+    except Exception as err:
+        exit_with_error(f"Error: {err}", fg="red")
+
+
+@lldp_port_custom_tlv.command(name="delete")
+@click.argument("ifname", nargs=1, required=True)
+@click.argument("names", metavar="<name>...", nargs=-1, required=True)
+@clicommon.pass_db
+def lldp_port_custom_tlv_delete(db, ifname, names):
+    """ Stop advertising custom TLVs on a port. """
+
+    try:
+        deselect_custom_tlvs_validated(db.cfgdb, LLDP_PORT_TABLE, port_name_from_cli(db, ifname), names)
     except Exception as err:
         exit_with_error(f"Error: {err}", fg="red")
 
@@ -521,7 +678,7 @@ def normalize_hex_value(value):
 
 @lldp.group(name="custom-tlv", cls=clicommon.AliasedGroup)
 def lldp_custom_tlv():
-    """Advertise organizationally specific LLDP TLVs"""
+    """Define organizationally specific LLDP TLVs"""
 
     pass
 
@@ -533,7 +690,8 @@ def lldp_custom_tlv():
 @click.argument("value", metavar="[<hex-value>]", required=False)
 @clicommon.pass_db
 def lldp_custom_tlv_add(db, name, oui, subtype, value):
-    """ Add or replace a globally advertised custom TLV. """
+    """ Define or replace a custom TLV. It is advertised once selected with
+'config lldp global custom-tlv add' or 'config lldp port custom-tlv add'. """
 
     try:
         data = {
@@ -548,6 +706,9 @@ def lldp_custom_tlv_add(db, name, oui, subtype, value):
         exit_with_error(f"Error: {err}", fg="red")
 
     try:
+        other = custom_tlv_with_oui_subtype(db.cfgdb.get_config(), name, data["oui"], subtype)
+        if other:
+            raise Exception(f"Custom TLV {other} already uses OUI {data['oui']} subtype {subtype}")
         set_entry_validated(db.cfgdb, LLDP_CUSTOM_TLV_TABLE, name, data)
     except Exception as err:
         exit_with_error(f"Error: {err}", fg="red")
@@ -557,9 +718,12 @@ def lldp_custom_tlv_add(db, name, oui, subtype, value):
 @click.argument("name", metavar="<name>", required=True)
 @clicommon.pass_db
 def lldp_custom_tlv_delete(db, name):
-    """ Remove a globally advertised custom TLV. """
+    """ Remove a custom TLV definition. It must not be selected anywhere. """
 
     try:
+        users = custom_tlv_users(db.cfgdb.get_config(), name)
+        if users:
+            raise Exception(f"Custom TLV {name} is in use by {', '.join(users)}")
         del_entry_validated(db.cfgdb, LLDP_CUSTOM_TLV_TABLE, name)
     except Exception as err:
         exit_with_error(f"Error: {err}", fg="red")

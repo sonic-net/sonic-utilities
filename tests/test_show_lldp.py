@@ -102,8 +102,8 @@ def test_build_port_display_rows_follow_global():
         {"enabled": "false", "mode": "RECEIVE"},
         {"Ethernet4": {"enabled": "true"}, "Ethernet0": {"mode": "TRANSMIT"}},
     )
-    assert header == ["Interface", "Enabled", "Mode"]
-    assert body == [["Ethernet0", "false", "TRANSMIT"], ["Ethernet4", "true", "RECEIVE"]]
+    assert header == ["Interface", "Enabled", "Mode", "Custom-TLVs"]
+    assert body == [["Ethernet0", "false", "TRANSMIT", "-"], ["Ethernet4", "true", "RECEIVE", "-"]]
 
 
 def test_show_lldp_config_global_only(db):
@@ -189,10 +189,10 @@ def test_build_custom_tlv_display_rows():
         "vendor-serial": {"type": "127", "oui": "00:90:69", "oui_subtype": "1", "value": "aabb"},
         "no-value": {"oui": "00:11:22", "oui_subtype": "2"},
     })
-    assert header == ["Name", "Type", "OUI", "Subtype", "Value"]
+    assert header == ["Name", "Type", "OUI", "Subtype", "Value", "Advertised-on"]
     assert body == [
-        ["no-value", "127", "00:11:22", "2", "-"],
-        ["vendor-serial", "127", "00:90:69", "1", "aabb"],
+        ["no-value", "127", "00:11:22", "2", "-", "-"],
+        ["vendor-serial", "127", "00:90:69", "1", "aabb", "-"],
     ]
 
 
@@ -210,3 +210,45 @@ def test_show_lldp_custom_tlv_empty(db):
     result = CliRunner().invoke(show_lldp.lldp.commands["custom-tlv"], obj=db)
     assert result.exit_code == 0
     assert "No LLDP custom TLVs configured" in result.output
+
+
+def test_build_custom_tlv_display_rows_advertised_on():
+    tlv = {"oui": "00:11:22", "oui_subtype": "1"}
+    _, body = show_lldp.build_custom_tlv_display_rows(
+        {"site": tlv, "rack": tlv, "unused": tlv},
+        {"custom_tlv_names": ["site"]},
+        {"Ethernet8": {"custom_tlv_names": ["rack"]}, "Ethernet0": {"custom_tlv_names": ["rack", "site"]}},
+    )
+    assert [(row[0], row[-1]) for row in body] == [
+        ("rack", "Ethernet0, Ethernet8"), ("site", "all ports"), ("unused", "-")]
+
+
+def test_build_port_display_rows_adds_global_custom_tlvs():
+    _, body = show_lldp.build_port_display_rows(
+        {"custom_tlv_names": ["site"]},
+        {"Ethernet0": {"custom_tlv_names": ["rack", "site"]}, "Ethernet4": {"enabled": "false"}},
+    )
+    assert body == [["Ethernet0", "true", "-", "rack, site"], ["Ethernet4", "false", "-", "site"]]
+
+
+def test_show_lldp_global_uses_the_cli_db(db):
+    db.cfgdb.set_entry("LLDP", "GLOBAL", {"hello_time": "45", "custom_tlv_names": ["site"]})
+    result = CliRunner().invoke(show_lldp.lldp.commands["global"], obj=db)
+    assert result.exit_code == 0
+    assert "45" in result.output
+    assert "site" in result.output
+
+
+def test_show_lldp_port_uses_the_cli_db(db):
+    db.cfgdb.set_entry("LLDP_PORT", "Ethernet0", {"mode": "TRANSMIT"})
+    db.cfgdb.set_entry("LLDP_PORT", "Ethernet4", {"custom_tlv_names": ["rack"]})
+    runner = CliRunner()
+    result = runner.invoke(show_lldp.lldp.commands["port"], obj=db)
+    assert result.exit_code == 0
+    assert "TRANSMIT" in result.output
+    assert "rack" in result.output
+
+    result = runner.invoke(show_lldp.lldp.commands["port"], ["Ethernet4"], obj=db)
+    assert result.exit_code == 0
+    assert "Ethernet4" in result.output
+    assert "Ethernet0" not in result.output
