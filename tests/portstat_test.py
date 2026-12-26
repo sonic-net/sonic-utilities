@@ -30,9 +30,9 @@ SUCCESS = 0
 intf_counters_before_clear = """\
     IFACE    STATE    RX_OK        RX_BPS    RX_UTIL    RX_ERR    RX_DRP    RX_OVR    TX_OK        TX_BPS    TX_UTIL    TX_ERR    TX_DRP    TX_OVR
 ---------  -------  -------  ------------  ---------  --------  --------  --------  -------  ------------  ---------  --------  --------  --------
-Ethernet0        D        8  2000.00 MB/s     64.00%        10       100       N/A       10  1500.00 MB/s     48.00%       N/A       N/A       N/A
-Ethernet4      N/A        4   204.80 KB/s        N/A         0     1,000       N/A       40   204.85 KB/s        N/A       N/A       N/A       N/A
-Ethernet8      N/A        6  1350.00 KB/s        N/A       100        10       N/A       60    13.37 MB/s        N/A       N/A       N/A       N/A
+Ethernet0        D        8  1907.35 MB/s     61.04%        10       100       N/A       10  1430.51 MB/s     45.78%       N/A       N/A       N/A
+Ethernet4      N/A        4   200.00 KB/s        N/A         0     1,000       N/A       40   200.05 KB/s        N/A       N/A       N/A       N/A
+Ethernet8      N/A        6  1318.36 KB/s        N/A       100        10       N/A       60    12.75 MB/s        N/A       N/A       N/A       N/A
 Ethernet9      N/A        0      0.00 B/s        N/A         0         0       N/A        0      0.00 B/s        N/A\
        N/A       N/A       N/A
 """
@@ -40,15 +40,15 @@ Ethernet9      N/A        0      0.00 B/s        N/A         0         0       N
 intf_counters_ethernet4 = """\
     IFACE    STATE    RX_OK       RX_BPS    RX_UTIL    RX_ERR    RX_DRP    RX_OVR    TX_OK       TX_BPS    TX_UTIL    TX_ERR    TX_DRP    TX_OVR
 ---------  -------  -------  -----------  ---------  --------  --------  --------  -------  -----------  ---------  --------  --------  --------
-Ethernet4      N/A        4  204.80 KB/s        N/A         0     1,000       N/A       40  204.85 KB/s        N/A       N/A       N/A       N/A
+Ethernet4      N/A        4  200.00 KB/s        N/A         0     1,000       N/A       40  200.05 KB/s        N/A       N/A       N/A       N/A
 """
 
 intf_counters_all = """\
     IFACE    STATE    RX_OK        RX_BPS       RX_PPS    RX_UTIL    RX_ERR    RX_DRP    RX_OVR    TX_OK        TX_BPS       TX_PPS    TX_UTIL    TX_ERR    TX_DRP    TX_OVR    TRIM    TRIM_TX    TRIM_DRP
 ---------  -------  -------  ------------  -----------  ---------  --------  --------  --------  -------  ------------  -----------  ---------  --------  --------  --------  ------  ---------  ----------
-Ethernet0        D        8  2000.00 MB/s  247000.00/s     64.00%        10       100       N/A       10  1500.00 MB/s  183000.00/s     48.00%       N/A       N/A       N/A       0          0           0
-Ethernet4      N/A        4   204.80 KB/s     200.00/s        N/A         0     1,000       N/A       40   204.85 KB/s     201.00/s        N/A       N/A       N/A       N/A     100         50          50
-Ethernet8      N/A        6  1350.00 KB/s    9000.00/s        N/A       100        10       N/A       60    13.37 MB/s    9000.00/s        N/A       N/A       N/A       N/A  20,000     10,000      10,000
+Ethernet0        D        8  1907.35 MB/s  247000.00/s     61.04%        10       100       N/A       10  1430.51 MB/s  183000.00/s     45.78%       N/A       N/A       N/A       0          0           0
+Ethernet4      N/A        4   200.00 KB/s     200.00/s        N/A         0     1,000       N/A       40   200.05 KB/s     201.00/s        N/A       N/A       N/A       N/A     100         50          50
+Ethernet8      N/A        6  1318.36 KB/s    9000.00/s        N/A       100        10       N/A       60    12.75 MB/s    9000.00/s        N/A       N/A       N/A       N/A  20,000     10,000      10,000
 Ethernet9      N/A        0      0.00 B/s       0.00/s        N/A         0         0       N/A        0      0.00 B/s       0.00/s        N/A       N/A       N/A       N/A     N/A        N/A         N/A
 """  # noqa: E501
 
@@ -124,9 +124,9 @@ intf_counters_period = """\
 The rates are calculated within 3 seconds period
     IFACE    STATE    RX_OK        RX_BPS    RX_UTIL    RX_ERR    RX_DRP    RX_OVR    TX_OK        TX_BPS    TX_UTIL    TX_ERR    TX_DRP    TX_OVR
 ---------  -------  -------  ------------  ---------  --------  --------  --------  -------  ------------  ---------  --------  --------  --------
-Ethernet0        D        0  2000.00 MB/s     64.00%         0         0       N/A        0  1500.00 MB/s     48.00%       N/A       N/A       N/A
-Ethernet4      N/A        0   204.80 KB/s        N/A         0         0       N/A        0   204.85 KB/s        N/A       N/A       N/A       N/A
-Ethernet8      N/A        0  1350.00 KB/s        N/A         0         0       N/A        0    13.37 MB/s        N/A       N/A       N/A       N/A
+Ethernet0        D        0  1907.35 MB/s     61.04%         0         0       N/A        0  1430.51 MB/s     45.78%       N/A       N/A       N/A
+Ethernet4      N/A        0   200.00 KB/s        N/A         0         0       N/A        0   200.05 KB/s        N/A       N/A       N/A       N/A
+Ethernet8      N/A        0  1318.36 KB/s        N/A         0         0       N/A        0    12.75 MB/s        N/A       N/A       N/A       N/A
 Ethernet9      N/A        0      0.00 B/s        N/A         0         0       N/A        0      0.00 B/s        N/A\
        N/A       N/A       N/A
 """
@@ -134,9 +134,9 @@ Ethernet9      N/A        0      0.00 B/s        N/A         0         0       N
 intf_counter_after_clear = """\
     IFACE    STATE    RX_OK        RX_BPS    RX_UTIL    RX_ERR    RX_DRP    RX_OVR    TX_OK        TX_BPS    TX_UTIL    TX_ERR    TX_DRP    TX_OVR
 ---------  -------  -------  ------------  ---------  --------  --------  --------  -------  ------------  ---------  --------  --------  --------
-Ethernet0        D        0  2000.00 MB/s     64.00%         0         0       N/A        0  1500.00 MB/s     48.00%       N/A       N/A       N/A
-Ethernet4      N/A        0   204.80 KB/s        N/A         0         0       N/A        0   204.85 KB/s        N/A       N/A       N/A       N/A
-Ethernet8      N/A        0  1350.00 KB/s        N/A         0         0       N/A        0    13.37 MB/s        N/A\
+Ethernet0        D        0  1907.35 MB/s     61.04%         0         0       N/A        0  1430.51 MB/s     45.78%       N/A       N/A       N/A
+Ethernet4      N/A        0   200.00 KB/s        N/A         0         0       N/A        0   200.05 KB/s        N/A       N/A       N/A       N/A
+Ethernet8      N/A        0  1318.36 KB/s        N/A         0         0       N/A        0    12.75 MB/s        N/A\
        N/A       N/A       N/A
 Ethernet9      N/A        0      0.00 B/s        N/A         0         0       N/A        0      0.00 B/s        N/A\
        N/A       N/A       N/A"""
@@ -469,11 +469,11 @@ intf_counters_on_sup_packet_chassis = """\
     TX_UTIL    TX_ERR    TX_DRP    TX_OVR
 ------------  -------  -------  ------------  ---------  --------  --------  --------  -------  ------------\
   ---------  --------  --------  --------
-Ethernet-BP0      N/A        8  2000.00 MB/s        N/A        10       100       N/A       10  1500.00 MB/s\
+Ethernet-BP0      N/A        8  1907.35 MB/s        N/A        10       100       N/A       10  1430.51 MB/s\
         N/A       N/A       N/A       N/A
-Ethernet-BP4      N/A        4   204.80 KB/s        N/A         0     1,000       N/A       40   204.85 KB/s\
+Ethernet-BP4      N/A        4   200.00 KB/s        N/A         0     1,000       N/A       40   200.05 KB/s\
         N/A       N/A       N/A       N/A
-Ethernet-BP8      N/A        6  1350.00 KB/s        N/A       100        10       N/A       60    13.37 MB/s\
+Ethernet-BP8      N/A        6  1318.36 KB/s        N/A       100        10       N/A       60    12.75 MB/s\
         N/A       N/A       N/A       N/A
 
 Reminder: Please execute 'show interface counters -d all' to include internal links
@@ -499,11 +499,11 @@ intf_counters_nonzero = """\
     TX_ERR    TX_DRP    TX_OVR
 ---------  -------  -------  ------------  ---------  --------  --------  --------  -------  ------------  ---------\
   --------  --------  --------
-Ethernet0        D        8  2000.00 MB/s     64.00%        10       100       N/A       10  1500.00 MB/s     48.00%\
+Ethernet0        D        8  1907.35 MB/s     61.04%        10       100       N/A       10  1430.51 MB/s     45.78%\
        N/A       N/A       N/A
-Ethernet4      N/A        4   204.80 KB/s        N/A         0     1,000       N/A       40   204.85 KB/s        N/A\
+Ethernet4      N/A        4   200.00 KB/s        N/A         0     1,000       N/A       40   200.05 KB/s        N/A\
        N/A       N/A       N/A
-Ethernet8      N/A        6  1350.00 KB/s        N/A       100        10       N/A       60    13.37 MB/s        N/A\
+Ethernet8      N/A        6  1318.36 KB/s        N/A       100        10       N/A       60    12.75 MB/s        N/A\
        N/A       N/A       N/A
 """
 
@@ -513,18 +513,18 @@ No non-zero statistics found for the specified interfaces."""
 intf_rates = """\
     IFACE    STATE    RX_OK        RX_BPS       RX_PPS    RX_UTIL    TX_OK        TX_BPS       TX_PPS    TX_UTIL
 ---------  -------  -------  ------------  -----------  ---------  -------  ------------  -----------  ---------
-Ethernet0        D        8  2000.00 MB/s  247000.00/s     64.00%       10  1500.00 MB/s  183000.00/s     48.00%
-Ethernet4      N/A        4   204.80 KB/s     200.00/s        N/A       40   204.85 KB/s     201.00/s        N/A
-Ethernet8      N/A        6  1350.00 KB/s    9000.00/s        N/A       60    13.37 MB/s    9000.00/s        N/A
+Ethernet0        D        8  1907.35 MB/s  247000.00/s     61.04%       10  1430.51 MB/s  183000.00/s     45.78%
+Ethernet4      N/A        4   200.00 KB/s     200.00/s        N/A       40   200.05 KB/s     201.00/s        N/A
+Ethernet8      N/A        6  1318.36 KB/s    9000.00/s        N/A       60    12.75 MB/s    9000.00/s        N/A
 Ethernet9      N/A        0      0.00 B/s       0.00/s        N/A        0      0.00 B/s       0.00/s        N/A
 """  # noqa: E501
 
 intf_rates_nonzero = """\
     IFACE    STATE    RX_OK        RX_BPS       RX_PPS    RX_UTIL    TX_OK        TX_BPS       TX_PPS    TX_UTIL
 ---------  -------  -------  ------------  -----------  ---------  -------  ------------  -----------  ---------
-Ethernet0        D        8  2000.00 MB/s  247000.00/s     64.00%       10  1500.00 MB/s  183000.00/s     48.00%
-Ethernet4      N/A        4   204.80 KB/s     200.00/s        N/A       40   204.85 KB/s     201.00/s        N/A
-Ethernet8      N/A        6  1350.00 KB/s    9000.00/s        N/A       60    13.37 MB/s    9000.00/s        N/A
+Ethernet0        D        8  1907.35 MB/s  247000.00/s     61.04%       10  1430.51 MB/s  183000.00/s     45.78%
+Ethernet4      N/A        4   200.00 KB/s     200.00/s        N/A       40   200.05 KB/s     201.00/s        N/A
+Ethernet8      N/A        6  1318.36 KB/s    9000.00/s        N/A       60    12.75 MB/s    9000.00/s        N/A
 """  # noqa: E501
 
 TEST_PERIOD = 3
