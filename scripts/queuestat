@@ -191,6 +191,8 @@ def build_json(port, cnstat, all=False, trim=False, voq=False):
                     "droppacket": k[4],
                     "dropbytes": k[5],
                 }
+        # The last three columns of every row are the queue rates
+        p[k[1]].update(dict(zip(ratestat, k[-3:])))
         return p
 
     out = {}
@@ -321,7 +323,7 @@ class Queuestat(object):
         cnstat_dict = OrderedDict()
         cnstat_dict['time'] = datetime.datetime.now()
         for idx in sorted(self.voq_stats[port].keys()):
-            fields = ["0"]*len(voq_header)
+            fields = ["0"]*len(VoqStats._fields)
             fields[0] = idx
             fields[1] = QUEUE_TYPE_VOQ
             for counter_name, pos in counter_bucket_dict.items():
@@ -403,11 +405,11 @@ class Queuestat(object):
         cnstat_dict['time'] = datetime.datetime.now()
         ratestat_dict = OrderedDict()
         if queue_map is None:
-            return cnstat_dict
+            return cnstat_dict, ratestat_dict
         for queue in natsorted(queue_map):
             cnstat_dict[queue] = get_counters(queue_map[queue])
             ratestat_dict[queue] = get_rates(queue_map[queue])
-        return cnstat_dict,ratestat_dict
+        return cnstat_dict, ratestat_dict
 
     def cnstat_print(self, port, cnstat_dict, json_opt, non_zero, ratestat_dict):
         """
@@ -492,7 +494,7 @@ class Queuestat(object):
                 print(tabulate(table, hdr, tablefmt='simple', stralign='right'))
                 print()
 
-    def cnstat_diff_print(self, port, cnstat_new_dict, cnstat_old_dict, json_opt, non_zero,ratestat_dict):
+    def cnstat_diff_print(self, port, cnstat_new_dict, cnstat_old_dict, json_opt, non_zero, ratestat_dict):
         """
         Print the difference between two cnstat results. If JSON
         option is True, return data in JSON format.
@@ -611,8 +613,9 @@ class Queuestat(object):
             json_output[port] = {}
             if self.voq and device_info.is_supervisor():
                 cnstat_dict = self.get_aggregate_port_stats(port)
+                ratestat_dict = OrderedDict()
             else:
-                cnstat_dict = self.get_cnstat(self.port_queues_map[port])
+                cnstat_dict, ratestat_dict = self.get_cnstat(self.port_queues_map[port])
 
             cache_ns = ''
             if self.voq and self.namespace is not None:
@@ -623,16 +626,16 @@ class Queuestat(object):
                     cnstat_cached_dict = json.load(open(cnstat_fqn_file_name, 'r'))
                     if json_opt:
                         json_output[port].update({"cached_time":cnstat_cached_dict.get('time')})
-                        json_output.update(self.cnstat_diff_print(port, cnstat_dict, cnstat_cached_dict, json_opt, non_zero,ratestat_dict))
+                        json_output.update(self.cnstat_diff_print(port, cnstat_dict, cnstat_cached_dict, json_opt, non_zero, ratestat_dict))
                     else:
-                        self.cnstat_diff_print(port, cnstat_dict, cnstat_cached_dict, json_opt, non_zero,ratestat_dict)
+                        self.cnstat_diff_print(port, cnstat_dict, cnstat_cached_dict, json_opt, non_zero, ratestat_dict)
                 except IOError as e:
                     print(e.errno, e)
             else:
                 if json_opt:
-                    json_output.update(self.cnstat_print(port, cnstat_dict, json_opt, non_zero,ratestat_dict))
+                    json_output.update(self.cnstat_print(port, cnstat_dict, json_opt, non_zero, ratestat_dict))
                 else:
-                    self.cnstat_print(port, cnstat_dict, json_opt, non_zero,ratestat_dict)
+                    self.cnstat_print(port, cnstat_dict, json_opt, non_zero, ratestat_dict)
 
         if json_opt:
             print(json_dump(json_output))
@@ -650,8 +653,9 @@ class Queuestat(object):
 
         if self.voq and device_info.is_supervisor():
             cnstat_dict = self.get_aggregate_port_stats(port)
+            ratestat_dict = OrderedDict()
         else:
-            cnstat_dict,ratestat_dict = self.get_cnstat(self.port_queues_map[port])
+            cnstat_dict, ratestat_dict = self.get_cnstat(self.port_queues_map[port])
         cache_ns = ''
         if self.voq and self.namespace is not None:
             cache_ns = '-' + self.namespace + '-'
@@ -663,17 +667,17 @@ class Queuestat(object):
                 cnstat_cached_dict = json.load(open(cnstat_fqn_file_name, 'r'))
                 if json_opt:
                     json_output[port].update({"cached_time":cnstat_cached_dict.get('time')})
-                    json_output.update(self.cnstat_diff_print(port, cnstat_dict, cnstat_cached_dict, json_opt, non_zero,ratestat_dict))
+                    json_output.update(self.cnstat_diff_print(port, cnstat_dict, cnstat_cached_dict, json_opt, non_zero, ratestat_dict))
                 else:
                     print(f"Last cached time{self.namespace_str} was " + str(cnstat_cached_dict.get('time')))
-                    self.cnstat_diff_print(port, cnstat_dict, cnstat_cached_dict, json_opt, non_zero,ratestat_dict)
+                    self.cnstat_diff_print(port, cnstat_dict, cnstat_cached_dict, json_opt, non_zero, ratestat_dict)
             except IOError as e:
                 print(e.errno, e)
         else:
             if json_opt:
-                json_output.update(self.cnstat_print(port, cnstat_dict, json_opt, non_zero,ratestat_dict))
+                json_output.update(self.cnstat_print(port, cnstat_dict, json_opt, non_zero, ratestat_dict))
             else:
-                self.cnstat_print(port, cnstat_dict, json_opt, non_zero,ratestat_dict)
+                self.cnstat_print(port, cnstat_dict, json_opt, non_zero, ratestat_dict)
 
         if json_opt:
             print(json_dump(json_output))
@@ -686,8 +690,9 @@ class Queuestat(object):
         for port in natsorted(self.counter_port_name_map):
             if device_info.is_supervisor():
                 cnstat_dict = self.get_aggregate_port_stats(port)
+                ratestat_dict = OrderedDict()
             else:
-                cnstat_dict,ratestat_dict = self.get_cnstat(self.port_queues_map[port])
+                cnstat_dict, ratestat_dict = self.get_cnstat(self.port_queues_map[port])
             try:
                 json.dump(cnstat_dict, open(cnstat_fqn_file + cache_ns + port, 'w'), default=json_serial)
             except IOError as e:
