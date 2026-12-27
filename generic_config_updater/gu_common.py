@@ -631,6 +631,18 @@ class PathAddressing:
     # Each parent table, with the prefix of the full parent name its short name stands for.
     SUB_INTERFACE_PARENT_TABLES = {"PORT": front_panel_prefix(), "PORTCHANNEL": portchannel_prefix()}
 
+    # sonic-high-frequency-telemetry.yang ties each object_names value of a
+    # HIGH_FREQUENCY_TELEMETRY_GROUP entry to another table the same way.
+    TELEMETRY_GROUP_TABLE = "HIGH_FREQUENCY_TELEMETRY_GROUP"
+    # Each group name, with the table its objects are in. BUFFER_PG and BUFFER_QUEUE keys and the
+    # objects in their groups are "<port>|<range or index>", and the must compares only the port.
+    TELEMETRY_GROUP_OBJECT_TABLES = {
+        "PORT": "PORT",
+        "BUFFER_POOL": "BUFFER_POOL",
+        "INGRESS_PRIORITY_GROUP": "BUFFER_PG",
+        "QUEUE": "BUFFER_QUEUE",
+    }
+
     def __init__(self, config_wrapper=None):
         self.config_wrapper = config_wrapper
 
@@ -696,7 +708,9 @@ class PathAddressing:
             /ACL_TABLE/EVERFLOW6/ports/1
         """
         # TODO: Also fetch references by must statement (check similar statements). Only the
-        # VLAN_SUB_INTERFACE one is covered, see _find_sub_interface_ref_paths().
+        # VLAN_SUB_INTERFACE and HIGH_FREQUENCY_TELEMETRY_GROUP ones are covered, see
+        # _find_sub_interface_ref_paths() and _find_telemetry_group_ref_paths(). The value of a
+        # DHCP_SERVER_IPV4_MATCH circuit_id entry also names a PORT or PORTCHANNEL by a must.
         sy = self._create_sonic_yang_with_loaded_models()
 
         # NOTE: this used to take a reload_config flag, by which a caller claimed
@@ -761,7 +775,8 @@ class PathAddressing:
                 ref_paths.append(ref_path)
                 ref_paths_set.add(ref_path)
 
-        for ref_path in self._find_sub_interface_ref_paths(paths, config):
+        for ref_path in (self._find_sub_interface_ref_paths(paths, config) +
+                         self._find_telemetry_group_ref_paths(paths, config)):
             if ref_path not in ref_paths_set:
                 ref_paths.append(ref_path)
                 ref_paths_set.add(ref_path)
@@ -809,6 +824,28 @@ class PathAddressing:
                         (longname.startswith(self.SUB_INTERFACE_PARENT_TABLES[table]) and longname in names):
                     ref_paths.append(self.create_path([self.SUB_INTERFACE_TABLE, key]))
                     break
+        return ref_paths
+
+    def _find_telemetry_group_ref_paths(self, paths, config):
+        """
+        The HIGH_FREQUENCY_TELEMETRY_GROUP object_names values in 'config' that name an entry under
+        any of 'paths' and no entry outside them.
+        """
+        groups = config.get(self.TELEMETRY_GROUP_TABLE)
+        if not isinstance(groups, dict) or not groups:
+            return []
+
+        paths_tokens = [self.get_path_tokens(path) for path in paths]
+        ref_paths = []
+        for key, group in groups.items():
+            table = self.TELEMETRY_GROUP_OBJECT_TABLES.get(key.split("|")[-1])
+            under, outside = set(), set()
+            for entry in config.get(table) or {}:
+                is_under = any(tokens == [table, entry][:len(tokens)] for tokens in paths_tokens)
+                (under if is_under else outside).add(entry.split("|")[0])
+            for i, name in enumerate(group.get("object_names", [])):
+                if name.split("|")[0] in under - outside:
+                    ref_paths.append(self.create_path([self.TELEMETRY_GROUP_TABLE, key, "object_names", str(i)]))
         return ref_paths
 
     def convert_path_to_xpath(self, path, config=None, sy=None):

@@ -1273,6 +1273,26 @@ class TestPathAddressing(unittest.TestCase):
         self.assertEqual([], self.path_addressing.find_ref_paths("/PORT/Ethernet4/speed",
                                                                  self._sub_interface_config()))
 
+    def test_find_ref_paths__telemetry_group_objects__returns_objects_of_removed_entries(self):
+        config = {
+            "PORT": {"Ethernet4": {"lanes": "4", "speed": "100000"}, "Ethernet40": {"lanes": "40", "speed": "100000"}},
+            "BUFFER_PG": {"Ethernet4|0": {"profile": "NULL"}, "Ethernet4|3-4": {"profile": "NULL"}},
+            "HIGH_FREQUENCY_TELEMETRY_PROFILE": {"p1": {"stream_state": "enabled", "poll_interval": "100"}},
+            "HIGH_FREQUENCY_TELEMETRY_GROUP": {
+                "p1|PORT": {"object_names": ["Ethernet40", "Ethernet4"], "object_counters": ["IF_IN_OCTETS"]},
+                "p1|INGRESS_PRIORITY_GROUP": {"object_names": ["Ethernet4|3"], "object_counters": ["PACKETS"]},
+            },
+        }
+        pg_object = "/HIGH_FREQUENCY_TELEMETRY_GROUP/p1|INGRESS_PRIORITY_GROUP/object_names/0"
+
+        self.assertEqual(["/BUFFER_PG/Ethernet4|0", "/BUFFER_PG/Ethernet4|3-4",
+                          "/HIGH_FREQUENCY_TELEMETRY_GROUP/p1|PORT/object_names/1"],
+                         self.path_addressing.find_ref_paths("/PORT/Ethernet4", config))
+        self.assertEqual([], self.path_addressing.find_ref_paths("/PORT/Ethernet4/speed", config))
+        # The must compares only the port, so the other BUFFER_PG entry of the port still meets it.
+        self.assertEqual([], self.path_addressing.find_ref_paths("/BUFFER_PG/Ethernet4|3-4", config))
+        self.assertEqual([pg_object], self.path_addressing.find_ref_paths("/BUFFER_PG", config))
+
     def test_find_ref_paths__path_is_table__returns_ref_paths(self):
         # Arrange
         path = "/PORT"

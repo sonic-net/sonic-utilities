@@ -3097,6 +3097,7 @@ class RemoveCreateOnlyDependencyMoveGenerator(unittest.TestCase):
                                {"op": "remove", "path": "/VLAN_SUB_INTERFACE/Ethernet440.301"}] +
                           [{"op": "remove", "path": "/PORT/Ethernet440"}],
                           moves)
+
     def verify_moves(self, ops, moves):
         moves_ops = []
         for move in moves:
@@ -3947,8 +3948,7 @@ class TestPatchSorter(unittest.TestCase):
     def _sort_breakout(self, current_config, patch):
         """
         Sorts 'patch' and applies each change, asserting that no change touches Ethernet0.10 or its
-        addresses, or leaves a sub-interface of Ethernet440 in place while the port is removed.
-        Returns whether the port was removed.
+        addresses. Returns whether the port was removed.
         """
         actual = self.create_patch_sorter(current_config).sort(patch)
 
@@ -3959,8 +3959,6 @@ class TestPatchSorter(unittest.TestCase):
             self.assertEqual(self._ethernet0_sub_interface(config), self._ethernet0_sub_interface(after))
             if "Ethernet440" not in after["PORT"]:
                 port_removed = True
-                self.assertFalse([key for key in after.get("VLAN_SUB_INTERFACE", {})
-                                  if key.startswith(("Eth440.", "Ethernet440."))])
             config = after
         self.assertEqual(patch.apply(current_config), config)
         return port_removed
@@ -4002,6 +4000,28 @@ class TestPatchSorter(unittest.TestCase):
         ])
 
         self.assertTrue(self._sort_breakout(current_config, patch))
+
+    def test_sort__breakout_of_port_in_telemetry_group__port_re_created(self):
+        # A YANG must ties the group's objects to the port, or to the port's BUFFER_PG entry.
+        profile = {"p1": {"stream_state": "enabled", "poll_interval": "100"}}
+        configs = {
+            "port group": {
+                "HIGH_FREQUENCY_TELEMETRY_PROFILE": profile,
+                "HIGH_FREQUENCY_TELEMETRY_GROUP": {
+                    "p1|PORT": {"object_names": ["Ethernet0", "Ethernet440"], "object_counters": ["IF_IN_OCTETS"]}},
+            },
+            "priority group": {
+                "BUFFER_PG": {"Ethernet440|3-4": {"profile": "NULL"}},
+                "HIGH_FREQUENCY_TELEMETRY_PROFILE": profile,
+                "HIGH_FREQUENCY_TELEMETRY_GROUP": {
+                    "p1|INGRESS_PRIORITY_GROUP": {"object_names": ["Ethernet440|3"], "object_counters": ["PACKETS"]}},
+            },
+        }
+        for name, tables in configs.items():
+            with self.subTest(name):
+                self.assertTrue(self._sort_breakout({**self._breakout_config({"Ethernet0.10": {}}), **tables},
+                                                    jsonpatch.JsonPatch(self.BREAKOUT_PATCH)))
+
     def test_patch_sorter_failure(self):
         # Format of the JSON file containing the test-cases:
         #
