@@ -2774,21 +2774,21 @@ class TestBulkKeyGroupLowLevelMoveGenerator(unittest.TestCase):
         """Merging is per parent table: a different parentTableName() ends the group."""
         current = {"ROUTE_MAP": {"RM|10": {"match_prefix_set": "SET_A1", "route_operation": "permit"},
                                  "RM|20": {"match_prefix_set": "SET_A2", "route_operation": "permit"}},
-                   "ACL_RULE": {"T|R1": {"PRIORITY": "10", "PACKET_ACTION": "FORWARD"}}}
+                   "ACL_RULE": {"T|R1": {"PRIORITY": "10", "PACKET_ACTION": "FORWARD"},
+                                "T|R2": {"PRIORITY": "11", "PACKET_ACTION": "FORWARD"}}}
         target = copy.deepcopy(current)
         target["ROUTE_MAP"]["RM|10"]["match_prefix_set"] = "SET_B1"
         target["ROUTE_MAP"]["RM|20"]["match_prefix_set"] = "SET_B2"
         target["ACL_RULE"]["T|R1"]["PRIORITY"] = "20"
+        target["ACL_RULE"]["T|R2"]["PRIORITY"] = "21"
 
         diff = ps.Diff(current, target)
-        groups = [group for group in self.generator.generate(diff) if list(group.get_jsonpatch())]
-        tables = [group.parentTableName() for group in groups]
+        groups = [sorted(op["path"] for op in group.get_jsonpatch()) for group in self.generator.generate(diff)]
 
-        self.assertNotIn("/ACL_RULE/T", [t for t in tables if t == "/ROUTE_MAP/RM"],
-                         "the two tables must not share a group")
-        for group in groups:
-            paths = {op["path"].split("/")[1] for op in group.get_jsonpatch()}
-            self.assertEqual(1, len(paths), f"group spans more than one table: {paths}")
+        self.assertCountEqual(
+            [["/ROUTE_MAP/RM|10/match_prefix_set", "/ROUTE_MAP/RM|20/match_prefix_set"],
+             ["/ACL_RULE/T|R1/PRIORITY", "/ACL_RULE/T|R2/PRIORITY"]],
+            groups)
 
 
 class TestLowLevelMoveGenerator(unittest.TestCase):
