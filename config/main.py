@@ -1867,22 +1867,27 @@ def clear_logger_state():
     """Delete LOGGER_TABLE|* from STATE_DB in the host and every ASIC namespace.
 
     Called by reload and load_minigraph once services are stopped, so the
-    table is empty when they restart. A failure in one namespace is logged and
-    the others are still cleared; nothing is raised.
+    table is empty when they restart. A failure is logged and echoed and the
+    other namespaces are still cleared. Nothing is raised: that would abort the
+    command with every service down.
     """
     namespaces = [DEFAULT_NAMESPACE]
     try:
         if multi_asic.is_multi_asic():
             namespaces += multi_asic.get_namespace_list()
     except Exception as e:
-        log.log_warning("Failed to list namespaces, clearing LOGGER_TABLE in the host only: {}".format(e))
+        msg = "Failed to list namespaces, clearing LOGGER_TABLE in the host only: {}".format(e)
+        log.log_error(msg)
+        click.echo(msg)
     for namespace in namespaces:
         try:
-            state_db = SonicV2Connector(use_unix_socket_path=True, namespace=namespace)
+            state_db = SonicV2Connector(use_unix_socket_path=True, namespace=namespace, authenticate=True)
             state_db.connect(state_db.STATE_DB, False)
             state_db.delete_all_by_pattern(state_db.STATE_DB, "LOGGER_TABLE|*")
         except Exception as e:
-            log.log_warning("Failed to clear LOGGER_TABLE in namespace '{}': {}".format(namespace, e))
+            msg = "Failed to clear LOGGER_TABLE in namespace '{}': {}".format(namespace, e)
+            log.log_error(msg)
+            click.echo(msg)
 
 
 def delete_bgp_peer_table():

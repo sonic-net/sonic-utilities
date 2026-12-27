@@ -962,15 +962,18 @@ class TestConfigReload(object):
         state_db.set(state_db.STATE_DB, "NOT_LOGGER_TABLE|x", "f", "v")
         try:
             # The mock gives each connector its own data, so share this one.
-            with mock.patch("config.main.SonicV2Connector", return_value=state_db):
+            with mock.patch("config.main.SonicV2Connector", return_value=state_db) as mock_connector:
                 config.clear_logger_state()
+            mock_connector.assert_called_once_with(use_unix_socket_path=True, namespace="", authenticate=True)
             assert state_db.keys(state_db.STATE_DB, "LOGGER_TABLE|*") in (None, [])
             assert state_db.get(state_db.STATE_DB, "NOT_LOGGER_TABLE|x", "f") == "v"
         finally:
             state_db.delete(state_db.STATE_DB, "NOT_LOGGER_TABLE|x")
             state_db.delete_all_by_pattern(state_db.STATE_DB, "LOGGER_TABLE|*")
 
-    def test_clear_logger_state_survives_namespace_lookup_failure(self, get_cmd_module, setup_single_broadcom_asic):
+    def test_clear_logger_state_survives_namespace_lookup_failure(
+        self, get_cmd_module, setup_single_broadcom_asic, capsys
+    ):
         """A failure to list namespaces still clears the host and never stops the reload."""
         (config, show) = get_cmd_module
         connectors = []
@@ -986,6 +989,7 @@ class TestConfigReload(object):
             config.clear_logger_state()
 
         assert connectors == [""]
+        assert "no namespaces" in capsys.readouterr().out
 
     def test_config_reload_no_service_restart_skips_guard(self, get_cmd_module, setup_single_broadcom_asic):
         """With -n (no_service_restart), guard is skipped — no syncd teardown, no risk."""
@@ -1222,15 +1226,17 @@ class TestConfigReloadMasic(object):
             connectors.append((kwargs.get("namespace"), db))
             return db
 
-        with mock.patch("config.main.SonicV2Connector", side_effect=connector):
+        with mock.patch("config.main.SonicV2Connector", side_effect=connector) as mock_connector:
             config.clear_logger_state()
 
-        assert [ns for ns, _ in connectors] == ["", "asic0", "asic1"]
+        assert mock_connector.call_args_list == [
+            mock.call(use_unix_socket_path=True, namespace=ns, authenticate=True) for ns in ("", "asic0", "asic1")
+        ]
         for _, db in connectors:
             db.delete_all_by_pattern.assert_called_once_with("STATE_DB", "LOGGER_TABLE|*")
 
     @pytest.mark.parametrize("failing_call", ["connect", "delete_all_by_pattern"])
-    def test_clear_logger_state_continues_past_failing_namespace(self, failing_call):
+    def test_clear_logger_state_continues_past_failing_namespace(self, failing_call, capsys):
         connectors = []
 
         def connector(**kwargs):
@@ -1249,8 +1255,9 @@ class TestConfigReloadMasic(object):
         for ns, db in connectors:
             if ns != "asic0":
                 db.delete_all_by_pattern.assert_called_once_with("STATE_DB", "LOGGER_TABLE|*")
-        mock_log.log_warning.assert_called_once()
-        assert "asic0 DB unreachable" in mock_log.log_warning.call_args[0][0]
+        mock_log.log_error.assert_called_once()
+        assert "asic0 DB unreachable" in mock_log.log_error.call_args[0][0]
+        assert "asic0 DB unreachable" in capsys.readouterr().out
 
     def test_config_reload_onefile_masic(self):
         def read_json_file_side_effect(filename):
