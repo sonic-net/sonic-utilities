@@ -27,7 +27,8 @@
         "    { 'units': [ <systemd unit>, ... ], 'fields': [ <field>, ... ],",
         "      'modified_only': true, 'reset_failed': [ <unit>, ... ],",
         "      'host_only': true, 'per_asic': true,",
-        "      'defaults': { <field>: <value>, ... } }",
+        "      'defaults': { <field>: <value>, ... },",
+        "      'unless': { <field>: <value>, ... } }",
         "Only 'units' is required. Rules are matched against each change",
         "of a patch as it is applied. After the last change (or after one",
         "fails), each unit of a matched rule is restarted once, after",
@@ -40,13 +41,16 @@
         "the table; a missing, empty-string or empty-list value counts as",
         "unset, and an unset field with a 'defaults' entry takes that value.",
         "With 'modified_only', a field only counts when it is set both",
-        "before and after.",
+        "before and after. 'unless' goes with 'fields': a key that has all of",
+        "its values after the change is skipped, so a change of an 'unless'",
+        "field needs a rule of its own.",
         "Rules apply in every scope whose patch changes the table, unless",
         "'host_only' limits them to the host scope. With 'per_asic', the",
         "units run one instance per ASIC: an ASIC scope restarts",
         "<unit>@<asic id> (and <reset_failed unit>@<asic id>), and the host",
         "scope of a multi-ASIC device restarts nothing. A unit whose FEATURE",
-        "state is disabled or always_disabled is skipped.",
+        "state is disabled or always_disabled is skipped, and so is a unit",
+        "the image does not have.",
         ""
     ],
     "tables": {
@@ -77,12 +81,19 @@
         "DEVICE_METADATA": {
             "restart_on_change": [
                 {
+                    "fields": [ "docker_routing_config_mode", "frr_mgmt_framework_config", "nexthop_group",
+                                "type", "subtype", "sub_role" ],
+                    "defaults": { "docker_routing_config_mode": "separated", "frr_mgmt_framework_config": "false",
+                                  "nexthop_group": "disabled" },
+                    "units": [ "bgp" ],
+                    "per_asic": true
+                },
+                {
                     "fields": [ "bgp_asn", "bgp_router_id", "bgp_adv_lo_prefix_as_128", "default_bgp_status",
-                                "docker_routing_config_mode", "frr_mgmt_framework_config", "nexthop_group",
-                                "zebra_nexthop", "type", "subtype", "sub_role" ],
+                                "zebra_nexthop" ],
                     "defaults": { "bgp_adv_lo_prefix_as_128": "false", "default_bgp_status": "up",
-                                  "docker_routing_config_mode": "separated", "frr_mgmt_framework_config": "false",
-                                  "nexthop_group": "disabled", "zebra_nexthop": "enabled" },
+                                  "zebra_nexthop": "enabled" },
+                    "unless": { "frr_mgmt_framework_config": "true" },
                     "units": [ "bgp" ],
                     "per_asic": true
                 },

@@ -6,6 +6,7 @@ from unittest.mock import call, patch
 from generic_config_updater.services_validator import (
     command_wrapper,
     _service_restart,
+    unit_missing,
     caclmgrd_validator,
     vlanintf_validator,
 )
@@ -378,6 +379,19 @@ test_device_metadata_data = [
          "zebra_nexthop": "enabled", "bgp_adv_lo_prefix_as_128": "false",
          "has_sonic_dhcpv4_relay": "False"}}},
      "cmd": ""},
+    # Fields bgpcfgd's templates read at start restart nothing in frrcfgd mode
+    {"old": {"DEVICE_METADATA": {"localhost": {"frr_mgmt_framework_config": "true"}}},
+     "upd": {"DEVICE_METADATA": {"localhost": {
+         "frr_mgmt_framework_config": "true", "bgp_asn": "65100", "bgp_router_id": "10.1.0.1",
+         "bgp_adv_lo_prefix_as_128": "true", "default_bgp_status": "down", "zebra_nexthop": "disabled"}}},
+     "cmd": ""},
+    {"old": {"DEVICE_METADATA": {"localhost": {"frr_mgmt_framework_config": "true"}}},
+     "upd": {"DEVICE_METADATA": {"localhost": {"frr_mgmt_framework_config": "true", "nexthop_group": "enabled"}}},
+     "cmd": RESTART_BGP},
+    # Leaving frrcfgd mode renders bgpcfgd's templates
+    {"old": {"DEVICE_METADATA": {"localhost": {"frr_mgmt_framework_config": "true"}}},
+     "upd": {"DEVICE_METADATA": {"localhost": {"frr_mgmt_framework_config": "false", "bgp_asn": "65100"}}},
+     "cmd": RESTART_BGP},
     # One restart per unit, swss first since it restarts its dependents
     {"old": {"DEVICE_METADATA": {"localhost": {"bgp_asn": "65100", "synchronous_mode": "enable"}}},
      "upd": {"DEVICE_METADATA": {"localhost": {"bgp_asn": "65200", "bgp_router_id": "10.1.0.1",
@@ -522,6 +536,21 @@ class TestServiceValidator(unittest.TestCase):
                 f"{msg} - Expected {entry['expected_result']} but got {result}"
 
 
+class TestUnitMissing(unittest.TestCase):
+    @patch("generic_config_updater.services_validator.subprocess.run")
+    def test_only_a_unit_systemd_does_not_find_is_missing(self, mock_subprocess):
+        for result, missing in ((MockSubprocessResult(0, "not-found\n"), True),
+                                (MockSubprocessResult(0, "loaded\n"), False),
+                                (MockSubprocessResult(1), False),
+                                (OSError("no nsenter"), False)):
+            mock_subprocess.side_effect = [result]
+            assert unit_missing("dhcp_server") is missing
+        mock_subprocess.assert_called_with(
+            ["nsenter", "--target", "1", "--pid", "--mount", "--uts", "--ipc", "--net",
+             "systemctl", "show", "dhcp_server", "--property", "LoadState", "--value"],
+            capture_output=True, check=False, text=True)
+
+
 class TestRestartRules(unittest.TestCase):
     """The shipped restart_on_change rules restart what the per-table validators they replaced did."""
 
@@ -532,6 +561,11 @@ class TestRestartRules(unittest.TestCase):
                                  "gcu_services_validator.conf.json")
         with open(conf_file) as f:
             return json.load(f)
+
+    def setUp(self):
+        p = patch("generic_config_updater.services_validator.unit_missing", return_value=False)
+        p.start()
+        self.addCleanup(p.stop)
 
     @patch("generic_config_updater.services_validator.subprocess.run")
     def test_service_restart__retries_after_reset_failed(self, mock_subprocess):

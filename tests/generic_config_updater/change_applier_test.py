@@ -323,6 +323,7 @@ class TestChangeApplierRestartServices(unittest.TestCase):
                     {"fields": ["type"], "units": ["radv", "swss", "copp-config", "bgp"]},
                     {"fields": ["synchronous_mode"], "defaults": {"synchronous_mode": "enable"},
                      "units": ["swss"], "reset_failed": ["syncd"], "per_asic": True},
+                    {"fields": ["bgp_asn"], "unless": {"mode": "live"}, "units": ["bgp"]},
                 ],
             },
             "VLAN": {"services_to_validate": ["vlan-service"]},
@@ -341,6 +342,7 @@ class TestChangeApplierRestartServices(unittest.TestCase):
             (mod + "change_applier.get_config_db", "get_db", {}),
             (mod + "services_validator._service_restart", "restart", {"return_value": True}),
             (mod + "services_validator.command_wrapper", "command", {"return_value": 0}),
+            (mod + "services_validator.unit_missing", "missing", {"return_value": False}),
         ]:
             p = patch(target, **kwargs)
             setattr(self, attr, p.start())
@@ -421,6 +423,25 @@ class TestChangeApplierRestartServices(unittest.TestCase):
         upd = self.updated(SNMP={}, FEATURE={"snmp": {"state": "enabled"}})
         assert self.restart_after((self.OLD, upd))
         self.restart.assert_called_once_with("snmp")
+
+    def test_missing_unit__no_restart(self):
+        self.missing.side_effect = lambda unit: unit == "bgp"
+        upd = self.updated(SNMP={}, DEVICE_METADATA={"localhost": {"docker_routing_config_mode": "split"}})
+        assert self.restart_after((self.OLD, upd))
+        self.command.assert_called_once_with(["systemctl", "reset-failed", "snmp"])
+        self.restart.assert_called_once_with("snmp")
+
+    def test_unless__skips_key_with_those_values_after_the_change(self):
+        for old_meta, upd_meta, restarts in (
+                ({"mode": "live"}, {"mode": "live", "bgp_asn": "65100"}, []),
+                ({"mode": "start"}, {"mode": "live", "bgp_asn": "65100"}, []),
+                ({"mode": "live"}, {"mode": "start", "bgp_asn": "65100"}, [call("bgp")]),
+                ({}, {"bgp_asn": "65100"}, [call("bgp")]),
+                ({"mode": "live", "bgp_asn": "65100"}, {}, [call("bgp")])):
+            self.restart.reset_mock()
+            assert self.restart_after((self.updated(DEVICE_METADATA={"localhost": old_meta}),
+                                       self.updated(DEVICE_METADATA={"localhost": upd_meta})))
+            assert self.restart.call_args_list == restarts, (old_meta, upd_meta)
 
     def test_restart_failure__returns_false_and_restarts_the_rest(self):
         self.restart.side_effect = lambda unit: unit != "bgp"
@@ -588,7 +609,7 @@ class TestShippedRestartConf(unittest.TestCase):
             for rule in rules:
                 assert isinstance(rule, dict) and "units" in rule, tbl
                 assert set(rule) <= {"units", "fields", "reset_failed", "modified_only", "host_only",
-                                     "per_asic", "defaults"}, tbl
+                                     "per_asic", "defaults", "unless"}, tbl
                 for key in ("units", "fields", "reset_failed"):
                     values = rule.get(key, ["x"])
                     assert isinstance(values, list) and values, tbl
@@ -601,10 +622,16 @@ class TestShippedRestartConf(unittest.TestCase):
                 assert all(isinstance(v, str) and v for v in defaults.values()), tbl
                 if "defaults" in rule:
                     assert set(defaults) <= set(rule.get("fields", [])), tbl
+                unless = rule.get("unless", {"x": "x"})
+                assert isinstance(unless, dict) and unless, tbl
+                assert all(isinstance(v, str) and v for v in unless.values()), tbl
+                # A change of an 'unless' field itself needs its own rule
+                assert not set(unless) & set(rule.get("fields", [])), tbl
 
     # snmpd.conf is rendered from these tables only when the snmp container starts.
     SNMP_TABLES = ["SNMP", "SNMP_COMMUNITY", "SNMP_USER", "SNMP_AGENT_ADDRESS_CONFIG", "SNMP_TRAP_CONFIG"]
 
+    @patch("generic_config_updater.services_validator.unit_missing", new=Mock(return_value=False))
     @patch("generic_config_updater.services_validator.command_wrapper", return_value=0)
     @patch("generic_config_updater.services_validator._service_restart", return_value=True)
     @patch("generic_config_updater.change_applier.get_config_db")

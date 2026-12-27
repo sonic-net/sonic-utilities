@@ -22,6 +22,9 @@ def set_verbose(verbose=False):
         logger.set_min_log_priority_notice()
 
 
+NSENTER_HOST = ["nsenter", "--target", "1", "--pid", "--mount", "--uts", "--ipc", "--net"]
+
+
 def command_wrapper(command):
     """
     Wrapper for system commands to support GCU in container.
@@ -31,7 +34,7 @@ def command_wrapper(command):
                  Passing a list avoids the fragile build-string/shlex-split round-trip.
     """
     if command[0] == "systemctl":
-        command = ["nsenter", "--target", "1", "--pid", "--mount", "--uts", "--ipc", "--net"] + command
+        command = NSENTER_HOST + command
     command_text = "<unavailable>"
     try:
         command_text = repr(command)
@@ -57,6 +60,15 @@ def command_wrapper(command):
                    f"Command execution failed: '{command_text}', error: {e}",
                    print_to_console)
         return 1
+
+
+def unit_missing(unit):
+    try:
+        result = subprocess.run(NSENTER_HOST + ["systemctl", "show", unit, "--property", "LoadState", "--value"],
+                                capture_output=True, check=False, text=True)
+    except OSError:
+        return False
+    return result.stdout.strip() == "not-found"
 
 
 def _service_restart(svc_name):

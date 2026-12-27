@@ -98,10 +98,14 @@ def _restart_rule_matches(rule, old_tbl, upd_tbl):
     if fields is None:
         return old_tbl != upd_tbl
     defaults = rule.get("defaults", {})
+    unless = rule.get("unless")
     for key in set(old_tbl) | set(upd_tbl):
+        upd_entry = upd_tbl.get(key, {})
+        if unless and all(upd_entry.get(field) == value for field, value in unless.items()):
+            continue
         for field in fields:
             old_value = _field_value(old_tbl.get(key, {}), field, defaults)
-            upd_value = _field_value(upd_tbl.get(key, {}), field, defaults)
+            upd_value = _field_value(upd_entry, field, defaults)
             if old_value == upd_value:
                 continue
             if rule.get("modified_only") and (old_value is None or upd_value is None):
@@ -251,6 +255,9 @@ class ChangeApplier:
             changed = ", ".join(sorted(units[unit]))
             if self.restart_features.get(unit.split("@")[0], {}).get("state") in ("disabled", "always_disabled"):
                 log_notice("{} changed; {} is disabled, not restarting it".format(changed, unit))
+                continue
+            if services_validator.unit_missing(unit):
+                log_notice("{} changed; this image has no {}, not restarting it".format(changed, unit))
                 continue
             log_notice("{} changed; restarting {}".format(changed, unit))
             services_validator.command_wrapper(["systemctl", "reset-failed", unit] + sorted(resets[unit] - {unit}))
