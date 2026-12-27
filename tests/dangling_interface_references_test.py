@@ -547,7 +547,8 @@ BGP_NEIGHBOR_AF = spec('BGP_NEIGHBOR_AF', 'neighbor')
 BGP_LOCAL_ADDR = spec('BGP_NEIGHBOR', 'local_addr')
 DHCP_SERVER = spec('DHCP_SERVER_IPV4', 'name')
 DHCP_SERVER_PORT = spec('DHCP_SERVER_IPV4_PORT', 'name')
-DHCP_RELAY = spec('DHCPV4_RELAY', 'name')
+DHCPV4_RELAY = spec('DHCPV4_RELAY', 'name')
+DHCP_RELAY = spec('DHCP_RELAY', 'name')
 MATCH_NEIGHBOR = spec('ROUTE_MAP', 'match_neighbor')
 DPU_VLAN = spec('DASH_HA_GLOBAL_CONFIG', 'dpu_vlan')
 IPV4_OCTET = r'([0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5])'
@@ -559,6 +560,7 @@ SAME_VRF_NEIGHBOR = ScopedTarget('BGP_NEIGHBOR', 2, 0, 1, 0, 'vrf_name')
 STP_VLAN_PORT = spec('STP_VLAN_PORT', 'vlan-name')
 VLAN_MEMBER = spec('VLAN_MEMBER', 'name')
 VLAN_INTERFACE = spec('VLAN_INTERFACE', 'name')
+VLAN_ND_PREFIX = spec('VLAN_INTERFACE_ND_PREFIX', 'name')
 
 VLAN_RULES = {
     BGP_NEIGHBOR: rule(NEIGHBOR_TARGETS, [[IPV4_PATTERN], [IPV6_PATTERN]], 1),
@@ -566,12 +568,14 @@ VLAN_RULES = {
     BGP_LOCAL_ADDR: rule(('PORT', 'PORTCHANNEL', 'LOOPBACK_INTERFACE', 'VLAN'), [[IPV4_PATTERN], [IPV6_PATTERN]]),
     DHCP_SERVER: rule((MIDPLANE, 'VLAN'), required=1),
     DHCP_SERVER_PORT: rule(('DHCP_SERVER_IPV4',), required=1),
-    DHCP_RELAY: rule(('PORT', 'VLAN'), required=1),
+    DHCPV4_RELAY: rule(('PORT', 'VLAN'), required=1),
+    DHCP_RELAY: rule(('VLAN',), required=1),
     MATCH_NEIGHBOR: rule(('PORT', 'PORTCHANNEL', 'VLAN'), [[IPV4_PATTERN], [IPV6_PATTERN]]),
     DPU_VLAN: rule(('VLAN',)),
     STP_VLAN_PORT: rule(('VLAN',), required=1),
     VLAN_MEMBER: rule(('VLAN',), required=1),
     VLAN_INTERFACE: rule(('VLAN',), required=1),
+    VLAN_ND_PREFIX: rule(('VLAN',), required=1),
 }
 
 
@@ -608,11 +612,13 @@ class TestVlanReferences(object):
         config = config_file(STP_VLAN_PORT={'Vlan200|Ethernet0': {}, 'Vlan100|Ethernet0': {}},
                              VLAN_MEMBER={'Vlan200|Ethernet4': {}, 'Vlan100|Ethernet4': {}},
                              VLAN_INTERFACE={'Vlan200': {}, 'Vlan200|10.0.0.1/24': {}, 'Vlan100': {},
-                                             'Vlan100|10.0.1.1/24': {}})
+                                             'Vlan100|10.0.1.1/24': {}},
+                             VLAN_INTERFACE_ND_PREFIX={'Vlan200|fc00:200::/64': {}, 'Vlan100|fc00:100::/64': {}})
         kept, _, _ = split(config, VLAN_RULES)
         assert set(kept['STP_VLAN_PORT']) == {'Vlan100|Ethernet0'}
         assert set(kept['VLAN_MEMBER']) == {'Vlan100|Ethernet4'}
         assert set(kept['VLAN_INTERFACE']) == {'Vlan100', 'Vlan100|10.0.1.1/24'}
+        assert set(kept['VLAN_INTERFACE_ND_PREFIX']) == {'Vlan100|fc00:100::/64'}
 
     def test_rows_under_an_unwritable_row_stay(self):
         config = config_file(BGP_NEIGHBOR={'default|Vlan200': {}},
@@ -651,9 +657,12 @@ class TestVlanReferences(object):
 
     def test_a_dhcp_relay_on_a_missing_vlan_drops(self):
         config = config_file(DHCPV4_RELAY={'Vlan200': {'dhcpv4_servers': ['10.0.0.1']},
-                                           'Vlan100': {'dhcpv4_servers': ['10.0.0.1']}})
+                                           'Vlan100': {'dhcpv4_servers': ['10.0.0.1']}},
+                             DHCP_RELAY={'Vlan200': {'dhcpv6_servers': ['fc02:2000::1']},
+                                         'Vlan100': {'dhcpv6_servers': ['fc02:2000::1']}})
         kept, _, _ = split(config, VLAN_RULES)
         assert set(kept['DHCPV4_RELAY']) == {'Vlan100'}
+        assert set(kept['DHCP_RELAY']) == {'Vlan100'}
 
     def test_a_route_map_neighbor_on_a_missing_vlan_is_deleted(self):
         config = config_file(ROUTE_MAP={'rm|10': {'route_operation': 'permit', 'match_neighbor': ['Vlan200']},

@@ -921,6 +921,7 @@ class TestVlan(object):
             ("BGP_PEER_GROUP", ("default", "pg"), {"local_addr": "Vlan1001"}),
             ("NEIGH", ("Vlan1001", "10.0.0.2"), {"neigh": "00:11:22:33:44:55"}),
             ("ROUTE_MAP", ("rm", "10"), {"route_operation": "permit", "match_neighbor": ["Vlan1001"]}),
+            ("VLAN_INTERFACE_ND_PREFIX", ("Vlan1001", "fc00:100::/64"), {"nd_prefix_no_advertise": "true"}),
             ("DASH_HA_GLOBAL_CONFIG", "global", {"dpu_vlan": "Vlan1001"}),
         ]
         for table, key, entry in references:
@@ -934,6 +935,7 @@ class TestVlan(object):
         assert "Vlan1001 can not be removed. First remove the configuration that references it: " \
             "BGP_NEIGHBOR|default|Vlan1001 neighbor, BGP_PEER_GROUP|default|pg local_addr, " \
             "ROUTE_MAP|rm|10 match_neighbor, NEIGH|Vlan1001|10.0.0.2 port, " \
+            "VLAN_INTERFACE_ND_PREFIX|Vlan1001|fc00:100::/64 name, " \
             "DASH_HA_GLOBAL_CONFIG|global dpu_vlan" in result.output
         assert "Vlan1001" in db.cfgdb.get_keys("VLAN")
 

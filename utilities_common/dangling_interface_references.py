@@ -70,6 +70,8 @@ INTERFACE_REFERENCES = (
     # DHCPV4_RELAY|<name>
     ReferenceSpec('DHCPV4_RELAY', 'name', KEY, 0, ('PORT', 'VLAN'), None),
     ReferenceSpec('DHCPV4_RELAY', 'source_interface', FIELD, None, _LAYER3_SOURCES, None),
+    # DHCP_RELAY|<name>
+    ReferenceSpec('DHCP_RELAY', 'name', KEY, 0, ('VLAN',), None),
     # DHCP_SERVER_IPV4|<name>, then DHCP_SERVER_IPV4_PORT|<name>|<port> under it
     ReferenceSpec('DHCP_SERVER_IPV4', 'name', KEY, 0, ('VLAN', ('MID_PLANE_BRIDGE', 'GLOBAL', 'bridge')), None),
     ReferenceSpec('DHCP_SERVER_IPV4_PORT', 'name', KEY, 0, ('DHCP_SERVER_IPV4',), None),
@@ -85,9 +87,10 @@ INTERFACE_REFERENCES = (
     # STP_VLAN|<name>, STP_VLAN_PORT|<vlan-name>|<ifname>
     ReferenceSpec('STP_VLAN', 'name', KEY, 0, ('VLAN',), None),
     ReferenceSpec('STP_VLAN_PORT', 'vlan-name', KEY, 0, ('VLAN',), None),
-    # VLAN_MEMBER|<name>|<port>, VLAN_INTERFACE|<name>[|<ip-prefix>]
+    # VLAN_MEMBER|<name>|<port>, VLAN_INTERFACE|<name>[|<ip-prefix>], VLAN_INTERFACE_ND_PREFIX|<name>|<ip-prefix>
     ReferenceSpec('VLAN_MEMBER', 'name', KEY, 0, ('VLAN',), None),
     ReferenceSpec('VLAN_INTERFACE', 'name', KEY, 0, ('VLAN',), None),
+    ReferenceSpec('VLAN_INTERFACE_ND_PREFIX', 'name', KEY, 0, ('VLAN',), None),
     # DASH_HA_GLOBAL_CONFIG|global
     ReferenceSpec('DASH_HA_GLOBAL_CONFIG', 'dpu_vlan', FIELD, None, ('VLAN',), None),
 )
