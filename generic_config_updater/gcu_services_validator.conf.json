@@ -78,8 +78,8 @@
             "restart_on_change": [
                 {
                     "fields": [ "bgp_asn", "bgp_router_id", "bgp_adv_lo_prefix_as_128", "default_bgp_status",
-                                "deployment_id", "docker_routing_config_mode", "frr_mgmt_framework_config",
-                                "nexthop_group", "zebra_nexthop", "type", "subtype", "sub_role" ],
+                                "docker_routing_config_mode", "frr_mgmt_framework_config", "nexthop_group",
+                                "zebra_nexthop", "type", "subtype", "sub_role" ],
                     "defaults": { "bgp_adv_lo_prefix_as_128": "false", "default_bgp_status": "up",
                                   "docker_routing_config_mode": "separated", "frr_mgmt_framework_config": "false",
                                   "nexthop_group": "disabled", "zebra_nexthop": "enabled" },

@@ -337,7 +337,7 @@ DEVICE_METADATA_RESTART_FIELDS = [
     ("bgp_router_id", RESTART_BGP, "10.1.0.1"),
     ("bgp_adv_lo_prefix_as_128", RESTART_BGP, "true"),
     ("default_bgp_status", RESTART_BGP, "down"),
-    ("deployment_id", RESTART_BGP + "," + RESTART_DHCP_RELAY, "8"),
+    ("deployment_id", RESTART_DHCP_RELAY, "8"),
     ("docker_routing_config_mode", RESTART_BGP, "unified"),
     ("frr_mgmt_framework_config", RESTART_BGP, "true"),
     ("nexthop_group", RESTART_BGP, "enabled"),
