@@ -198,10 +198,9 @@ _env_holders = 0
 _env_previous = None
 
 
-def _enter_held(lock_file, mode):
-    """Record that this thread holds lock_file and export the marker for child processes."""
+def _export_marker(lock_file, mode):
+    """Name this process as the holder of lock_file in the marker that its child processes inherit."""
     global _env_holders, _env_previous
-    _held.modes[lock_file] = mode
     with _env_mutex:
         if _env_holders == 0:
             _env_previous = os.environ.get(CONFIG_LOCK_ENV)
@@ -209,10 +208,9 @@ def _enter_held(lock_file, mode):
         os.environ[CONFIG_LOCK_ENV] = f"{lock_file}:{mode}:{os.getpid()}"
 
 
-def _exit_held(lock_file):
-    """Undo _enter_held; the marker is restored once the last holder in this process is done."""
+def _restore_marker():
+    """Undo _export_marker; the marker is restored once the last holder in this process is done."""
     global _env_holders
-    del _held.modes[lock_file]
     with _env_mutex:
         _env_holders -= 1
         if _env_holders == 0:
@@ -220,6 +218,18 @@ def _exit_held(lock_file):
                 os.environ.pop(CONFIG_LOCK_ENV, None)
             else:
                 os.environ[CONFIG_LOCK_ENV] = _env_previous
+
+
+def _enter_held(lock_file, mode):
+    """Record that this thread holds lock_file and export the marker for child processes."""
+    _held.modes[lock_file] = mode
+    _export_marker(lock_file, mode)
+
+
+def _exit_held(lock_file):
+    """Undo _enter_held."""
+    del _held.modes[lock_file]
+    _restore_marker()
 
 
 def held_snapshot():
@@ -255,7 +265,9 @@ def _takeover_watch(lock_file, mode, owner):
 
     The ancestor normally waits for its child, so the lock is never free while the child runs. If the
     ancestor is killed, the lock is released, and this watcher takes it within one poll so that another
-    writer does not start in the middle of the child's operation.
+    writer does not start in the middle of the child's operation. From then on this process is the holder:
+    the marker for the commands it starts names it instead of the ancestor that is gone, so that they do not
+    wait for the lock that this process now holds.
     """
     stop = threading.Event()
     exclusive = mode == CONFIG_LOCK_EXCLUSIVE
@@ -271,7 +283,9 @@ def _takeover_watch(lock_file, mode, owner):
                     if exclusive:
                         os.ftruncate(fd, 0)
                         os.pwrite(fd, f"{owner}, pid {os.getpid()}\n".encode(), 0)
+                    _export_marker(lock_file, mode)
                     stop.wait()
+                    _restore_marker()
                     if exclusive:
                         os.ftruncate(fd, 0)
                     return

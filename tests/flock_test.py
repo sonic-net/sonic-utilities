@@ -392,6 +392,35 @@ class TestConfigLock:
                 finally:
                     other.close()
 
+    def test_child_of_a_command_that_took_the_lock_over_does_not_wait_for_it(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            parent = os.getppid()
+            marker = "{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_EXCLUSIVE, parent)
+            child = (
+                "import sys; sys.path.insert(0, %r); from utilities_common import flock;"
+                "flock.CONFIG_LOCK_TIMEOUT = 0;"
+                "f = flock.config_lock(%r, exclusive=True)(lambda: 'ok'); print(f())"
+                % (os.path.dirname(os.path.dirname(os.path.abspath(__file__))), lock.name)
+            )
+            holder = open(lock.name, "r+")
+            assert flock.acquire_flock(holder, 0, shared=False)
+            holder.write("config, pid {}\n".format(parent))
+            holder.flush()
+            with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: marker}):
+                with flock.config_lock_context(True, lock.name, "child"):
+                    # The parent goes away: the watcher takes the lock over and names this process as the holder
+                    holder.close()
+                    taken_over = "{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_EXCLUSIVE, os.getpid())
+                    deadline = time.time() + 5
+                    while os.environ.get(flock.CONFIG_LOCK_ENV) != taken_over and time.time() < deadline:
+                        time.sleep(0.05)
+                    assert os.environ[flock.CONFIG_LOCK_ENV] == taken_over
+                    # A command started now must not wait for the lock that this process holds
+                    result = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=20)
+                assert os.environ[flock.CONFIG_LOCK_ENV] == marker
+            assert result.returncode == 0, result.stderr
+            assert result.stdout.strip() == "ok"
+
     def test_worker_thread_shares_hold(self):
         with tempfile.NamedTemporaryFile() as lock:
             worker = self._decorated(lock.name, True)
