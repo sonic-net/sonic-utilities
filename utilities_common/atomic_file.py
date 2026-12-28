@@ -14,17 +14,38 @@ def _current_umask():
         return 0o022
 
 
+def _matching_standard_fd(st):
+    """Return a standard descriptor referring to st, if any."""
+    for fd in (1, 2, 0):
+        try:
+            fd_st = os.fstat(fd)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (fd_st.st_dev, fd_st.st_ino):
+            return fd
+    return None
+
+
 def atomic_write_json(data, filename):
     """Write data as JSON to filename atomically: a unique temp file in the same
     directory is flushed, fsynced and renamed over the target, so readers never
     see a partial file. An existing file keeps its mode and owner, a new file
     follows the umask.
 
+    Targets that refer to a standard stream are written through that descriptor
+    so shell redirection semantics are preserved.
+
     The destination directory is opened once and every later step goes through
     that descriptor, so replacing the directory path cannot redirect the write.
     """
     try:
-        if not stat.S_ISREG(os.stat(filename).st_mode):
+        st = os.stat(filename)
+        standard_fd = _matching_standard_fd(st)
+        if standard_fd is not None:
+            with os.fdopen(os.dup(standard_fd), 'w') as out_file:
+                json.dump(data, out_file, indent=4)
+            return
+        if not stat.S_ISREG(st.st_mode):
             # Device, FIFO and the like (e.g. /dev/stdout) cannot be replaced by rename
             with open(filename, 'w') as out_file:
                 json.dump(data, out_file, indent=4)
