@@ -1579,11 +1579,14 @@ collect_mellanox_sai_sdk_dump() {
     local container_name=$3
 
     local sai_dump_folder="/tmp/saisdkdump$asic_id"
-    local sai_dump_filename="${sai_dump_folder}/sai_sdk_dump${asic_id}_$(date +"%m_%d_%Y_%I_%M_%p")"
+    # syncd keeps /tmp on a private tmpfs and "docker cp" cannot read from a
+    # tmpfs mount, so stage the dump in the container's writable layer.
+    local container_dump_folder="/root/saisdkdump$asic_id"
+    local sai_dump_filename="${container_dump_folder}/sai_sdk_dump${asic_id}_$(date +"%m_%d_%Y_%I_%M_%p")"
 
     if [[ "$( docker container inspect -f '{{.State.Running}}' $container_name )" == "true" ]]; then
         if [[ x"$(sonic-db-cli -s $namespace APPL_DB EXISTS PORT_TABLE:PortInitDone)" == x"1" ]]; then
-            ${CMD_PREFIX}docker exec $container_name mkdir -p $sai_dump_folder
+            ${CMD_PREFIX}docker exec $container_name mkdir -p $container_dump_folder
             ${CMD_PREFIX}docker exec $container_name saisdkdump -f $sai_dump_filename \
                 -p /run/nv-syncd-shared/sai.profile
 
@@ -1591,13 +1594,13 @@ collect_mellanox_sai_sdk_dump() {
                 echo "Failed to collect saisdkdump."
             fi
 
-            copy_from_docker $container_name $sai_dump_folder $sai_dump_folder
+            copy_from_docker $container_name $container_dump_folder $sai_dump_folder
             for file in `ls $sai_dump_folder`; do
                 save_file ${sai_dump_folder}/${file} sai_sdk_dump true
             done
 
             ${CMD_PREFIX}rm -rf $sai_dump_folder
-            ${CMD_PREFIX}docker exec $container_name rm -rf $sai_dump_folder
+            ${CMD_PREFIX}docker exec $container_name rm -rf $container_dump_folder
         fi
     fi
 }
