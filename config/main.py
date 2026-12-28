@@ -1405,6 +1405,19 @@ def _is_system_starting():
     out, _ = clicommon.run_command(['sudo', 'systemctl', 'is-system-running'], return_cmd=True)
     return out.strip() == "starting"
 
+
+def _check_reload_ready(force, no_service_restart):
+    """Exit unless the system is up and swss has settled; reload is about to stop the services."""
+    if force or no_service_restart:
+        return
+    if _is_system_starting():
+        click.echo("System is not up. Retry later or use -f to avoid system checks")
+        sys.exit(CONFIG_RELOAD_NOT_READY)
+    if not _swss_ready():
+        click.echo("SwSS container is not ready. Retry later or use -f to avoid system checks")
+        sys.exit(CONFIG_RELOAD_NOT_READY)
+
+
 def interface_is_in_vlan(vlan_member_table, interface_name):
     """ Check if an interface is in a vlan """
     for _, intf in vlan_member_table:
@@ -2384,14 +2397,8 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
     """Clear current configuration and import a previous saved config DB dump file.
        <filename> : Names of configuration file(s) to load, separated by comma with no spaces in between
     """
-    if not force and not no_service_restart:
-        if _is_system_starting():
-            click.echo("System is not up. Retry later or use -f to avoid system checks")
-            sys.exit(CONFIG_RELOAD_NOT_READY)
-
-        if not _swss_ready():
-            click.echo("SwSS container is not ready. Retry later or use -f to avoid system checks")
-            sys.exit(CONFIG_RELOAD_NOT_READY)
+    # Checked before the prompt to fail fast, and again under the lock in _reload
+    _check_reload_ready(force, no_service_restart)
 
     if filename is None:
         message = 'Clear current config and reload config in {} format from the default config file(s) ?'.format(file_format)
@@ -2407,6 +2414,9 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
 
 @config_lock(CONFIG_LOCK, exclusive=True, name='reload')
 def _reload(filename, load_sysinfo, no_service_restart, force, file_format, bypass_lock):
+    # A reload that waited for the lock must not stop the services the one before it just started
+    _check_reload_ready(force, no_service_restart)
+
     argv_str = ' '.join(['config', *sys.argv[1:]])
     log.log_notice(f"'reload' executing with command: {argv_str}")
 

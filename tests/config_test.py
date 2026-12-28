@@ -994,6 +994,34 @@ class TestConfigReload(object):
             mock_swsscommon.RestartWaiter.isFastBootInProgress.assert_not_called()
             mock_swsscommon.RestartWaiter.isWarmBootInProgress.assert_not_called()
 
+    @pytest.mark.parametrize("check,passing,message", [
+        ("_is_system_starting", False, "System is not up"),
+        ("_swss_ready", True, "SwSS container is not ready"),
+    ])
+    def test_config_reload_checks_readiness_again_under_the_lock(
+            self, get_cmd_module, setup_single_broadcom_asic, check, passing, message):
+        """A reload that waited for the lock must not stop the services that the reload before it just started."""
+        (config, show) = get_cmd_module
+        held = []
+
+        def fails_once_the_lock_is_taken(*args):
+            held.append(flock.held_snapshot())
+            return passing if len(held) == 1 else not passing
+
+        checks = {
+            "_is_system_starting": mock.Mock(return_value=False),
+            "_swss_ready": mock.Mock(return_value=True),
+        }
+        checks[check] = mock.Mock(side_effect=fails_once_the_lock_is_taken)
+        with mock.patch.multiple(config, **checks), \
+                mock.patch("utilities_common.cli.run_command") as mock_run_command:
+            result = CliRunner().invoke(config.config.commands["reload"], ["-y"])
+
+        assert result.exit_code == config.CONFIG_RELOAD_NOT_READY
+        assert message in result.output
+        assert held == [{}, {config.CONFIG_LOCK: flock.CONFIG_LOCK_EXCLUSIVE}]
+        mock_run_command.assert_not_called()
+
     def test_config_reload_default_config_missing_file(
         self, get_cmd_module, setup_single_broadcom_asic
     ):
