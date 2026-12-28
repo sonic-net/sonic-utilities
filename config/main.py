@@ -2927,6 +2927,7 @@ def generate_sysinfo(cur_config, config_input, ns=None):
     help='test out the command without affecting config state'
 )
 @clicommon.pass_db
+@config_lock(CONFIG_LOCK, exclusive=True, shared_if='dry_run', name='override-config-table')
 def override_config_table(db, input_config_db, dry_run):
     """Override current configDB with input config."""
 
@@ -4436,6 +4437,7 @@ def clear():
     '--dry_run', type=click.STRING,
     help="Dry run, writes config to the given file"
 )
+@config_lock(CONFIG_LOCK, exclusive=True, shared_if='dry_run', name='cbf reload')
 def reload(ctx, dry_run, json_data):
     """Reload CBF configuration"""
     if dry_run == "":
@@ -4536,6 +4538,8 @@ def _get_qos_hwsku_path():
     '--dry_run', type=click.STRING,
     help="Dry run, writes config to the given file"
 )
+# Always exclusive: even a dry run can update the buffer model, and --ports removes entries before it checks dry_run
+@config_lock(CONFIG_LOCK, exclusive=True, name='qos reload')
 def reload(ctx, no_dynamic_buffer, no_delay, dry_run, json_data, ports, verbose):
     status = True
     """Reload QoS configuration"""
@@ -6388,6 +6392,8 @@ def advertised_types(ctx, interface_name, interface_type_list, verbose):
 @click.option('-y', '--yes', is_flag=True, callback=_abort_if_false, expose_value=False, prompt='Do you want to Breakout the port, continue?')
 @click.option('-v', '--verbose', is_flag=True, help="Enable verbose output")
 @click.pass_context
+# The lock covers the extra-tables confirmation too: its answer depends on the state the breakout then rewrites
+@config_lock(CONFIG_LOCK, exclusive=True, name='interface breakout')
 def breakout(ctx, interface_name, mode, verbose, force_remove_dependencies, load_predefined_config):
     """ Set interface breakout mode """
     breakout_cfg_file = device_info.get_path_to_port_config_file()

@@ -456,3 +456,81 @@ class TestConfigLock:
                 assert self._decorated(lock.name, True)(bypass_lock=True) == "ran"
             finally:
                 holder.close()
+
+    def test_bypass_marks_the_command_for_the_commands_it_starts(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            marks = []
+            before = os.environ.get(flock.CONFIG_LOCK_ENV)
+
+            assert self._decorated(lock.name, True, marks)(bypass_lock=True) == "ran"
+
+            assert marks == ["{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_BYPASSED, os.getpid())]
+            assert os.environ.get(flock.CONFIG_LOCK_ENV) == before
+            assert flock.held_snapshot() == {}
+
+    def test_child_of_a_bypassed_command_does_not_wait_for_the_lock(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            child = (
+                "import sys; sys.path.insert(0, %r); from utilities_common import flock;"
+                "flock.CONFIG_LOCK_TIMEOUT = 0;"
+                "f = flock.config_lock(%r, exclusive=True)(lambda: 'ok'); print(f())"
+                % (os.path.dirname(os.path.dirname(os.path.abspath(__file__))), lock.name)
+            )
+
+            def run_child():
+                return subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=20)
+
+            @flock.config_lock(lock.name, exclusive=True)
+            def command(bypass_lock=False):
+                return run_child()
+
+            holder = open(lock.name, "r")
+            try:
+                assert flock.acquire_flock(holder, 0)
+                # Somebody else holds the lock, so the child cannot take it itself
+                assert run_child().returncode == flock.CONFIG_LOCK_BUSY_EXIT
+
+                result = command(bypass_lock=True)
+                assert result.returncode == 0, result.stderr
+                assert result.stdout.strip() == "ok"
+            finally:
+                holder.close()
+
+    def test_bypass_marker_is_live_while_the_exporter_runs(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            bypassed = flock.CONFIG_LOCK_BYPASSED
+            live = "{}:{}:{}".format(lock.name, bypassed, os.getppid())
+            with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: live}):
+                assert flock._held_mode(lock.name) == bypassed
+            # The exporting process is gone
+            dead = "{}:{}:{}".format(lock.name, bypassed, 2 ** 22 + 12345)
+            with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: dead}):
+                assert flock._held_mode(lock.name) is None
+
+    def test_inherited_bypass_lets_an_exclusive_command_run_unwatched(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            marker = "{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_BYPASSED, os.getppid())
+            holder = open(lock.name, "r")
+            try:
+                assert flock.acquire_flock(holder, 0, shared=True)
+                with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: marker}), \
+                        mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0), \
+                        mock.patch.object(flock, "_takeover_watch") as watch:
+                    assert self._decorated(lock.name, True)() == "ran"
+                # There is no lock to take over when the bypassing parent dies
+                watch.assert_not_called()
+            finally:
+                holder.close()
+
+    def test_bypass_inside_a_hold_keeps_the_hold(self):
+        with tempfile.NamedTemporaryFile() as lock:
+            marks = []
+            inner = self._decorated(lock.name, True, marks)
+
+            @flock.config_lock(lock.name, exclusive=True)
+            def outer():
+                inner(bypass_lock=True)
+                return flock.held_snapshot()
+
+            assert outer() == {lock.name: flock.CONFIG_LOCK_EXCLUSIVE}
+            assert marks == ["{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_EXCLUSIVE, os.getpid())]

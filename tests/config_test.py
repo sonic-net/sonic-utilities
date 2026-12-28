@@ -758,11 +758,26 @@ class TestConfigLockModes(object):
         ("apply-patch", ["/tmp/patch.json"]),
         ("replace", ["/tmp/target.json"]),
         ("rollback", ["cp1"]),
+        # These delete tables and then write them back, so a save in between would miss the tables
+        ("override-config-table", ["/tmp/golden.json"]),
+        ("qos reload", []),
+        # A dry run of qos reload can still update the buffer model, and --ports removes entries before it checks it
+        ("qos reload", ["--dry_run", "/tmp/qos.json"]),
+        ("qos reload", ["--ports", "Ethernet0", "--dry_run", "/tmp/qos.json"]),
+        ("cbf reload", []),
+        ("interface breakout", ["Ethernet0", "4x25G", "-y"]),
     ]
     SHARED_COMMANDS = [
         ("save", ["-y"]),
         ("checkpoint", ["cp1"]),
     ]
+
+    @staticmethod
+    def _command(config, name):
+        command = config.config
+        for part in name.split():
+            command = command.commands[part]
+        return command
 
     def _run_while_held(self, get_cmd_module, name, args, held_shared):
         (config, _) = get_cmd_module
@@ -771,10 +786,12 @@ class TestConfigLockModes(object):
             assert flock.acquire_flock(fd, 0, shared=held_shared)
             with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0), \
                     mock.patch("config.main.subprocess.run") as mock_run, \
-                    mock.patch("config.main.GenericUpdater") as mock_updater:
-                result = CliRunner().invoke(config.config.commands[name], args)
+                    mock.patch("config.main.GenericUpdater") as mock_updater, \
+                    mock.patch("utilities_common.cli.run_command") as mock_run_command:
+                result = CliRunner().invoke(self._command(config, name), args)
             mock_run.assert_not_called()
             mock_updater.assert_not_called()
+            mock_run_command.assert_not_called()
             return result
         finally:
             flock.release_flock(fd)
@@ -805,7 +822,31 @@ class TestConfigLockModes(object):
             flock.release_flock(fd)
             fd.close()
 
-    @pytest.mark.parametrize("name,args", [("reload", ["-f"]), ("load", [])])
+    @pytest.mark.parametrize("name,args,body", [
+        ("override-config-table", ["--dry-run", "/tmp/golden.json"], "read_json_file"),
+        ("cbf reload", ["--dry_run", "/tmp/cbf.json"], "_get_qos_hwsku_path"),
+    ])
+    def test_read_only_dry_run_takes_shared_lock(
+            self, get_cmd_module, setup_single_broadcom_asic, name, args, body):
+        """A dry run that only reads the config goes ahead while others read it."""
+        (config, _) = get_cmd_module
+        fd = open(config.CONFIG_LOCK, 'r')
+        try:
+            assert flock.acquire_flock(fd, 0, shared=True)
+            with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0), \
+                    mock.patch.object(config, body, side_effect=click.Abort) as mock_body:
+                result = CliRunner().invoke(self._command(config, name), args)
+            mock_body.assert_called_once()
+            assert "config is busy" not in result.output
+        finally:
+            flock.release_flock(fd)
+            fd.close()
+
+    @pytest.mark.parametrize("name,args", [
+        ("reload", ["-f"]),
+        ("load", []),
+        ("interface breakout", ["Ethernet0", "4x25G"]),
+    ])
     def test_confirmation_is_asked_before_taking_the_lock(
             self, get_cmd_module, setup_single_broadcom_asic, name, args):
         """Declining the prompt must neither wait for nor take the lock."""
@@ -814,7 +855,7 @@ class TestConfigLockModes(object):
         try:
             assert flock.acquire_flock(fd, 0)
             with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
-                result = CliRunner().invoke(config.config.commands[name], args, input="n\n")
+                result = CliRunner().invoke(self._command(config, name), args, input="n\n")
             assert "Aborted" in result.output
             assert "config is busy" not in result.output
         finally:
@@ -1611,6 +1652,29 @@ class TestLoadMinigraph(object):
                 assert mock_run_command.call_count == 17
             finally:
                 flock.release_flock(fd)
+
+    @pytest.mark.parametrize("args,mode", [
+        (["-y"], flock.CONFIG_LOCK_EXCLUSIVE),
+        (["-y", "-b"], flock.CONFIG_LOCK_BYPASSED),
+    ])
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
+                mock.MagicMock(return_value="dummy_path"))
+    def test_load_minigraph_marks_the_lock_for_its_config_commands(
+            self, get_cmd_module, setup_single_broadcom_asic, args, mode):
+        """With or without -b, the config commands that load_minigraph starts must not wait for the lock."""
+        (config, _) = get_cmd_module
+        markers = []
+
+        def run_command(command, *cmd_args, **kwargs):
+            if command[:3] == ['config', 'qos', 'reload']:
+                markers.append(os.environ.get(flock.CONFIG_LOCK_ENV))
+            return mock_run_command_side_effect(command, *cmd_args, **kwargs)
+
+        with mock.patch("utilities_common.cli.run_command", mock.MagicMock(side_effect=run_command)):
+            result = CliRunner().invoke(config.config.commands["load_minigraph"], args)
+
+        assert result.exit_code == 0
+        assert markers == [f"{config.CONFIG_LOCK}:{mode}:{os.getpid()}"]
 
     @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
                 mock.MagicMock(return_value=load_minigraph_platform_path))

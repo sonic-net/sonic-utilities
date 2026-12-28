@@ -100,6 +100,8 @@ CONFIG_LOCK_BUSY_EXIT = os.EX_TEMPFAIL
 CONFIG_LOCK_ENV = "SONIC_CONFIG_LOCK_HELD"
 CONFIG_LOCK_EXCLUSIVE = "exclusive"
 CONFIG_LOCK_SHARED = "shared"
+# Not a hold: the command was told to run without the lock (-b), and so are the config commands it starts
+CONFIG_LOCK_BYPASSED = "bypassed"
 
 # /run is root-only, unlike the world-writable /run/lock
 CONFIG_LOCK_FILE = "/run/sonic-config.lock"
@@ -163,16 +165,19 @@ def _shared_ancestor_alive(lock_file):
 
 
 def _marker_is_live(lock_file, mode, pid):
-    """Check that the exporting process still holds the exclusive lock.
+    """Check that the exporting process still holds the exclusive lock, or still bypasses it.
 
     A marker inherited from a killed parent, or from one that released the lock, must not let a child skip it.
     Only an exclusive hold can be proven: its holder writes its pid into the lock file. A child of a shared
     holder takes the shared lock itself, which cannot deadlock because shared holders do not block each other.
+    A bypass holds nothing, so it is live as long as the process that was told to bypass the lock is.
     """
-    if mode != CONFIG_LOCK_EXCLUSIVE:
+    if mode not in (CONFIG_LOCK_EXCLUSIVE, CONFIG_LOCK_BYPASSED):
         return False
     try:
         os.kill(pid, 0)
+        if mode == CONFIG_LOCK_BYPASSED:
+            return True
         fd = os.open(lock_file, os.O_RDONLY)
     except OSError:
         return False
@@ -308,7 +313,7 @@ def config_lock_context(exclusive=True, lock_file=None, owner=None):
 
     held_mode = _held_mode(lock_file)
     if held_mode:
-        if exclusive and held_mode != CONFIG_LOCK_EXCLUSIVE:
+        if exclusive and held_mode == CONFIG_LOCK_SHARED:
             click.echo(f"Error: {owner} needs the exclusive config lock "
                        f"but the caller only holds it shared", err=True)
             sys.exit(1)
@@ -319,8 +324,11 @@ def config_lock_context(exclusive=True, lock_file=None, owner=None):
         # Record the hold for this thread so nested calls and worker threads reuse it
         _held.modes[lock_file] = held_mode
         try:
-            with _takeover_watch(lock_file, held_mode, owner):
+            if held_mode == CONFIG_LOCK_BYPASSED:
                 yield
+            else:
+                with _takeover_watch(lock_file, held_mode, owner):
+                    yield
         finally:
             del _held.modes[lock_file]
         return
@@ -360,13 +368,31 @@ def config_lock_context(exclusive=True, lock_file=None, owner=None):
         os.close(fd)
 
 
+@contextlib.contextmanager
+def config_lock_bypass(lock_file=None):
+    """Run the block without the config lock, and mark it so that the config commands it starts skip it too.
+
+    Without the mark, a child command would wait for a lock that its parent was told not to take.
+    """
+    lock_file = lock_file or config_lock_path()
+    if _held_mode(lock_file):
+        yield
+        return
+    _enter_held(lock_file, CONFIG_LOCK_BYPASSED)
+    try:
+        yield
+    finally:
+        _exit_held(lock_file)
+
+
 def config_lock(lock_file=None, exclusive=True, shared_if=None, name=None):
     """Decorator to run a config command under the config reader-writer lock.
 
     See config_lock_context. shared_if names a boolean argument of the command
     (such as dry_run) that downgrades the lock to shared when set; it may also be
     a callable that takes the bound arguments and returns True. A command
-    with a true bypass_lock argument runs without the lock.
+    with a true bypass_lock argument runs without the lock, and so do the
+    config commands it starts (see config_lock_bypass).
     """
     def _decorator(func):
         func_signature = inspect.signature(func)
@@ -378,7 +404,8 @@ def config_lock(lock_file=None, exclusive=True, shared_if=None, name=None):
                 func_ba = func_signature.bind(*args, **kwargs)
                 func_ba.apply_defaults()
                 if func_ba.arguments.get("bypass_lock"):
-                    return func(*args, **kwargs)
+                    with config_lock_bypass(lock_file):
+                        return func(*args, **kwargs)
                 if shared_if:
                     shared = shared_if(func_ba.arguments) if callable(shared_if) else func_ba.arguments[shared_if]
                     if shared:
