@@ -220,34 +220,30 @@ def read_statedb_entry(scope, table, key, field):
     return tbl.hget(key, field)[1]
 
 
-def get_breakout_speeds(port):
-    """Speeds (in Mbps, as ints) that ``port`` can take via ANY of its
-    supported breakout modes, derived from platform.json.
+def get_breakout_speeds(port, lanes):
+    """Speeds (in Mbps, as ints) that platform.json's breakout modes give ``port``
+    on ``lanes``, the port's lanes after the patch.
 
-    The GCU validates a PORT ``speed`` change before the patch is applied, so
-    STATE_DB still reflects the port's CURRENT lane width. A parent port at
-    full lane width never advertises a reduced-lane breakout speed in its
-    STATE_DB ``supported_speeds`` (e.g. an 8-lane 800G port lists only
-    400000,800000, never the 2-lane 200000 a 4x200G breakout needs), so
-    validating a breakout purely against STATE_DB rejects every legitimate
-    breakout. platform.json's ``breakout_modes`` is the authoritative source
-    for what speeds a port can actually reach.
+    The GCU validates a PORT ``speed`` before the patch is applied, so STATE_DB
+    ``supported_speeds`` still describes the lanes the port has now: an 8-lane
+    800G port doesn't list the 200000 that a 4x200G breakout needs on 2 lanes.
 
-    Returns an empty set when platform.json (or this port's breakout info) is
-    unavailable, so the caller can fall back to the STATE_DB check on legacy
-    platforms that ship only a port_config.ini.
+    Returns an empty set when platform.json or this port's breakout info is
+    unavailable.
     """
     speeds = set()
     try:
-        platform_json = device_info.get_path_to_port_config_file()
-    except Exception:
+        platform_json = device_info.get_path_to_port_config_file(use_tcp=False)
+    except Exception as e:
+        logger.log_error("breakout speeds of {}: can't locate the port config file: {}".format(port, e))
         return speeds
     if not platform_json or not platform_json.endswith('.json') or not os.path.isfile(platform_json):
         return speeds
     try:
         with open(platform_json) as f:
             interfaces = json.load(f).get('interfaces', {})
-    except Exception:
+    except Exception as e:
+        logger.log_error("breakout speeds of {}: can't read {}: {}".format(port, platform_json, e))
         return speeds
     if port not in interfaces:
         return speeds
@@ -255,25 +251,23 @@ def get_breakout_speeds(port):
     # be on the import path for non-port GCU operations.
     try:
         from portconfig import get_child_ports
-    except Exception:
+    except Exception as e:
+        logger.log_error("breakout speeds of {}: can't import portconfig: {}".format(port, e))
         return speeds
     for mode in interfaces[port].get('breakout_modes', {}):
         try:
-            for child_cfg in get_child_ports(port, mode, platform_json).values():
-                speeds.add(int(child_cfg['speed']))
+            port_cfg = get_child_ports(port, mode, platform_json)[port]
+            if port_cfg['lanes'] == lanes:
+                speeds.add(int(port_cfg['speed']))
         except Exception as e:
-            # platform.json is authored by the platform vendor and should never
-            # contain a mode portconfig can't parse; if one does, surface it
-            # loudly but keep deriving speeds from the remaining modes so a
-            # single bad entry can't reject every legitimate breakout.
+            # One bad vendor entry must not refuse the breakouts of the other modes.
             logger.log_error(
                 "skipping unparseable breakout mode '{}' for port {} in {}: {}"
                 .format(mode, port, platform_json, e))
-            continue
     return speeds
 
 
-def port_config_update_validator(scope, patch_element):
+def port_config_update_validator(scope, patch_element, target_config=None):
 
     def _validate_field(field, port, value):
         if field == "fec":
@@ -295,26 +289,14 @@ def port_config_update_validator(scope, patch_element):
             # For chassis, skip speed validation as desired speed is not in supported_speeds of StateDB.
             if device_info.is_chassis():
                 return True
-            try:
-                target_speed = int(value)
-            except (TypeError, ValueError):
-                return False
-            # Allowed speeds come from two sources, unioned:
-            #  * platform.json breakout modes — the speeds the port can reach
-            #    via a breakout (covers the reduced-lane speeds STATE_DB can't
-            #    yet know about pre-apply), and
-            #  * STATE_DB supported_speeds — the SAI-reported speeds at the
-            #    port's current lane width (and the only source on legacy
-            #    platforms with no platform.json).
-            allowed_speeds = get_breakout_speeds(port)
             supported_speeds_str = read_statedb_entry(scope, "PORT_TABLE", port, "supported_speeds") or ''
             try:
-                allowed_speeds.update(int(s) for s in supported_speeds_str.split(',') if s)
-            except ValueError:
-                return False
-            # With no speed info from either source (e.g. a legacy platform
-            # whose STATE_DB doesn't advertise supported_speeds), don't block.
-            if allowed_speeds and target_speed not in allowed_speeds:
+                supported_speeds = [int(s) for s in supported_speeds_str.split(',') if s]
+                if supported_speeds and int(value) not in supported_speeds:
+                    # STATE_DB describes the current lanes; a breakout in this patch may change them.
+                    lanes = (target_config or {}).get("PORT", {}).get(port, {}).get("lanes")
+                    return int(value) in get_breakout_speeds(port, lanes)
+            except (TypeError, ValueError):
                 return False
             return True
         return False
