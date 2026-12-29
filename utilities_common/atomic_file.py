@@ -1,4 +1,5 @@
 """Atomic file writing."""
+import fcntl
 import json
 import os
 import stat
@@ -22,7 +23,12 @@ def _matching_standard_fd(st):
         except OSError:
             continue
         if (st.st_dev, st.st_ino) == (fd_st.st_dev, fd_st.st_ino):
-            return fd
+            try:
+                access_mode = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+            except OSError:
+                continue
+            if access_mode in (os.O_WRONLY, os.O_RDWR):
+                return fd
     return None
 
 
@@ -32,8 +38,8 @@ def atomic_write_json(data, filename):
     see a partial file. An existing file keeps its mode and owner, a new file
     follows the umask.
 
-    Targets that refer to a standard stream are written through that descriptor
-    so shell redirection semantics are preserved.
+    Targets that refer to a writable standard stream are written through that
+    descriptor so shell redirection semantics are preserved.
 
     The destination directory is opened once and every later step goes through
     that descriptor, so replacing the directory path cannot redirect the write.
