@@ -4,8 +4,10 @@ import json
 import jsonpointer
 import subprocess
 from sonic_py_common import device_info
-from .gu_common import GenericConfigUpdaterError
+from .gu_common import GenericConfigUpdaterError, genericUpdaterLogging
 from swsscommon import swsscommon
+
+logger = genericUpdaterLogging.get_logger(title="Field Operation Validator")
 
 # Default FEC modes when STATE_DB does not advertise supported_fecs for a port.
 # Kept local to avoid pulling utilities_common into the GCU wheel.
@@ -218,7 +220,54 @@ def read_statedb_entry(scope, table, key, field):
     return tbl.hget(key, field)[1]
 
 
-def port_config_update_validator(scope, patch_element):
+def get_breakout_speeds(port, lanes):
+    """Speeds (in Mbps, as ints) that platform.json's breakout modes give ``port``
+    on ``lanes``, the port's lanes after the patch.
+
+    The GCU validates a PORT ``speed`` before the patch is applied, so STATE_DB
+    ``supported_speeds`` still describes the lanes the port has now: an 8-lane
+    800G port doesn't list the 200000 that a 4x200G breakout needs on 2 lanes.
+
+    Returns an empty set when platform.json or this port's breakout info is
+    unavailable.
+    """
+    speeds = set()
+    try:
+        platform_json = device_info.get_path_to_port_config_file(use_tcp=False)
+    except Exception as e:
+        logger.log_error("breakout speeds of {}: can't locate the port config file: {}".format(port, e))
+        return speeds
+    if not platform_json or not platform_json.endswith('.json') or not os.path.isfile(platform_json):
+        return speeds
+    try:
+        with open(platform_json) as f:
+            interfaces = json.load(f).get('interfaces', {})
+    except Exception as e:
+        logger.log_error("breakout speeds of {}: can't read {}: {}".format(port, platform_json, e))
+        return speeds
+    if port not in interfaces:
+        return speeds
+    # Imported lazily: portconfig pulls in sonic-config-engine, which need not
+    # be on the import path for non-port GCU operations.
+    try:
+        from portconfig import get_child_ports
+    except Exception as e:
+        logger.log_error("breakout speeds of {}: can't import portconfig: {}".format(port, e))
+        return speeds
+    for mode in interfaces[port].get('breakout_modes', {}):
+        try:
+            port_cfg = get_child_ports(port, mode, platform_json)[port]
+            if port_cfg['lanes'] == lanes:
+                speeds.add(int(port_cfg['speed']))
+        except Exception as e:
+            # One bad vendor entry must not refuse the breakouts of the other modes.
+            logger.log_error(
+                "skipping unparseable breakout mode '{}' for port {} in {}: {}"
+                .format(mode, port, platform_json, e))
+    return speeds
+
+
+def port_config_update_validator(scope, patch_element, target_config=None):
 
     def _validate_field(field, port, value):
         if field == "fec":
@@ -244,8 +293,10 @@ def port_config_update_validator(scope, patch_element):
             try:
                 supported_speeds = [int(s) for s in supported_speeds_str.split(',') if s]
                 if supported_speeds and int(value) not in supported_speeds:
-                    return False
-            except ValueError:
+                    # STATE_DB describes the current lanes; a breakout in this patch may change them.
+                    lanes = (target_config or {}).get("PORT", {}).get(port, {}).get("lanes")
+                    return int(value) in get_breakout_speeds(port, lanes)
+            except (TypeError, ValueError):
                 return False
             return True
         return False

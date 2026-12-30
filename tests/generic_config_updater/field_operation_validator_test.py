@@ -1,3 +1,7 @@
+import copy
+import json
+import sys
+
 import pytest
 import mock
 import unittest
@@ -864,6 +868,113 @@ class TestValidateFieldOperation:
         target_config = {"SCHEDULER": {"scheduler.0": {"weight": "20", "type": "DWRR"}}}
         config_wrapper = gu_common.ConfigWrapper()
         config_wrapper.validate_field_operation(old_config, target_config)
+
+
+class TestGetBreakoutSpeeds:
+    """get_breakout_speeds() gives the speeds platform.json's breakout modes have
+    for a port's post-patch lanes, using the real portconfig parser."""
+
+    PORT = "Ethernet72"
+    LANES = "65,66,67,68,69,70,71,72"
+    INTERFACES = {
+        PORT: {
+            "index": "10,10,10,10,10,10,10,10",
+            "lanes": LANES,
+            "breakout_modes": {
+                "1x800G": ["Eth10"],
+                "2x400G": ["Eth10/1", "Eth10/2"],
+                "4x200G": ["Eth10/1", "Eth10/2", "Eth10/3", "Eth10/4"],
+            },
+        }
+    }
+
+    @pytest.fixture
+    def platform_json(self, tmp_path):
+        path = tmp_path / "platform.json"
+        path.write_text(json.dumps({"interfaces": self.INTERFACES}))
+        with patch.object(fov.device_info, "get_path_to_port_config_file", return_value=str(path)):
+            yield path
+
+    @pytest.mark.parametrize("lanes,expected", [
+        (LANES, {800000}),
+        ("65,66,67,68", {400000}),
+        ("65,66", {200000}),
+        ("65", set()),
+        (None, set()),
+    ])
+    def test_speeds_follow_the_lanes(self, platform_json, lanes, expected):
+        assert fov.get_breakout_speeds(self.PORT, lanes) == expected
+        fov.device_info.get_path_to_port_config_file.assert_called_once_with(use_tcp=False)
+
+    def test_unparseable_mode_is_logged_and_skipped(self, platform_json):
+        interfaces = copy.deepcopy(self.INTERFACES)
+        interfaces[self.PORT]["breakout_modes"]["bogus"] = ["Eth10"]
+        platform_json.write_text(json.dumps({"interfaces": interfaces}))
+        with patch.object(fov, "logger") as mock_logger:
+            assert fov.get_breakout_speeds(self.PORT, "65,66") == {200000}
+        mock_logger.log_error.assert_called_once()
+        assert "bogus" in mock_logger.log_error.call_args[0][0]
+
+    def test_port_config_path_lookup_fails(self):
+        with patch.object(fov.device_info, "get_path_to_port_config_file", side_effect=Exception("no platform")), \
+                patch.object(fov, "logger") as mock_logger:
+            assert fov.get_breakout_speeds(self.PORT, self.LANES) == set()
+        mock_logger.log_error.assert_called_once()
+
+    @pytest.mark.parametrize("path", [None, "", "/usr/share/sonic/device/x/port_config.ini", "/missing/platform.json"])
+    def test_no_platform_json(self, path):
+        with patch.object(fov.device_info, "get_path_to_port_config_file", return_value=path):
+            assert fov.get_breakout_speeds(self.PORT, self.LANES) == set()
+
+    def test_platform_json_unreadable(self, platform_json):
+        platform_json.write_text("{not valid json")
+        with patch.object(fov, "logger") as mock_logger:
+            assert fov.get_breakout_speeds(self.PORT, self.LANES) == set()
+        mock_logger.log_error.assert_called_once()
+
+    def test_port_not_in_platform_json(self, platform_json):
+        assert fov.get_breakout_speeds("Ethernet0", self.LANES) == set()
+
+    def test_portconfig_unavailable(self, platform_json):
+        # A None entry in sys.modules makes the import raise ImportError.
+        with patch.dict(sys.modules, {"portconfig": None}), patch.object(fov, "logger") as mock_logger:
+            assert fov.get_breakout_speeds(self.PORT, self.LANES) == set()
+        mock_logger.log_error.assert_called_once()
+
+    @pytest.mark.parametrize("lanes,speed,state_db,allowed", [
+        ("65,66", "200000", "400000,800000", True),   # 4x200G breakout
+        (LANES, "200000", "400000,800000", False),    # speed only: 8 lanes can't run 200G
+        (LANES, "400000", "400000,800000", True),     # STATE_DB lists it
+        ("65,66", "333000", "400000,800000", False),
+        (LANES, "100000", "", True),                  # STATE_DB advertises nothing: not checked
+    ])
+    def test_validate_field_operation(self, platform_json, lanes, speed, state_db, allowed):
+        old_config = {"PORT": {self.PORT: {"lanes": self.LANES, "speed": "800000"}}}
+        target_config = {"PORT": {self.PORT: {"lanes": lanes, "speed": speed}}}
+        with patch.object(fov.device_info, "is_chassis", return_value=False), \
+                patch.object(fov, "read_statedb_entry", return_value=state_db):
+            config_wrapper = gu_common.ConfigWrapper()
+            if allowed:
+                config_wrapper.validate_field_operation(old_config, target_config)
+            else:
+                with pytest.raises(gu_common.IllegalPatchOperationError):
+                    config_wrapper.validate_field_operation(old_config, target_config)
+
+    @pytest.mark.parametrize("speed", ["fast", None])
+    def test_validator_rejects_non_integer_speed(self, speed):
+        patch_element = {"path": "/PORT/Ethernet72/speed", "op": "replace", "value": speed}
+        with patch.object(fov.device_info, "is_chassis", return_value=False), \
+                patch.object(fov, "read_statedb_entry", return_value="200000"):
+            assert fov.port_config_update_validator("localhost", patch_element) is False
+
+    def test_validator_rejects_malformed_state_db_speeds(self):
+        # A non-integer entry in STATE_DB supported_speeds is treated as an
+        # invalid state and rejects the change rather than guessing.
+        patch_element = {"path": "/PORT/Ethernet72/speed", "op": "replace", "value": "200000"}
+        with patch.object(fov.device_info, "is_chassis", return_value=False), \
+                patch.object(fov, "read_statedb_entry", return_value="400000,garbage"):
+            assert fov.port_config_update_validator("localhost", patch_element) is False
+
 
 class TestGetAsicName(unittest.TestCase):
 
