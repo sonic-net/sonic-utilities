@@ -15388,7 +15388,7 @@ This command displays <vlan_name> configuration.
 - `show vxlan [ -n <namespace> ] remotemac <remote_vtep_ip|all> [count]`
 - `show vxlan [ -n <namespace> ] counters [<tunnel>] [-p <period>] [--verbose]`
 
-For `show vxlan counters <tunnel>` without `-n` on a multi-ASIC platform, the CLI searches all namespaces and only runs `tunnelstat` in namespaces where that tunnel is configured.
+For `show vxlan counters <tunnel>` without `-n` on a multi-ASIC platform, the CLI searches all namespaces and only runs `tunnelstat` in namespaces where that tunnel is configured in `VXLAN_TUNNEL` or is in `COUNTERS_TUNNEL_NAME_MAP` (for example the EVPN tunnels `EVPN_<remote_vtep_ip>`).
 
 #### VxLAN config commands
 
