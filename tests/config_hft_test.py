@@ -8,6 +8,7 @@ from click.testing import CliRunner
 from unittest.mock import Mock, patch
 
 import config.hft as config_hft
+from utilities_common import hft
 
 
 class MockStateDb:
@@ -26,6 +27,13 @@ class MockStateDb:
 class TestConfigHftCli:
     def setup_method(self):
         self.runner = CliRunner()
+
+    def test_registration_can_read_db_only_platform_without_waiting_for_init(self):
+        with patch.object(hft, 'ConfigDBConnector') as connector, \
+                patch.object(hft.device_info, 'get_platform', side_effect=[None, 'x86_64-kvm_x86_64-r0']) as platform:
+            assert hft.is_supported_platform(wait_for_init=False)
+        connector.return_value.connect.assert_called_once_with(False)
+        platform.assert_called_with(config_db=connector.return_value)
 
     def test_add_profile_invokes_process_payload(self):
         with patch('config.hft._get_state_db', return_value=MockStateDb()), \
