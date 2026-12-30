@@ -139,7 +139,7 @@ def get_cmd_output(cmd):
     return proc.communicate()[0], proc.returncode
 
 def get_config_json_by_namespace(namespace):
-    cmd = ['sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []), '--print-data']
+    cmd = ['sonic-cfggen-lite-rs', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []), '--print-data']
     if namespace is not None and namespace != multi_asic.DEFAULT_NAMESPACE:
         cmd += ['-n', namespace]
 
@@ -500,7 +500,7 @@ def is_mgmt_vrf_enabled(ctx):
     """Check if management VRF is enabled"""
     if ctx.invoked_subcommand is None:
         cmd = [
-            'sonic-cfggen', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []),
+            'sonic-cfggen-lite-rs', '-d', *(['--redis-unix-socket'] if cli_uses_unix_socket() else []),
             '--var-json', 'MGMT_VRF_CONFIG',
         ]
 
