@@ -6716,6 +6716,13 @@ def add_evpn_es(ctx, interface_name, esi_type):
 
     check_if_same_manual_esi_exists(ctx, esi_args, es_data)
 
+    # With YANG validation, the ifname leafref in sonic-evpn.yang rejects the CONFIG_DB write
+    # for a missing interface, which happens only after FRR is configured below.
+    if device_info.is_yang_config_validation_enabled(config_db) and \
+            interface_name not in config_db.get_keys('PORT') and \
+            not is_portchannel_present_in_db(config_db, interface_name):
+        ctx.fail(f"Interface '{interface_name}' does not exist in PORT or PORTCHANNEL")
+
     try:
         # Update frr first to ensure FRR config succeeds before modifying CONFIG_DB
         port_id = port_id_from_if_name(interface_name)

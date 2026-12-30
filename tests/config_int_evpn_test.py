@@ -282,6 +282,35 @@ class TestEVPNEthernetSegmentConfig():
         )
         assert "PortChannel01" in db['config_db'].get_table(EVPN_ES_TABLE)
 
+    # With YANG validation the ifname leafref rejects a missing interface; it
+    # must be refused before FRR is configured.
+    @mock.patch('config.validated_config_db_connector.GenericUpdater')
+    @mock.patch('config.main.device_info.is_yang_config_validation_enabled', mock.Mock(return_value=True))
+    def test_add_es_missing_interface_yang_rejected_before_frr(self, mock_gu, cli_db_connection):
+        runner, db = cli_db_connection
+
+        configure_esi_w_failure(runner, db, ["PortChannel99", "auto-system-mac"],
+                                "Interface 'PortChannel99' does not exist in PORT or PORTCHANNEL")
+        config.run_vtysh_command.assert_not_called()
+        mock_gu.assert_not_called()
+
+    @pytest.mark.parametrize('interface_name', ['PortChannel0001', 'Ethernet0'])
+    @mock.patch('config.validated_config_db_connector.GenericUpdater')
+    @mock.patch('config.main.device_info.is_yang_config_validation_enabled', mock.Mock(return_value=True))
+    def test_add_es_existing_interface_yang(self, mock_gu, cli_db_connection, interface_name):
+        runner, db = cli_db_connection
+
+        result = runner.invoke(
+            config.config.commands["interface"].commands['evpn-esi'].commands["add"],
+            [interface_name, "auto-system-mac"],
+            obj=db)
+
+        assert result.exit_code == 0, (
+            f"Got exit code {result.exit_code} - {result.output}, expected 0"
+        )
+        config.run_vtysh_command.assert_called_once()
+        mock_gu.return_value.apply_patch.assert_called_once()
+
 
 def configure_df_pref(runner, db, interface_name, df_pref_value, df_pref_expected_valid):
     evpn_es_table = db['config_db'].get_table(EVPN_ES_TABLE)
