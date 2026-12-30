@@ -1,5 +1,5 @@
 load("//bazel:wheel_install_contract.bzl", "utilities_wheel")
-load("//bazel:packaging.bzl", "SCRIPTS", "ENTRY_POINTS", "REQUIRES", "EXTRA_REQUIRES", "CLASSIFIERS")
+load("//bazel:packaging.bzl", "SCRIPTS", "ENTRY_POINTS", "EXTRA_REQUIRES", "CLASSIFIERS")
 package(default_visibility = ["//visibility:public"])
 utilities_wheel(
     name = "sonic_utilities_wheel",
@@ -12,7 +12,7 @@ utilities_wheel(
     deps = ["//:runtime_wheel_payload"],
     data_files = {"//:" + s: "scripts/" + s.split("/")[-1] for s in SCRIPTS} | {"//:ssd-dump/vtFA_RTK_5766_v2": "data/bin/vtFA_RTK_5766_v2"},
     entry_points = ENTRY_POINTS,
-    requires = REQUIRES,
+    requires_file = "//:install-requirements.txt",
     extra_requires = EXTRA_REQUIRES,
     summary = "Command-line utilities for SONiC",
     author = "SONiC Team",

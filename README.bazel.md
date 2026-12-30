@@ -14,11 +14,12 @@ ELF, and regenerates RECORD. Shell/awk shebangs and script bodies are unchanged.
 The maintained rule supports only a uniform `regular_file_mode`; native `0644`
 is the base, with these explicit `0755` exceptions.
 The setup-time dependency-presence checks become unchanged Requires-Dist
-constraints. `wheel_contract_test` independently parses setup.py and compares
-repository-derived payload inventory and bytes (apart from those declared
-shebang transforms), ZIP modes, metadata, scripts, entry points,
-plugin packages, extra requirements and RECORD hashes. Existing source includes
-`tests` in its published packages: this migration preserves that unusual choice.
+constraints. `wheel_contract_test` independently parses setup.py and
+`install-requirements.txt`, and compares repository-derived payload inventory
+and bytes (apart from those declared shebang transforms), ZIP modes, metadata,
+scripts, entry points, plugin packages, extra requirements and RECORD hashes.
+Existing source includes `tests` in its published packages: this migration
+preserves that unusual choice.
 It does not silently remove test data or expand to undeclared subpackages.
 The contract's source runfiles enumerate the repository independently of the
 producer's PACKAGES/PACKAGE_DATA globs.
@@ -61,10 +62,10 @@ The small test lock is NOT a complete image runtime lock. Image integration
 must supply **all** unchanged `Requires-Dist` entries plus native SONiC bindings.
 Two observed conflicts must be resolved at the image-owner level, not hidden:
 
-* setup.py requires `click>=8.0,<8.2`; shared infrastructure's uv lock selects
-  Click 8.4.2 (incompatible). The bounded test pins 8.1.8 instead.
-* setup.py requires `toposort==1.6`; the existing config-engine image lock selects
-  toposort 1.10 (incompatible). This wheel retains 1.6 metadata.
+* install-requirements.txt requires `click>=8.0,<8.2`; shared infrastructure's
+  uv lock selects Click 8.4.2 (incompatible). The bounded test pins 8.1.8 instead.
+* install-requirements.txt requires `toposort==1.6`; the existing config-engine
+  image lock selects toposort 1.10 (incompatible). This wheel retains 1.6 metadata.
 
 The four project dependencies are sonic-config-engine, sonic-platform-common,
 sonic-py-common and sonic-yang-mgmt. Native swsscommon is an additional imported

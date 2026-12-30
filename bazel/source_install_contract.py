@@ -87,15 +87,13 @@ class SourceInstallation(unittest.TestCase):
             ('Keywords', 'keywords'),
         ]:
             self.assertEqual(metadata[field], ast.literal_eval(KW[key]), field)
-        sonic = next(
-            ast.literal_eval(n.value)
-            for n in SOURCE.body
-            if isinstance(n, ast.Assign)
-            and any(getattr(t, 'id', '') == 'sonic_dependencies' for t in n.targets)
-        )
-        requirements = ast.literal_eval(KW['install_requires'].left) + sonic
+        lines = [
+            line.partition('#')[0].strip()
+            for line in (ROOT / 'install-requirements.txt').read_text().splitlines()
+        ]
         self.assertCountEqual(
-            [v for v in metadata.get_all('Requires-Dist') if 'extra ==' not in v], requirements
+            [v for v in metadata.get_all('Requires-Dist') if 'extra ==' not in v],
+            [line for line in lines if line],
         )
         for extra, requirements in ast.literal_eval(KW['extras_require']).items():
             for requirement in requirements:

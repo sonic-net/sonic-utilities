@@ -6,6 +6,7 @@
 #
 # https://stackoverflow.com/questions/18787036/difference-between-entry-points-console-scripts-and-scripts-in-setup-py
 from __future__ import print_function
+import os
 import sys
 import fastentrypoints
 
@@ -13,13 +14,13 @@ from setuptools import setup
 import pkg_resources
 from packaging import version
 
+# Runtime dependencies, one per line; BUILD.bazel reads the same file
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'install-requirements.txt')) as f:
+    lines = [line.partition('#')[0].strip() for line in f]
+dependencies = [line for line in lines if line]
+
 # sonic_dependencies, version requirement only supports '>='
-sonic_dependencies = [
-    'sonic-config-engine',
-    'sonic-platform-common',
-    'sonic-py-common',
-    'sonic-yang-mgmt',
-]
+sonic_dependencies = [d for d in dependencies if d.startswith('sonic-')]
 
 for package in sonic_dependencies:
     try:
@@ -251,43 +252,7 @@ setup(
             'sonic-cli-gen = sonic_cli_gen.main:cli',
         ]
     },
-    install_requires=[
-        'bcrypt>=3.2.2',
-        'click>=8.0, <8.2',  # Click 8.3 has some bug with mutual exclusions,
-                             # and 8.2 changes the exit code from 0 to 2 when
-                             # no args are provided
-        'cryptography>=3.3.2',
-        'urllib3>=2',
-        'click-log>=0.3.2',
-        'docker>=4.4.4',
-        'docker-image-py>=0.1.10',
-        'filelock>=3.0.12',
-        'enlighten>=1.8.0',
-        'ijson>=3.2.3',
-        'ipaddress>=1.0.23',
-        'protobuf',
-        'jinja2>=2.11.3',
-        'jsondiff>=1.2.0',
-        'jsonpatch>=1.32.0',
-        'jsonpointer>=1.9',
-        'm2crypto>=0.31.0',
-        'natsort>=8.0',
-        'netaddr>=0.8.0',
-        'netifaces>=0.10.7',
-        'paramiko>=3.0',
-        'pexpect>=4.8.0',
-        'semantic-version>=2.8.5',
-        'prettyprinter>=0.18.0',
-        'pyroute2>=0.7.7',
-        'requests>=2.25.0',
-        'tabulate==0.9.0',
-        'toposort==1.6',
-        'www-authenticate==0.9.2',
-        'xmltodict==0.12.0',
-        'lazy-object-proxy',
-        'six>=1.16.0',
-        'scp==0.14.5',
-    ] + sonic_dependencies,
+    install_requires=dependencies,
     setup_requires= [
         'pytest-runner',
         'wheel'

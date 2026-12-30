@@ -25,17 +25,17 @@ call = next(
     if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == 'setup'
 )
 kw = {k.arg: k.value for k in call.keywords}
-sonic = next(
-    ast.literal_eval(n.value)
-    for n in source.body
-    if isinstance(n, ast.Assign)
-    and any(isinstance(x, ast.Name) and x.id == 'sonic_dependencies' for x in n.targets)
-)
 contract = {
     k: ast.literal_eval(kw[k]) for k in ['packages', 'package_data', 'scripts', 'data_files', 'entry_points']
 }
-contract['requires'] = ast.literal_eval(kw['install_requires'].left) + sonic
 contract['extra_requires'] = ast.literal_eval(kw['extras_require'])
+lines = [line.partition('#')[0].strip() for line in (root / 'install-requirements.txt').read_text().splitlines()]
+requires = [line for line in lines if line]
+
+
+def canonical(requirement):
+    name, specifiers = re.fullmatch(r'([\w.-]+)(.*)', requirement).groups()
+    return name + ','.join(sorted(s.strip() for s in specifiers.split(',')))
 
 
 class WheelContract(unittest.TestCase):
@@ -98,7 +98,7 @@ class WheelContract(unittest.TestCase):
             self.assertEqual(z.read(di + 'licenses/LICENSE'), (root / 'LICENSE').read_bytes())
             actual = metadata.get_all('Requires-Dist')
             ordinary = [x for x in actual if 'extra ==' not in x]
-            self.assertCountEqual(contract['requires'], ordinary)
+            self.assertCountEqual(map(canonical, requires), map(canonical, ordinary))
             for extra, reqs in contract['extra_requires'].items():
                 for req in reqs:
                     self.assertIn(f"{req}; extra == '{extra}'", actual)
