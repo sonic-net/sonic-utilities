@@ -19,6 +19,8 @@ How:
     5) Rule out local interfaces & default routes
     6) Confirm outstanding diffs against fresh snapshots after two seconds.
        Report only the same prefix/category in both comparisons.
+    7) Report routes still held from BGP neighbors that are down
+       (stuck_BGP_routes), e.g. when FRR skipped them while clearing the peer.
 
 To verify:
     Run this tool in SONiC switch and watch the result. In case of failure
@@ -84,6 +86,11 @@ PRINT_MSG_TRUNCATION_SUFFIX = " ... (truncated)"
 
 FRR_CHECK_RETRIES = 3
 FRR_WAIT_TIME = 15
+
+# Address families checked for routes held from down BGP neighbors
+BGP_AFIS = ("ipv4", "ipv6")
+BGP_AF_KEYS = {"ipv4": "ipv4Unicast", "ipv6": "ipv6Unicast"}
+BGP_SHOW_TIMEOUT_SECS = 30
 
 # How long to wait for vtysh to exit once we have closed the read end
 VTYSH_EXIT_TIMEOUT_SECONDS = 10
@@ -1030,6 +1037,80 @@ def get_route_db_mismatches(namespace):
     return results, adds, deletes, rt_appl
 
 
+def get_bgp_json(namespace, command):
+    """Run a read-only vtysh command and return its JSON output."""
+    asic_id = []
+    if namespace != multi_asic.DEFAULT_NAMESPACE:
+        asic_id = ['-n', str(multi_asic.get_asic_id_from_name(namespace))]
+    output = subprocess.check_output(["sudo", "vtysh"] + asic_id + ["-c", command],
+                                     text=True, timeout=BGP_SHOW_TIMEOUT_SECS)
+    return json.loads(output)
+
+
+def is_down_bgp_peer(peer_info):
+    """
+    True if the peer is down and FRR has finished clearing it.
+    Peers still clearing, being deleted, or kept by graceful restart
+    (NSF passive) legitimately hold routes and are skipped.
+    """
+    state = peer_info.get("state")
+    return (isinstance(state, str)
+            and state not in ("Established", "Clearing", "Deleted")
+            and peer_info.get("peerState") != "NSF passive")
+
+
+def get_retained_prefixes(peer_routes):
+    """
+    Return prefixes that still have an ordinary path from the peer.
+    Paths marked stale (graceful restart), history (dampening) or
+    removed (deletion in progress) are expected and ignored.
+    """
+    routes = peer_routes.get("routes")
+    if not isinstance(routes, dict):
+        # e.g. {"warning": "No such neighbor ..."}; report it, don't treat it as "no routes"
+        raise ValueError("unexpected peer route JSON: {}".format(peer_routes))
+    retained = []
+    for prefix, paths in routes.items():
+        if not isinstance(paths, list) or not all(isinstance(path, dict) for path in paths):
+            continue
+        if any(not any(path.get(flag) for flag in ("stale", "history", "removed")) for path in paths):
+            retained.append(prefix)
+    return retained
+
+
+def check_stuck_bgp_routes(namespace):
+    """
+    Find routes still held from BGP neighbors that are down.
+    Only down peers that still report received prefixes (pfxRcd) are
+    queried for their routes, so a healthy device costs one summary per AFI.
+    """
+    stuck = []
+    try:
+        for afi in BGP_AFIS:
+            summary = get_bgp_json(namespace, "show bgp {} unicast summary json".format(afi))
+            peers = summary.get(BGP_AF_KEYS[afi], summary).get("peers", {})
+            for peer, info in sorted(peers.items()):
+                if not is_down_bgp_peer(info) or not info.get("pfxRcd"):
+                    continue
+                peer_routes = get_bgp_json(
+                    namespace, "show bgp {} unicast neighbors {} routes json".format(afi, peer))
+                for prefix in get_retained_prefixes(peer_routes):
+                    stuck.append({"prefix": prefix, "peer": peer, "afi": afi, "state": info["state"]})
+    except (subprocess.SubprocessError, OSError, ValueError, AttributeError) as e:
+        # A failed read must not be reported as stuck routes
+        print_message(syslog.LOG_WARNING,
+                      "Failed to check BGP routes from down neighbors in namespace {}: {}".format(namespace, e))
+        return []
+
+    if stuck:
+        # Syslog only: monit alerts carry the first 512 bytes of stdout, which
+        # must stay "Route mismatch counts: ..." for the alert matchers.
+        print_message(syslog.LOG_ERR,
+                      "BGP routes held from down neighbors in namespace {}: {}".format(namespace, stuck),
+                      write_to_stdout=False)
+    return stuck
+
+
 def check_routes_for_namespace(namespace):
     """Confirm database mismatches without repeating FRR actions."""
     rt_frr_miss, rt_frr_failed = check_frr_pending_routes(namespace)
@@ -1058,6 +1139,10 @@ def check_routes_for_namespace(namespace):
 
     if rt_frr_failed:
         results["failed_FRR_routes"] = rt_frr_failed
+
+    rt_bgp_stuck = check_stuck_bgp_routes(namespace)
+    if rt_bgp_stuck:
+        results["stuck_BGP_routes"] = rt_bgp_stuck
 
     if results:
         if rt_frr_miss and not has_route_mismatch:
