@@ -166,14 +166,8 @@ def disable_stp_on_vlan(db, vlan_interface):
 @vlan.command('del')
 @click.argument('vid', metavar='<vid>', required=True)
 @click.option('-m', '--multiple', is_flag=True, help="Add Multiple Vlan(s) in Range or in Comma separated list")
-# This option no longer does anything. vlan del used to silently delete the VLAN's DHCP_RELAY (DHCPv6 relay)
-# entry and restart dhcp_relay, and this option made it refuse instead. Now vlan del always refuses, consistent
-# with DHCPV4_RELAY, so the option makes no difference. Kept so scripts that pass it still work.
-@click.option('--no_restart_dhcp_relay', is_flag=True, type=click.BOOL, required=False, default=False,
-              help="No effect, kept for compatibility. VLAN deletion fails while the VLAN has DHCP relay "
-                   "configuration")
 @click.pass_context
-def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
+def del_vlan(ctx, vid, multiple):
     """Delete VLAN"""
 
     db = get_db_with_namespace(ctx)

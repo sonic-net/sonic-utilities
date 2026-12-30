@@ -1758,42 +1758,6 @@ class TestVlan(object):
             assert "Restarting DHCP relay service..." not in result.output
             assert "Restart service dhcp_relay failed with error" not in result.output
 
-    def test_config_add_del_vlan_with_not_restart_dhcp_relay_ipv6(self):
-        runner = CliRunner()
-        db = Db()
-
-        # add vlan 1001
-        result = runner.invoke(config.config.commands["vlan"].commands["add"], ["1001"], obj=db)
-        print(result.exit_code)
-        print(result.output)
-        assert result.exit_code == 0
-
-        db.cfgdb.set_entry("DHCP_RELAY", "Vlan1001", {"dhcpv6_servers": ["fc02:2000::5"]})
-
-        # del vlan 1001
-        with mock.patch("utilities_common.dhcp_relay_util.handle_restart_dhcp_relay_service") \
-             as mock_restart_dhcp_relay_service:
-            result = runner.invoke(config.config.commands["vlan"].commands["del"], ["1001", "--no_restart_dhcp_relay"],
-                                   obj=db)
-            print(result.exit_code)
-            print(result.output)
-
-            assert result.exit_code != 0
-            assert mock_restart_dhcp_relay_service.call_count == 0
-            assert "Vlan1001 cannot be removed as it is being used in DHCP_RELAY table" in result.output
-
-        db.cfgdb.set_entry("DHCP_RELAY", "Vlan1001", None)
-        # del vlan 1001
-        with mock.patch("utilities_common.dhcp_relay_util.handle_restart_dhcp_relay_service") \
-             as mock_restart_dhcp_relay_service:
-            result = runner.invoke(config.config.commands["vlan"].commands["del"], ["1001", "--no_restart_dhcp_relay"],
-                                   obj=db)
-            print(result.exit_code)
-            print(result.output)
-
-            assert result.exit_code == 0
-            assert mock_restart_dhcp_relay_service.call_count == 0
-
     @pytest.mark.parametrize("ip_version", ["ipv6"])
     def test_config_add_exist_vlan_dhcp_relay(self, ip_version):
         runner = CliRunner()
