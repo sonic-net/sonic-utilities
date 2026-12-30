@@ -48,7 +48,7 @@ from utilities_common.general import load_db_config, load_module_from_source
 from .validated_config_db_connector import ValidatedConfigDBConnector
 import utilities_common.multi_asic as multi_asic_util
 from utilities_common.atomic_file import atomic_write_json as _atomic_write_json
-from utilities_common.flock import try_lock, config_lock, config_lock_path
+from utilities_common.flock import try_lock, config_lock, config_lock_path, waited_for_lock
 from utilities_common import hft as hft_common
 from utilities_common import port_mirror
 from utilities_common.redis_transport import RedisPolicyGroup, redis_all_namespaces, redis_socket_is_protected
@@ -2685,6 +2685,11 @@ def load_mgmt_config(filename):
 @config_lock(CONFIG_LOCK, exclusive=True)
 def load_minigraph(db, no_service_restart, traffic_shift_away, override_config, golden_config_path, bypass_lock):
     """Reconfigure based on minigraph."""
+    # At boot the system is still starting, so only a command that had to wait for the lock checks again: the
+    # command before it can have just started the services that this one stops
+    if waited_for_lock(CONFIG_LOCK):
+        _check_reload_ready(False, no_service_restart)
+
     argv_str = ' '.join(['config', *sys.argv[1:]])
     log.log_notice(f"'load_minigraph' executing with command: {argv_str}")
 

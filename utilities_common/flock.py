@@ -122,6 +122,7 @@ class _Held(threading.local):
     """Config locks held by the current thread."""
     def __init__(self):
         self.modes = {}
+        self.waited = set()
 
 
 _held = _Held()
@@ -220,16 +221,27 @@ def _restore_marker():
                 os.environ[CONFIG_LOCK_ENV] = _env_previous
 
 
-def _enter_held(lock_file, mode):
+def _enter_held(lock_file, mode, waited=False):
     """Record that this thread holds lock_file and export the marker for child processes."""
     _held.modes[lock_file] = mode
+    if waited:
+        _held.waited.add(lock_file)
     _export_marker(lock_file, mode)
 
 
 def _exit_held(lock_file):
     """Undo _enter_held."""
     del _held.modes[lock_file]
+    _held.waited.discard(lock_file)
     _restore_marker()
+
+
+def waited_for_lock(lock_file):
+    """True if the command of this thread had to wait for the config lock that it holds now.
+
+    The system can have changed while it waited, so a command that must not act on stale facts checks them again.
+    """
+    return lock_file in _held.waited
 
 
 def held_snapshot():
@@ -359,7 +371,8 @@ def config_lock_context(exclusive=True, lock_file=None, owner=None):
         os.fchmod(fd, 0o600)
     except PermissionError:
         pass
-    if not acquire_flock(fd, CONFIG_LOCK_TIMEOUT, shared=not exclusive):
+    waited = not acquire_flock(fd, 0, shared=not exclusive)
+    if waited and not acquire_flock(fd, CONFIG_LOCK_TIMEOUT, shared=not exclusive):
         holder = _lock_owner(fd)
         os.close(fd)
         msg = (f"Error: config is busy, could not get the {mode} config lock "
@@ -372,7 +385,7 @@ def config_lock_context(exclusive=True, lock_file=None, owner=None):
     if exclusive:
         os.ftruncate(fd, 0)
         os.pwrite(fd, f"{owner}, pid {os.getpid()}\n".encode(), 0)
-    _enter_held(lock_file, mode)
+    _enter_held(lock_file, mode, waited)
     try:
         yield
     finally:

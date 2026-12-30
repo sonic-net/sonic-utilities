@@ -10,6 +10,7 @@ import traceback
 import json
 import jsonpatch
 import sys
+import threading
 import unittest
 import ipaddress
 import types
@@ -1652,6 +1653,70 @@ class TestLoadMinigraph(object):
                 assert mock_run_command.call_count == 17
             finally:
                 flock.release_flock(fd)
+
+    def _invoke_load_minigraph(self, config, args, wait):
+        """Run load_minigraph; with wait, another command holds the lock for a moment first."""
+        command = config.config.commands["load_minigraph"]
+        if not wait:
+            return CliRunner().invoke(command, args)
+        holder = open(config.CONFIG_LOCK, 'r')
+        assert flock.acquire_flock(holder, 0)
+        timer = threading.Timer(0.5, flock.release_flock, args=(holder,))
+        timer.start()
+        try:
+            with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 10):
+                return CliRunner().invoke(command, args)
+        finally:
+            timer.join()
+            holder.close()
+
+    @pytest.mark.parametrize("check,passing,message", [
+        ("_is_system_starting", False, "System is not up"),
+        ("_swss_ready", True, "SwSS container is not ready"),
+    ])
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
+                mock.MagicMock(return_value="dummy_path"))
+    def test_load_minigraph_that_waited_checks_readiness_under_the_lock(
+            self, get_cmd_module, setup_single_broadcom_asic, check, passing, message):
+        """A load_minigraph that waited for the lock must not stop the services that the reload before it started."""
+        (config, _) = get_cmd_module
+        checks = {
+            "_is_system_starting": mock.Mock(return_value=False),
+            "_swss_ready": mock.Mock(return_value=True),
+        }
+        checks[check] = mock.Mock(return_value=not passing)
+        with mock.patch.multiple(config, **checks), \
+                mock.patch("utilities_common.cli.run_command") as mock_run_command:
+            result = self._invoke_load_minigraph(config, ["-y"], wait=True)
+
+        assert result.exit_code == config.CONFIG_RELOAD_NOT_READY
+        assert message in result.output
+        mock_run_command.assert_not_called()
+
+    @pytest.mark.parametrize("args,wait", [
+        (["-y"], False),
+        (["-y", "-n"], True),
+    ])
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
+                mock.MagicMock(return_value="dummy_path"))
+    def test_load_minigraph_checks_readiness_only_after_a_wait_without_n(
+            self, get_cmd_module, setup_single_broadcom_asic, args, wait):
+        """At boot the system is starting, and with -n no service is stopped, so the check does not apply."""
+        (config, _) = get_cmd_module
+        checks = {
+            "_is_system_starting": mock.Mock(return_value=True),
+            "_swss_ready": mock.Mock(return_value=False),
+        }
+        # The missing golden config file stops the command right after the point where the check would run
+        args = args + ["--override_config", "--golden_config_path", "non_exist.json"]
+        with mock.patch.multiple(config, **checks), \
+                mock.patch("utilities_common.cli.run_command") as mock_run_command:
+            result = self._invoke_load_minigraph(config, args, wait)
+
+        assert "Cannot find 'non_exist.json'" in result.output
+        for check in checks.values():
+            check.assert_not_called()
+        mock_run_command.assert_not_called()
 
     @pytest.mark.parametrize("args,mode", [
         (["-y"], flock.CONFIG_LOCK_EXCLUSIVE),

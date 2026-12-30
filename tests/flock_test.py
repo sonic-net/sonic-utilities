@@ -260,6 +260,31 @@ class TestConfigLock:
                 timer.join()
                 holder.close()
 
+    @pytest.mark.parametrize("exclusive", [True, False])
+    def test_command_can_tell_that_it_waited_for_the_lock(self, exclusive):
+        with tempfile.NamedTemporaryFile() as lock:
+            seen = []
+
+            @flock.config_lock(lock.name, exclusive=exclusive)
+            def cmd():
+                seen.append(flock.waited_for_lock(lock.name))
+
+            cmd()
+            holder = open(lock.name, "r")
+            assert flock.acquire_flock(holder, 0)
+            timer = threading.Timer(0.5, flock.release_flock, args=(holder,))
+            timer.start()
+            try:
+                with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 10):
+                    cmd()
+            finally:
+                timer.join()
+                holder.close()
+            cmd()
+
+            assert seen == [False, True, False]
+            assert not flock.waited_for_lock(lock.name)
+
     def test_nested_does_not_deadlock(self):
         with tempfile.NamedTemporaryFile() as lock:
             inner_calls = []
