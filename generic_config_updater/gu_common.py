@@ -10,6 +10,7 @@ import re
 import os
 import hashlib
 from sonic_py_common import logger, multi_asic
+from sonic_py_common.interface import front_panel_prefix, get_intf_longname, portchannel_prefix
 from enum import Enum
 from functools import cmp_to_key
 
@@ -622,6 +623,26 @@ class PathAddressing:
     PATH_SEPARATOR = "/"
     XPATH_SEPARATOR = "/"
 
+    # sonic-vlan-sub-interface.yang ties a VLAN_SUB_INTERFACE entry to its parent PORT or
+    # PORTCHANNEL with a must statement on the key ("<parent>.<vlan id>", the parent named in full
+    # or shortened, e.g. Eth440.300 for Ethernet440), not with a leafref, so
+    # find_data_dependencies() does not see it.
+    SUB_INTERFACE_TABLE = "VLAN_SUB_INTERFACE"
+    # Each parent table, with the prefix of the full parent name its short name stands for.
+    SUB_INTERFACE_PARENT_TABLES = {"PORT": front_panel_prefix(), "PORTCHANNEL": portchannel_prefix()}
+
+    # sonic-high-frequency-telemetry.yang ties each object_names value of a
+    # HIGH_FREQUENCY_TELEMETRY_GROUP entry to another table the same way.
+    TELEMETRY_GROUP_TABLE = "HIGH_FREQUENCY_TELEMETRY_GROUP"
+    # Each group name, with the table its objects are in. BUFFER_PG and BUFFER_QUEUE keys and the
+    # objects in their groups are "<port>|<range or index>", and the must compares only the port.
+    TELEMETRY_GROUP_OBJECT_TABLES = {
+        "PORT": "PORT",
+        "BUFFER_POOL": "BUFFER_POOL",
+        "INGRESS_PRIORITY_GROUP": "BUFFER_PG",
+        "QUEUE": "BUFFER_QUEUE",
+    }
+
     def __init__(self, config_wrapper=None):
         self.config_wrapper = config_wrapper
 
@@ -686,7 +707,10 @@ class PathAddressing:
             /ACL_TABLE/EVERFLOW6/ports/0
             /ACL_TABLE/EVERFLOW6/ports/1
         """
-        # TODO: Also fetch references by must statement (check similar statements)
+        # TODO: Also fetch references by must statement (check similar statements). Only the
+        # VLAN_SUB_INTERFACE and HIGH_FREQUENCY_TELEMETRY_GROUP ones are covered, see
+        # _find_sub_interface_ref_paths() and _find_telemetry_group_ref_paths(). The value of a
+        # DHCP_SERVER_IPV4_MATCH circuit_id entry also names a PORT or PORTCHANNEL by a must.
         sy = self._create_sonic_yang_with_loaded_models()
 
         # NOTE: this used to take a reload_config flag, by which a caller claimed
@@ -751,7 +775,77 @@ class PathAddressing:
                 ref_paths.append(ref_path)
                 ref_paths_set.add(ref_path)
 
+        for ref_path in (self._find_sub_interface_ref_paths(paths, config) +
+                         self._find_telemetry_group_ref_paths(paths, config)):
+            if ref_path not in ref_paths_set:
+                ref_paths.append(ref_path)
+                ref_paths_set.add(ref_path)
+
         ref_paths.sort()
+        return ref_paths
+
+    def _find_sub_interface_ref_paths(self, paths, config):
+        """
+        The VLAN_SUB_INTERFACE entries in 'config' whose parent port or port channel is under any of
+        'paths'. The parent is named in the entry's key and checked by a YANG must, not a leafref, so
+        the leafref lookup in find_ref_paths() does not return these entries.
+        """
+        sub_interfaces = config.get(self.SUB_INTERFACE_TABLE)
+        if not isinstance(sub_interfaces, dict) or not sub_interfaces:
+            return []
+
+        parents = {}
+        for path in paths:
+            tokens = self.get_path_tokens(path)
+            if not tokens:
+                tables = list(self.SUB_INTERFACE_PARENT_TABLES)
+            elif tokens[0] in self.SUB_INTERFACE_PARENT_TABLES and len(tokens) <= 2:
+                tables = [tokens[0]]
+            else:
+                continue
+            for table in tables:
+                names = [tokens[1]] if len(tokens) == 2 else list(config.get(table) or {})
+                parents.setdefault(table, set()).update(names)
+        if not parents:
+            return []
+
+        ref_paths = []
+        for key in sub_interfaces:
+            # A "name|ip-prefix" key is an address of the sub-interface, and references the
+            # sub-interface by a leafref, not its parent.
+            if "|" in key or "." not in key:
+                continue
+            # The must matches the full name in either table, Eth<N> in PORT only and Po<N> in
+            # PORTCHANNEL only.
+            parent = key.split(".", 1)[0]
+            longname = get_intf_longname(parent)
+            for table, names in parents.items():
+                if parent in names or \
+                        (longname.startswith(self.SUB_INTERFACE_PARENT_TABLES[table]) and longname in names):
+                    ref_paths.append(self.create_path([self.SUB_INTERFACE_TABLE, key]))
+                    break
+        return ref_paths
+
+    def _find_telemetry_group_ref_paths(self, paths, config):
+        """
+        The HIGH_FREQUENCY_TELEMETRY_GROUP object_names values in 'config' that name an entry under
+        any of 'paths' and no entry outside them.
+        """
+        groups = config.get(self.TELEMETRY_GROUP_TABLE)
+        if not isinstance(groups, dict) or not groups:
+            return []
+
+        paths_tokens = [self.get_path_tokens(path) for path in paths]
+        ref_paths = []
+        for key, group in groups.items():
+            table = self.TELEMETRY_GROUP_OBJECT_TABLES.get(key.split("|")[-1])
+            under, outside = set(), set()
+            for entry in config.get(table) or {}:
+                is_under = any(tokens == [table, entry][:len(tokens)] for tokens in paths_tokens)
+                (under if is_under else outside).add(entry.split("|")[0])
+            for i, name in enumerate(group.get("object_names", [])):
+                if name.split("|")[0] in under - outside:
+                    ref_paths.append(self.create_path([self.TELEMETRY_GROUP_TABLE, key, "object_names", str(i)]))
         return ref_paths
 
     def convert_path_to_xpath(self, path, config=None, sy=None):
