@@ -22,6 +22,9 @@ def set_verbose(verbose=False):
         logger.set_min_log_priority_notice()
 
 
+NSENTER_HOST = ["nsenter", "--target", "1", "--pid", "--mount", "--uts", "--ipc", "--net"]
+
+
 def command_wrapper(command):
     """
     Wrapper for system commands to support GCU in container.
@@ -31,7 +34,7 @@ def command_wrapper(command):
                  Passing a list avoids the fragile build-string/shlex-split round-trip.
     """
     if command[0] == "systemctl":
-        command = ["nsenter", "--target", "1", "--pid", "--mount", "--uts", "--ipc", "--net"] + command
+        command = NSENTER_HOST + command
     command_text = "<unavailable>"
     try:
         command_text = repr(command)
@@ -57,6 +60,15 @@ def command_wrapper(command):
                    f"Command execution failed: '{command_text}', error: {e}",
                    print_to_console)
         return 1
+
+
+def unit_missing(unit):
+    try:
+        result = subprocess.run(NSENTER_HOST + ["systemctl", "show", unit, "--property", "LoadState", "--value"],
+                                capture_output=True, check=False, text=True)
+    except OSError:
+        return False
+    return result.stdout.strip() == "not-found"
 
 
 def _service_restart(svc_name):
@@ -91,40 +103,6 @@ def _service_restart(svc_name):
     return rc == 0
 
 
-def port_speed_change_validator(old_config, upd_config, keys):
-    old_ports = old_config.get("PORT", {})
-    upd_ports = upd_config.get("PORT", {})
-    for key in set(old_ports.keys()).union(set(upd_ports.keys())):
-        old_speed = old_ports.get(key, {}).get("speed", "")
-        upd_speed = upd_ports.get(key, {}).get("speed", "")
-        if old_speed != "" and upd_speed != "" and old_speed != upd_speed:
-            logger.log(
-                logger.LOG_PRIORITY_NOTICE,
-                (
-                    f"port_speed_change_validator: port speed changed for {key} "
-                    f"from {old_speed} to {upd_speed}, restart gnmi service"
-                ),
-                print_to_console
-            )
-            return _service_restart("gnmi")
-    return True
-
-
-def dhcp_validator(old_config, upd_config, keys):
-    return _service_restart("dhcp_relay")
-
-
-def vlan_validator(old_config, upd_config, keys):
-    old_vlan = old_config.get("VLAN", {})
-    upd_vlan = upd_config.get("VLAN", {})
-
-    for key in set(old_vlan.keys()).union(set(upd_vlan.keys())):
-        if (old_vlan.get(key, {}).get("dhcp_servers", []) != 
-                upd_vlan.get(key, {}).get("dhcp_servers", [])):
-            return _service_restart("dhcp_relay")
-    # No update to DHCP servers.
-    return True
-
 def caclmgrd_validator(old_config, upd_config, keys):
     old_acltable = old_config.get("ACL_TABLE", {})
     upd_acltable = upd_config.get("ACL_TABLE", {})
@@ -150,18 +128,6 @@ def caclmgrd_validator(old_config, upd_config, keys):
             time.sleep(1)
             return True
     # No update to ACL_RULE.
-    return True
-
-
-def gnmi_validator(old_config, upd_config, keys):
-    old_gnmi = old_config.get("GNMI", {})
-    upd_gnmi = upd_config.get("GNMI", {})
-
-    old_vrf = old_gnmi.get("gnmi", {}).get("vrf", "")
-    upd_vrf = upd_gnmi.get("gnmi", {}).get("vrf", "")
-
-    if old_vrf != upd_vrf:
-        return _service_restart("gnmi")
     return True
 
 
