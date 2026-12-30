@@ -3692,6 +3692,8 @@ def sample():
     """Configure per-port sampled mirror bindings."""
 
 
+# The sample commands take the config lock before sampling.lock. sampling.lock fails at once when it is taken, so a
+# command that held it while it waited for the config lock would make every other sampling command fail.
 @sample.command('add')
 @click.argument('session_name', metavar='<session_name>')
 @click.argument('port', metavar='<source_ports>')
@@ -3702,8 +3704,8 @@ def sample():
               help='Truncation size in bytes.')
 @click.option('--disabled', is_flag=True, help='Create a disabled binding (admin_state=down).')
 @click.pass_context
-@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 @config_lock(CONFIG_LOCK, exclusive=True, name='mirror_session sample')
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def sample_add(ctx, session_name, port, direction, sample_rate, truncate_size, disabled):
     """Add sampled mirror bindings for one or more source ports."""
     databases = port_mirror.config_databases()
@@ -3749,8 +3751,8 @@ def sample_add(ctx, session_name, port, direction, sample_rate, truncate_size, d
 @click.argument('port', metavar='<source_ports>')
 @click.argument('direction', type=click.Choice(['rx', 'tx', 'both']))
 @click.pass_context
-@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 @config_lock(CONFIG_LOCK, exclusive=True, name='mirror_session sample')
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def sample_remove(ctx, session_name, port, direction):
     """Remove sampled mirror bindings for one or more source ports."""
     databases = port_mirror.config_databases()
@@ -3804,8 +3806,8 @@ def set_mirror_sample_admin_state(ctx, session_name, port, direction, admin_stat
 @click.argument('port', metavar='<source_ports>')
 @click.argument('direction', type=click.Choice(['rx', 'tx', 'both']))
 @click.pass_context
-@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 @config_lock(CONFIG_LOCK, exclusive=True, name='mirror_session sample')
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def sample_enable(ctx, session_name, port, direction):
     """Enable existing sampled mirror bindings without changing their policy."""
     set_mirror_sample_admin_state(ctx, session_name, port, direction, 'up')
@@ -3816,8 +3818,8 @@ def sample_enable(ctx, session_name, port, direction):
 @click.argument('port', metavar='<source_ports>')
 @click.argument('direction', type=click.Choice(['rx', 'tx', 'both']))
 @click.pass_context
-@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 @config_lock(CONFIG_LOCK, exclusive=True, name='mirror_session sample')
+@try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def sample_disable(ctx, session_name, port, direction):
     """Disable existing sampled mirror bindings without removing their configuration."""
     set_mirror_sample_admin_state(ctx, session_name, port, direction, 'down')

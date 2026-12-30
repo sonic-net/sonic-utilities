@@ -1,4 +1,5 @@
 """Sampled binding CLI tests with isolated ConfigDB state."""
+import os
 from copy import deepcopy
 from unittest import mock
 
@@ -1021,6 +1022,33 @@ def test_sampling_commands_share_lock_before_any_db_access(database, path, args)
             assert not database.writes
         finally:
             release_flock(lock.fileno())
+
+
+@pytest.mark.parametrize('args', [
+    ['sample', 'add', 'export1', 'Ethernet4', 'rx', '--sample_rate', '2'],
+    ['sample', 'remove', 'export1', 'Ethernet4', 'rx'],
+    ['sample', 'enable', 'export1', 'Ethernet4', 'rx'],
+    ['sample', 'disable', 'export1', 'Ethernet4', 'rx'],
+])
+def test_sample_commands_wait_for_the_config_lock_without_the_sampling_lock(database, args):
+    """Sampling commands fail at once on a taken sampling lock, so no command may hold it while it waits."""
+    from utilities_common import flock
+
+    real_acquire = flock.acquire_flock
+    sampling_lock_free = []
+
+    def acquire(fd, timeout=-1, shared=False):
+        if os.path.samestat(os.fstat(fd), os.stat(config.CONFIG_LOCK)):
+            with open(config.SAMPLING_CONFIG_LOCK, 'a+') as probe:
+                free = real_acquire(probe.fileno(), 0)
+                if free:
+                    flock.release_flock(probe.fileno())
+            sampling_lock_free.append(free)
+        return real_acquire(fd, timeout, shared)
+
+    with mock.patch.object(flock, 'acquire_flock', acquire):
+        invoke(args)
+    assert sampling_lock_free == [True]
 
 
 @pytest.mark.parametrize('failure', ['conflict', 'write_error'])
