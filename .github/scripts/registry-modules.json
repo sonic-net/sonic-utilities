@@ -1,0 +1,17 @@
+{
+  "sonic-utilities": {
+    "repository": "sonic-net/sonic-utilities",
+    "branch": "master",
+    "workflow": ".github/workflows/bazel-wheels.yml",
+    "adapter": "reviewed",
+    "architectures": [
+      "amd64"
+    ],
+    "legacy_repository": "securely1g/sonic-utilities",
+    "mode": "overlay",
+    "patches": [],
+    "overlay": [
+      "MODULE.bazel"
+    ]
+  }
+}
