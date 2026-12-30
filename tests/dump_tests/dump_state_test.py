@@ -223,6 +223,14 @@ class TestDumpState:
         result = runner.invoke(dump.state, ["port", "Ethernet0", "--table", "--key-map", "--namespace", "asic0"], obj=match_engine)
         print(result.output)
         assert result.output == "Namespace option is not valid for a single-ASIC device\n"
+
+    def test_plugin_value_error(self, match_engine):
+        runner = CliRunner()
+        result = runner.invoke(dump.state, ["acl_rule", "BADRULE"], obj=match_engine)
+        print(result.output)
+        assert result.exit_code == 2, "exit code: {}, Exception: {}, Traceback: {}".format(
+            result.exit_code, result.exception, result.exc_info)
+        assert "Error: Failed to execute plugin: Invalid rule name passed BADRULE" in result.output
     
     def test_populate_fv_config_file(self, match_engine):
         test_data = {
