@@ -9,31 +9,31 @@ modules_path = os.path.dirname(test_path)
 scripts_path = os.path.join(modules_path, "scripts")
 
 show_queue_counters_voq = """\
-                     Port    Voq    Counter/pkts    Counter/bytes    Drop/pkts    Drop/bytes    Credit-WD-Del/pkts
--------------------------  -----  --------------  ---------------  -----------  ------------  --------------------
-sonic-lc1|asic0|Ethernet0   VOQ0               8              976           10          1220                     0
+                     Port    Voq    Counter/pkts    Counter/bytes    Drop/pkts    Drop/bytes    Credit-WD-Del/pkts    Pkts/s    Bytes/s    Bits/s
+-------------------------  -----  --------------  ---------------  -----------  ------------  --------------------  --------  ---------  --------
+sonic-lc1|asic0|Ethernet0   VOQ0               8              976           10          1220                     0       N/A        N/A       N/A
 
-                     Port    Voq    Counter/pkts    Counter/bytes    Drop/pkts    Drop/bytes    Credit-WD-Del/pkts
--------------------------  -----  --------------  ---------------  -----------  ------------  --------------------
-sonic-lc2|asic0|Ethernet4   VOQ1              18             2196           16          1952                     0
+                     Port    Voq    Counter/pkts    Counter/bytes    Drop/pkts    Drop/bytes    Credit-WD-Del/pkts    Pkts/s    Bytes/s    Bits/s
+-------------------------  -----  --------------  ---------------  -----------  ------------  --------------------  --------  ---------  --------
+sonic-lc2|asic0|Ethernet4   VOQ1              18             2196           16          1952                     0       N/A        N/A       N/A
 
 """
 
 show_queue_counters_voq_sys_port = """\
-                     Port    Voq    Counter/pkts    Counter/bytes    Drop/pkts    Drop/bytes    Credit-WD-Del/pkts
--------------------------  -----  --------------  ---------------  -----------  ------------  --------------------
-sonic-lc2|asic0|Ethernet4   VOQ1              18             2196           16          1952                     0
+                     Port    Voq    Counter/pkts    Counter/bytes    Drop/pkts    Drop/bytes    Credit-WD-Del/pkts    Pkts/s    Bytes/s    Bits/s
+-------------------------  -----  --------------  ---------------  -----------  ------------  --------------------  --------  ---------  --------
+sonic-lc2|asic0|Ethernet4   VOQ1              18             2196           16          1952                     0       N/A        N/A       N/A
 
 """
 
 show_queue_voq_counters_with_clear = ["""\
-Port    Voq    Counter/pkts    Counter/bytes    Drop/pkts    Drop/bytes    Credit-WD-Del/pkts
--------------------------  -----  --------------  ---------------  -----------  ------------  --------------------
-sonic-lc1|asic0|Ethernet0   VOQ0               0                0            0             0                     0
+Port    Voq    Counter/pkts    Counter/bytes    Drop/pkts    Drop/bytes    Credit-WD-Del/pkts    Pkts/s    Bytes/s    Bits/s
+-------------------------  -----  --------------  ---------------  -----------  ------------  --------------------  --------  ---------  --------
+sonic-lc1|asic0|Ethernet0   VOQ0               0                0            0             0                     0       N/A        N/A       N/A
 """, """\
-Port    Voq    Counter/pkts    Counter/bytes    Drop/pkts    Drop/bytes    Credit-WD-Del/pkts
--------------------------  -----  --------------  ---------------  -----------  ------------  --------------------
-sonic-lc2|asic0|Ethernet4   VOQ1               0                0            0             0                     0
+Port    Voq    Counter/pkts    Counter/bytes    Drop/pkts    Drop/bytes    Credit-WD-Del/pkts    Pkts/s    Bytes/s    Bits/s
+-------------------------  -----  --------------  ---------------  -----------  ------------  --------------------  --------  ---------  --------
+sonic-lc2|asic0|Ethernet4   VOQ1               0                0            0             0                     0       N/A        N/A       N/A
 """]
 
 show_queue_counters_voq_json = {
