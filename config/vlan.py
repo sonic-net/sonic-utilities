@@ -172,8 +172,9 @@ def disable_stp_on_vlan(db, vlan_interface):
 @click.option('--no_restart_dhcp_relay', is_flag=True, type=click.BOOL, required=False, default=False,
               help="No effect, kept for compatibility. VLAN deletion fails while the VLAN has DHCP relay "
                    "configuration")
+@dhcp_relay_util.force_option
 @click.pass_context
-def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
+def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay, force):
     """Delete VLAN"""
 
     db = get_db_with_namespace(ctx)
@@ -219,7 +220,7 @@ def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
                              "First remove vxlan mapping '{}' assigned to VLAN".format(
                               vid, '|'.join(vxmap_key)))
 
-            dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db.cfgdb, vlan, 'vlan')
+            dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db.cfgdb, vlan, 'vlan', force=force)
             # Legacy DHCP servers in the VLAN entry are removed with it
             set_dhcp_relay_table('VLAN', db.cfgdb, vlan, None)
 

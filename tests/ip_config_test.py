@@ -575,9 +575,38 @@ class TestConfigIP(object):
                 "Cannot leave interface Vlan1000 without an IPv6 address, legacy DHCP servers are still "
                 "configured, remove them first: config vlan dhcp_relay del 1000 fc02:2000::1 --relay-type legacy\n"
                 "VRF 'Vrf1' is in use for dhcp_relay configurations for Vlan2000, remove it first: "
-                "config dhcpv4_relay del Vlan2000 --server-vrf\n") in result.output
+                "config dhcpv4_relay del Vlan2000 --server-vrf\n"
+                "Or rerun with -f/--force-remove-dependencies to remove all of the above.\n") in result.output
         assert 'Vrf1' in db.cfgdb.get_table('VRF')
         assert ('Vlan1000', '192.168.0.1/21') in db.cfgdb.get_table('VLAN_INTERFACE')
+
+    def test_vrf_del_force_removes_dhcp_relay_dependencies(self):
+        runner = CliRunner()
+        db = Db()
+        obj = {'config_db': db.cfgdb, 'namespace': db.db.namespace}
+
+        db.cfgdb.mod_entry('VLAN_INTERFACE', 'Vlan1000', {'vrf_name': 'Vrf1'})
+        db.cfgdb.mod_entry('VLAN', 'Vlan1000', {'dhcpv6_servers': ['fc02:2000::1']})
+        db.cfgdb.set_entry('DHCPV4_RELAY', 'Vlan2000', {
+            'dhcpv4_servers': ['192.0.2.1'],
+            'server_vrf': 'Vrf1',
+            'link_selection': 'enable'
+        })
+
+        with mock.patch('utilities_common.dhcp_relay_util.handle_restart_dhcp_relay_service') as mock_restart, \
+                mock.patch('utilities_common.cli.run_command'):
+            result = runner.invoke(config.config.commands["vrf"].commands["del"], ["Vrf1", "-f"], obj=obj)
+        print(result.exit_code, result.output)
+        assert result.exit_code == 0
+        assert ("Removed dhcp_servers from Vlan1000 in VLAN table\n"
+                "Removed dhcpv6_servers from Vlan1000 in VLAN table\n"
+                "Removed server_vrf from Vlan2000 in DHCPV4_RELAY table\n") in result.output
+        # has_sonic_dhcpv4_relay is not set, so ISC dhcrelay was using the legacy DHCPv4 servers
+        mock_restart.assert_called_once()
+        assert db.cfgdb.get_entry('VLAN', 'Vlan1000') == {'vlanid': '1000'}
+        assert db.cfgdb.get_entry('DHCPV4_RELAY', 'Vlan2000') == {
+            'dhcpv4_servers': ['192.0.2.1'], 'link_selection': 'enable'}
+        assert 'Vrf1' not in db.cfgdb.get_table('VRF')
 
     def test_remove_loopback_used_as_dhcpv4_relay_source_interface(self):
         db = Db()

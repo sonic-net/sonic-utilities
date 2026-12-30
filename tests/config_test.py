@@ -3871,6 +3871,36 @@ class TestConfigLoopback(object):
 
         db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan200", None)
 
+    def test_del_loopback_force_removes_dhcpv4_relay_source_interface(self):
+        config.ADHOC_VALIDATION = True
+        runner = CliRunner()
+        db = Db()
+        obj = {'db': db.cfgdb}
+
+        result = runner.invoke(config.config.commands["loopback"].commands["add"], ["Loopback1"], obj=obj)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code == 0
+
+        db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan100", {
+            "dhcpv4_servers": ["192.0.2.100"],
+            "source_interface": "Loopback1",
+            "link_selection": "enable",
+            "server_vrf": "Vrf1"
+        })
+
+        with mock.patch("utilities_common.dhcp_relay_util.handle_restart_dhcp_relay_service") as mock_restart:
+            result = runner.invoke(config.config.commands["loopback"].commands["del"], ["Loopback1", "-f"], obj=obj)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code == 0
+        assert "Removed source_interface, link_selection, server_vrf from Vlan100 in DHCPV4_RELAY table" \
+            in result.output
+        # dhcp4relay follows DHCPV4_RELAY changes
+        mock_restart.assert_not_called()
+        assert db.cfgdb.get_entry("DHCPV4_RELAY", "Vlan100") == {"dhcpv4_servers": ["192.0.2.100"]}
+        assert "Loopback1" not in db.cfgdb.get_keys("LOOPBACK_INTERFACE")
+
     @patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry", mock.Mock(return_value=True))
     @patch("validated_config_db_connector.device_info.is_yang_config_validation_enabled", mock.Mock(return_value=True))
     def test_add_loopback_yang_validation(self):

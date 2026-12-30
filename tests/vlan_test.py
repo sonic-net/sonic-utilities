@@ -1731,6 +1731,29 @@ class TestVlan(object):
         assert result.exit_code == 0
         assert "Vlan999" not in db.cfgdb.get_keys("VLAN")
 
+    def test_config_del_vlan_force_removes_dhcp_relay(self, mock_restart_dhcp_relay_service):
+        runner = CliRunner()
+        db = Db()
+
+        result = runner.invoke(config.config.commands["vlan"].commands["add"], ["999"], obj=db)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code == 0
+
+        db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan999", {"dhcpv4_servers": ["192.0.2.1"]})
+        db.cfgdb.set_entry("DHCP_RELAY", "Vlan999", {"dhcpv6_servers": ["fc02:2000::5"]})
+        with mock.patch("utilities_common.dhcp_relay_util.handle_restart_dhcp_relay_service") as mock_handle_restart:
+            result = runner.invoke(config.config.commands["vlan"].commands["del"], ["999", "-f"], obj=db)
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code == 0
+        assert "Removed Vlan999 from DHCPV4_RELAY table\nRemoved Vlan999 from DHCP_RELAY table\n" in result.output
+        # dhcp6relay was using the DHCP_RELAY entry
+        mock_handle_restart.assert_called_once()
+        assert "Vlan999" not in db.cfgdb.get_keys("DHCPV4_RELAY")
+        assert "Vlan999" not in db.cfgdb.get_keys("DHCP_RELAY")
+        assert "Vlan999" not in db.cfgdb.get_keys("VLAN")
+
     @pytest.mark.parametrize("ip_version", ["ipv4", "ipv6"])
     def test_config_add_del_vlan_with_dhcp_relay_not_running(self, ip_version):
         runner = CliRunner()

@@ -1,4 +1,5 @@
 import ipaddress
+from collections import namedtuple
 from types import SimpleNamespace
 import click
 import utilities_common.cli as clicommon
@@ -9,6 +10,13 @@ DHCPV4_SERVERS = "dhcp_servers"
 DHCPV6_SERVERS = "dhcpv6_servers"
 VALID_DEPENDENCY_OBJECT_TYPES = ("interface", "vrf", "vnet", "vlan",
                                  "interface_ip", "interface_vrf_bind", "interface_vrf_unbind")
+
+# A DHCP relay configuration that blocks a command: the error message, and the entry, or with fields
+# only those fields of it, that the command named in the message removes
+Dependency = namedtuple("Dependency", ["message", "table", "key", "fields"])
+
+force_option = click.option("-f", "--force-remove-dependencies", "force", is_flag=True,
+                            help="Remove the DHCP relay configuration that blocks this command")
 
 
 def restart_dhcp_relay_service():
@@ -106,10 +114,11 @@ def _check_legacy_dhcpv4_relay_dependencies(db, after_removal):
     for interface_name in after_removal.no_ipv4:
         dhcp_servers = db.get_entry("VLAN", interface_name).get(DHCPV4_SERVERS)
         if dhcp_servers:
-            problems.append(
+            problems.append(Dependency(
                 "Cannot leave interface {} without an IPv4 address, legacy DHCP servers are still configured,"
                 " remove them first: config vlan dhcp_relay del {} {} --relay-type legacy".format(
-                    interface_name, interface_name[len("Vlan"):], " ".join(dhcp_servers)))
+                    interface_name, interface_name[len("Vlan"):], " ".join(dhcp_servers)),
+                "VLAN", interface_name, (DHCPV4_SERVERS,)))
     return problems
 
 
@@ -120,10 +129,11 @@ def _check_legacy_dhcpv6_relay_dependencies(db, after_removal):
     for interface_name in after_removal.no_ipv6:
         dhcpv6_servers = db.get_entry("VLAN", interface_name).get(DHCPV6_SERVERS)
         if dhcpv6_servers:
-            problems.append(
+            problems.append(Dependency(
                 "Cannot leave interface {} without an IPv6 address, legacy DHCP servers are still configured,"
                 " remove them first: config vlan dhcp_relay del {} {} --relay-type legacy".format(
-                    interface_name, interface_name[len("Vlan"):], " ".join(dhcpv6_servers)))
+                    interface_name, interface_name[len("Vlan"):], " ".join(dhcpv6_servers)),
+                "VLAN", interface_name, (DHCPV6_SERVERS,)))
     return problems
 
 
@@ -135,10 +145,10 @@ def _check_dhcpv4_relay_dependencies(db, after_removal):
     # no longer exist and reject the command while DHCPV4_RELAY has an entry for one of them.
     for relay_vlan in relay_table:
         if relay_vlan in after_removal.no_intf:
-            problems.append(
+            problems.append(Dependency(
                 f"{relay_vlan} cannot be removed as it is being used in {DHCPV4_RELAY_TABLE} table, "
-                f"remove it first: config dhcpv4_relay del {relay_vlan}"
-            )
+                f"remove it first: config dhcpv4_relay del {relay_vlan}",
+                DHCPV4_RELAY_TABLE, relay_vlan, None))
 
     # YANG enforces that DHCPV4_RELAY.source_interface is an existing port, PortChannel, VLAN or
     # Loopback, so we check the interfaces that no longer exist and reject the command while a
@@ -150,21 +160,24 @@ def _check_dhcpv4_relay_dependencies(db, after_removal):
             continue
         # YANG also enforces that an enabled link_selection needs source_interface, and that
         # server_vrf needs an enabled link_selection, so the named command removes them as well.
-        del_options = "--source-interface"
+        fields = ["source_interface"]
         if entry.get("link_selection") == "enable":
-            del_options += " --link-selection"
+            fields.append("link_selection")
             if entry.get("server_vrf"):
-                del_options += " --server-vrf"
-        problems.append(f"Interface '{source_interface}' is in use by {relay_vlan}, remove it first: "
-                        f"config dhcpv4_relay del {relay_vlan} {del_options}")
+                fields.append("server_vrf")
+        del_options = " ".join("--" + field.replace("_", "-") for field in fields)
+        problems.append(Dependency(f"Interface '{source_interface}' is in use by {relay_vlan}, remove it first: "
+                                   f"config dhcpv4_relay del {relay_vlan} {del_options}",
+                                   DHCPV4_RELAY_TABLE, relay_vlan, tuple(fields)))
 
     # YANG enforces that DHCPV4_RELAY.server_vrf is an existing VRF, so we check the VRFs that no
     # longer exist and reject the command while a DHCPV4_RELAY entry uses one of them as server_vrf.
     for relay_vlan, entry in relay_table.items():
         server_vrf = entry.get("server_vrf")
         if server_vrf in after_removal.no_vrf:
-            problems.append(f"VRF '{server_vrf}' is in use for dhcp_relay configurations for {relay_vlan}, "
-                            f"remove it first: config dhcpv4_relay del {relay_vlan} --server-vrf")
+            problems.append(Dependency(f"VRF '{server_vrf}' is in use for dhcp_relay configurations for {relay_vlan}, "
+                                       f"remove it first: config dhcpv4_relay del {relay_vlan} --server-vrf",
+                                       DHCPV4_RELAY_TABLE, relay_vlan, ("server_vrf",)))
     return problems
 
 
@@ -178,18 +191,20 @@ def _check_dhcpv6_relay_dependencies(db, after_removal):
             continue
         dhcpv6_servers = db.get_entry(DHCP_RELAY_TABLE, vlan_name).get(DHCPV6_SERVERS, [])
         if not dhcpv6_servers:
-            problems.append(f"{vlan_name} cannot be removed as it is being used in {DHCP_RELAY_TABLE} table.")
+            problems.append(Dependency(
+                f"{vlan_name} cannot be removed as it is being used in {DHCP_RELAY_TABLE} table.",
+                DHCP_RELAY_TABLE, vlan_name, None))
             continue
-        problems.append(
+        problems.append(Dependency(
             f"{vlan_name} cannot be removed as it is being used in {DHCP_RELAY_TABLE} table, remove it first: "
-            f"config dhcp_relay ipv6 destination del {vlan_name[len('Vlan'):]} {' '.join(dhcpv6_servers)}"
-        )
+            f"config dhcp_relay ipv6 destination del {vlan_name[len('Vlan'):]} {' '.join(dhcpv6_servers)}",
+            DHCP_RELAY_TABLE, vlan_name, None))
     return problems
 
 
-def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ip_to_remove=None):
+def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ip_to_remove=None, force=False):
     """Abort the CLI command if deleting or changing the target object would leave DHCP relay
-    configuration that YANG rejects.
+    configuration that YANG rejects, or with force remove that configuration.
 
     First works out what the command leaves missing (_get_after_removal), then runs every check, one
     per DHCP relay configuration:
@@ -216,6 +231,7 @@ def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ip_to_remov
               of the interface.
         ip_to_remove: For 'interface_ip', the ip_interface object being removed.
             Not used by other object types.
+        force: Remove what each problem names, the same as its command, instead of failing.
     """
     if object_type not in VALID_DEPENDENCY_OBJECT_TYPES:
         raise ValueError("Unsupported object_type: {}".format(object_type))
@@ -225,5 +241,25 @@ def check_dhcp_relay_dependencies(ctx, db, object_name, object_type, ip_to_remov
                 _check_legacy_dhcpv6_relay_dependencies(db, after_removal) +
                 _check_dhcpv4_relay_dependencies(db, after_removal) +
                 _check_dhcpv6_relay_dependencies(db, after_removal))
-    if problems:
-        ctx.fail("\n".join(problems))
+    if problems and not force:
+        ctx.fail("\n".join(problem.message for problem in problems) +
+                 "\nOr rerun with -f/--force-remove-dependencies to remove all of the above.")
+
+    restart = False
+    for problem in problems:
+        if problem.fields is None:
+            db.set_entry(problem.table, problem.key, None)
+            click.echo(f"Removed {problem.key} from {problem.table} table")
+        else:
+            entry = db.get_entry(problem.table, problem.key)
+            for field in problem.fields:
+                entry.pop(field, None)
+            db.set_entry(problem.table, problem.key, entry)
+            click.echo(f"Removed {', '.join(problem.fields)} from {problem.key} in {problem.table} table")
+        # dhcp6relay and ISC dhcrelay read their configuration only when they start; dhcp4relay follows
+        # DHCPV4_RELAY changes and nothing reads the legacy DHCPv6 servers
+        restart = restart or problem.table == DHCP_RELAY_TABLE or (
+            problem.fields == (DHCPV4_SERVERS,) and
+            db.get_entry("DEVICE_METADATA", "localhost").get("has_sonic_dhcpv4_relay") != "True")
+    if restart:
+        handle_restart_dhcp_relay_service()
