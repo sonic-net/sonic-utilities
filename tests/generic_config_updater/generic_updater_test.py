@@ -737,7 +737,7 @@ class TestGenericUpdateFactory(unittest.TestCase):
         # Arrange
         options = [
             {"verbose": {True: None, False: None}},
-            {"dry_run": {True: None, False: gu.ConfigLockDecorator}},
+            {"dry_run": {True: gu.ConfigLockDecorator, False: gu.ConfigLockDecorator}},
             {
                 "config_format": {
                     gu.ConfigFormat.SONICYANG: gu.SonicYangDecorator,
@@ -768,7 +768,7 @@ class TestGenericUpdateFactory(unittest.TestCase):
         # Arrange
         options = [
             {"verbose": {True: None, False: None}},
-            {"dry_run": {True: None, False: gu.ConfigLockDecorator}},
+            {"dry_run": {True: gu.ConfigLockDecorator, False: gu.ConfigLockDecorator}},
             {
                 "config_format": {
                     gu.ConfigFormat.SONICYANG: gu.SonicYangDecorator,
@@ -786,13 +786,42 @@ class TestGenericUpdateFactory(unittest.TestCase):
         # Arrange
         options = [
             {"verbose": {True: None, False: None}},
-            {"dry_run": {True: None, False: gu.ConfigLockDecorator}},
+            {"dry_run": {True: gu.ConfigLockDecorator, False: gu.ConfigLockDecorator}},
             {"ignore_non_yang_tables": {True: None, False: None}},
             {"ignore_paths": {(): None, ("", "/ACL_TABLE"): None}},
         ]
 
         # Act and assert
         self.recursively_test_create_func(options, 0, {}, [], self.validate_create_config_rollbacker)
+
+    def test_create_funcs__lock_shared_only_when_nothing_is_written(self):
+        # Multi-ASIC replace and rollback write to CONFIG_DB also on a dry run
+        cases = [
+            # dry_run, multi_asic, apply is exclusive, replace and rollback are exclusive
+            (False, False, True, True),
+            (False, True, True, True),
+            (True, False, False, False),
+            (True, True, False, True),
+        ]
+        for dry_run, is_multi_asic, apply_exclusive, replace_exclusive in cases:
+            with self.subTest(dry_run=dry_run, is_multi_asic=is_multi_asic), \
+                    patch.object(gu.multi_asic, "is_multi_asic", return_value=is_multi_asic), \
+                    patch.object(gu.multi_asic, "get_namespace_list", return_value=["asic0"]), \
+                    patch.object(gu, "config_lock_context") as lock_context:
+                factory = gu.GenericUpdateFactory()
+                patch_applier = factory.create_patch_applier(gu.ConfigFormat.CONFIGDB, False, dry_run, False, [])
+                config_replacer = factory.create_config_replacer(gu.ConfigFormat.CONFIGDB, False, dry_run, False, [])
+                config_rollbacker = factory.create_config_rollbacker(False, dry_run, False, [])
+                patch_applier.decorated_patch_applier = Mock()
+                config_replacer.decorated_config_replacer = Mock()
+                config_rollbacker.decorated_config_rollbacker = Mock()
+
+                patch_applier.apply(Mock())
+                config_replacer.replace(Mock())
+                config_rollbacker.rollback("anycheckpoint")
+
+                self.assertEqual([apply_exclusive, replace_exclusive, replace_exclusive],
+                                 [c.kwargs["exclusive"] for c in lock_context.call_args_list])
 
     def recursively_test_create_func(self, options, cur_option, params, expected_decorators, create_func):
         if cur_option == len(options):
@@ -1271,6 +1300,19 @@ class TestConfigLockDecorator(unittest.TestCase):
 
         config_lock_decorator.config_lock.acquire_lock.assert_called_once_with(exclusive=True, owner="apply")
 
+    def test_shared_decorator__locks_shared_for_every_action(self):
+        config_lock_decorator = self.__create_config_lock_decorator(shared=True)
+
+        config_lock_decorator.apply(Files.SINGLE_OPERATION_SONIC_YANG_PATCH)
+        config_lock_decorator.replace(Files.SONIC_YANG_AS_JSON)
+        config_lock_decorator.rollback(self.any_checkpoint_name)
+        config_lock_decorator.checkpoint(self.any_checkpoint_name)
+
+        self.assertEqual(
+            config_lock_decorator.config_lock.acquire_lock.call_args_list,
+            [call(exclusive=False, owner=owner) for owner in ("apply", "replace", "rollback", "checkpoint")]
+        )
+
     def test_config_lock__is_exclusive_and_nests(self):
         import tempfile
         from utilities_common import flock
@@ -1301,7 +1343,7 @@ class TestConfigLockDecorator(unittest.TestCase):
 
         config_lock_decorator.config_lock.release_lock.assert_called_once()
 
-    def __create_config_lock_decorator(self):
+    def __create_config_lock_decorator(self, shared=False):
         config_lock = Mock()
 
         patch_applier = Mock()
@@ -1321,4 +1363,5 @@ class TestConfigLockDecorator(unittest.TestCase):
         return gu.ConfigLockDecorator(config_lock=config_lock,
                                       decorated_patch_applier=patch_applier,
                                       decorated_config_replacer=config_replacer,
-                                      decorated_config_rollbacker=config_rollbacker)
+                                      decorated_config_rollbacker=config_rollbacker,
+                                      shared=shared)

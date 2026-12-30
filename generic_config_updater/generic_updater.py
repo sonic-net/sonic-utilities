@@ -505,13 +505,16 @@ class ConfigLockDecorator(Decorator):
                  decorated_config_replacer=None,
                  decorated_config_rollbacker=None,
                  config_lock=ConfigLock(),
-                 scope=multi_asic.DEFAULT_NAMESPACE):
+                 scope=multi_asic.DEFAULT_NAMESPACE,
+                 shared=False):
         Decorator.__init__(self,
                            decorated_patch_applier,
                            decorated_config_replacer,
                            decorated_config_rollbacker,
                            scope=scope)
         self.config_lock = config_lock
+        # A dry run only reads CONFIG_DB, so it takes the lock shared
+        self.shared = shared
 
     def apply(self, patch, sort=True, trace_io: Optional[IO] = None,
               rewrite_emptying_tables=False):
@@ -530,7 +533,7 @@ class ConfigLockDecorator(Decorator):
         self.execute_write_action(Decorator.checkpoint, self, checkpoint_name, exclusive=False)
 
     def execute_write_action(self, action, *args, exclusive=True, **kwargs):
-        self.config_lock.acquire_lock(exclusive=exclusive, owner=action.__name__)
+        self.config_lock.acquire_lock(exclusive=exclusive and not self.shared, owner=action.__name__)
         try:
             action(*args, **kwargs)
         finally:
@@ -570,8 +573,7 @@ class GenericUpdateFactory:
         else:
             raise ValueError(f"config-format '{config_format}' is not supported")
 
-        if not dry_run:
-            patch_applier = ConfigLockDecorator(decorated_patch_applier=patch_applier, scope=self.scope)
+        patch_applier = ConfigLockDecorator(decorated_patch_applier=patch_applier, scope=self.scope, shared=dry_run)
 
         return patch_applier
 
@@ -611,8 +613,8 @@ class GenericUpdateFactory:
         else:
             raise ValueError(f"config-format '{config_format}' is not supported")
 
-        if not dry_run:
-            config_replacer = ConfigLockDecorator(decorated_config_replacer=config_replacer, scope=self.scope)
+        config_replacer = ConfigLockDecorator(decorated_config_replacer=config_replacer, scope=self.scope,
+                                              shared=self.is_read_only(dry_run))
 
         return config_replacer
 
@@ -640,10 +642,14 @@ class GenericUpdateFactory:
                                                            config_replacer=config_replacer,
                                                            scope=self.scope)
 
-        if not dry_run:
-            config_rollbacker = ConfigLockDecorator(decorated_config_rollbacker=config_rollbacker, scope=self.scope)
+        config_rollbacker = ConfigLockDecorator(decorated_config_rollbacker=config_rollbacker, scope=self.scope,
+                                                shared=self.is_read_only(dry_run))
 
         return config_rollbacker
+
+    def is_read_only(self, dry_run):
+        # Multi-ASIC replace and rollback build per-namespace workers that ignore dry_run, so they still write
+        return dry_run and not multi_asic.is_multi_asic()
 
     def init_verbose_logging(self, verbose):
         genericUpdaterLogging.set_verbose(verbose)
