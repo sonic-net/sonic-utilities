@@ -2790,7 +2790,7 @@ Go Back To [Beginning of the document](#) or [Beginning of this section](#bmc)
 
 **show bfd summary**
 
-This command displays the state and key parameters of all BFD sessions.
+This command displays the state, flap count, last flap time, and key parameters of all BFD sessions.
 
 - Usage:
   ```
@@ -2800,16 +2800,16 @@ This command displays the state and key parameters of all BFD sessions.
   ```
   >> show bfd summary
   Total number of BFD sessions: 3
-  Peer Addr    Interface    Vrf      State    Type          Local Addr      TX Interval    RX Interval    Multiplier  Multihop
-  -----------  -----------  -------  -------  ------------  ------------  -------------  -------------  ------------  ----------
-  10.0.1.1     default      default  DOWN     async_active  10.0.0.1                300            500             3  true
-  10.0.2.1     Ethernet12   default  UP       async_active  10.0.0.1                200            600             3  false
-  2000::10:1   default      default  UP       async_active  2000::1                 100            700             3  false
+  Peer Addr    Interface    Vrf      State    Type          Local Addr      TX Interval    RX Interval    Multiplier  Multihop    Local Discriminator      Flaps  Last Flap
+  -----------  -----------  -------  -------  ------------  ------------  -------------  -------------  ------------  ----------  ---------------------  -------  -------------------
+  10.0.1.1     default      default  DOWN     async_active  10.0.0.1                300            500             3  true        NA                           2  2026-06-13 19:01:00
+  10.0.2.1     Ethernet12   default  UP       async_active  10.0.0.1                200            600             3  false       88                           0  NA
+  2000::10:1   default      default  UP       async_active  2000::1                 100            700             3  false       NA                           0  NA
   ```
 
 **show bfd peer**
 
-This command displays the state and key parameters of all BFD sessions that match an IP address.
+This command displays the state, flap count, last flap time, and key parameters of all BFD sessions that match an IP address.
 
 - Usage:
   ```
@@ -2819,9 +2819,9 @@ This command displays the state and key parameters of all BFD sessions that matc
   ```
   >> show bfd peer 10.0.1.1
   Total number of BFD sessions for peer IP 10.0.1.1: 1
-  Peer Addr    Interface    Vrf      State    Type          Local Addr      TX Interval    RX Interval    Multiplier  Multihop
-  -----------  -----------  -------  -------  ------------  ------------  -------------  -------------  ------------  ----------
-  10.0.1.1     default      default  DOWN     async_active  10.0.0.1                300            500             3  true
+  Peer Addr    Interface    Vrf      State    Type          Local Addr      TX Interval    RX Interval    Multiplier  Multihop    Local Discriminator      Flaps  Last Flap
+  -----------  -----------  -------  -------  ------------  ------------  -------------  -------------  ------------  ----------  ---------------------  -------  -------------------
+  10.0.1.1     default      default  DOWN     async_active  10.0.0.1                300            500             3  true        NA                           2  2026-06-13 19:01:00
   ```
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#bfd)
