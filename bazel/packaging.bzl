@@ -161,7 +161,8 @@ SCRIPTS = ['scripts/aclshow',
  'scripts/wredstat',
  'scripts/sonic-error-report',
  'scripts/chassis_db_consistency_checker.py',
- 'scripts/sonic-dpu-flow-dump.py']
+ 'scripts/sonic-dpu-flow-dump.py',
+ 'scripts/port_check.py']
 
 ENTRY_POINTS = {'console_scripts': ['acl-loader = acl_loader.main:cli',
                      'config = config.main:config',
