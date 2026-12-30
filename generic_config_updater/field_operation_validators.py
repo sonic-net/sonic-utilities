@@ -3,9 +3,11 @@ import re
 import json
 import jsonpointer
 import subprocess
-from sonic_py_common import device_info
-from .gu_common import GenericConfigUpdaterError
+from sonic_py_common import device_info, multi_asic
+from .gu_common import GenericConfigUpdaterError, genericUpdaterLogging
 from swsscommon import swsscommon
+
+logger = genericUpdaterLogging.get_logger(title="Field Operation Validator")
 
 # Default FEC modes when STATE_DB does not advertise supported_fecs for a port.
 # Kept local to avoid pulling utilities_common into the GCU wheel.
@@ -14,6 +16,7 @@ from swsscommon import swsscommon
 DEFAULT_SUPPORTED_FECS_LIST = ['rs', 'fc', 'none', 'auto']
 
 STATE_DB_NAME = 'STATE_DB'
+PG_PROFILE_LOOKUP_FILE = 'pg_profile_lookup.ini'
 REDIS_TIMEOUT_MSECS = 0
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 GCU_TABLE_MOD_CONF_FILE = f"{SCRIPT_DIR}/gcu_field_operation_validators.conf.json"
@@ -218,7 +221,31 @@ def read_statedb_entry(scope, table, key, field):
     return tbl.hget(key, field)[1]
 
 
-def port_config_update_validator(scope, patch_element):
+def get_pg_profile_lookup(scope=None):
+    """Lossless PG profile rows of the HWSKU's pg_profile_lookup.ini as
+    ``{speed: {cable length, ...}}``, parsed the way buffermgrd does (whitespace
+    separated, '#' comments). For an ASIC namespace (``scope`` asicN) the file is
+    read from the HWSKU's per-ASIC directory, ``<hwsku>/<N>/``, the only one the
+    buffermgrd of that namespace sees; otherwise from the HWSKU directory itself.
+    None when there is no file there (dynamic-buffer SKUs, VS). A HWSKU directory
+    that can't be resolved is an error, not a reason to skip the check."""
+    _, lookup_dir = device_info.get_paths_to_platform_and_hwsku_dirs()
+    if scope and scope.startswith(multi_asic.ASIC_NAME_PREFIX):
+        lookup_dir = os.path.join(lookup_dir, multi_asic.get_asic_id_from_name(scope))
+    lookup_file = os.path.join(lookup_dir, PG_PROFILE_LOOKUP_FILE)
+    if not os.path.isfile(lookup_file):
+        return None
+    lookup = {}
+    with open(lookup_file) as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) < 2 or parts[0].startswith('#'):
+                continue
+            lookup.setdefault(parts[0], set()).add(parts[1])
+    return lookup
+
+
+def port_config_update_validator(scope, patch_element, target_config=None):
 
     def _validate_field(field, port, value):
         if field == "fec":
@@ -237,6 +264,16 @@ def port_config_update_validator(scope, patch_element):
                 return False
             return True
         if field == "speed":
+            # buffermgrd rebuilds the port's lossless PG profile at the new speed from
+            # pg_profile_lookup.ini; with no row for the port's cable length it drops the
+            # update and keeps the old profile (see cable_length_config_update_validator).
+            # The lookup does not depend on StateDB, so a chassis is checked too. The cable
+            # length comes from the target config, which the GCU dispatcher always passes.
+            if target_config is not None:
+                lookup = _pg_profile_lookup_to_check(scope, target_config)
+                if lookup is not None and not _has_pg_profile(
+                        lookup, port, str(value), _port_cable_length(target_config, port)):
+                    return False
             # For chassis, skip speed validation as desired speed is not in supported_speeds of StateDB.
             if device_info.is_chassis():
                 return True
@@ -288,3 +325,88 @@ def port_config_update_validator(scope, patch_element):
                             else:
                                 continue
     return True
+
+
+def cable_length_config_update_validator(scope, patch_element, target_config):
+    """
+    Refuses a CABLE_LENGTH value the traditional buffer model can't act on.
+
+    buffermgrd derives a port's lossless PG profile from the (speed, cable length)
+    row of the HWSKU's pg_profile_lookup.ini. For a length with no row at the
+    port's speed it logs an error, drops the update and leaves BUFFER_PG on the
+    previous profile, while CONFIG_DB claims the new length: the headroom silently
+    stays sized for the old cable. The YANG model only checks the ``<num>m`` shape.
+
+    The port's speed and the buffer model come from ``target_config``, the
+    simulated post-patch config, so a speed changed by the same patch counts.
+    Permissive wherever the check can't be made: dynamic buffer model, no lookup
+    file, port speed unknown.
+
+    A port with no lossless PGs is checked too, although buffermgrd would not
+    consult the lookup for it yet: enabling PFC on it later would hit the same
+    silent failure, and that PORT_QOS_MAP change is not validated.
+    """
+    if patch_element["op"] not in ("add", "replace"):
+        return True
+
+    lengths = _cable_lengths_in_patch(patch_element)
+    if not lengths:
+        return True
+
+    lookup = _pg_profile_lookup_to_check(scope, target_config)
+    if lookup is None:
+        return True
+
+    return all(_has_pg_profile(lookup, port, _config_field(target_config, "PORT", port, "speed"), length)
+               for port, length in lengths)
+
+
+def _cable_lengths_in_patch(patch_element):
+    """(port, length) pairs a CABLE_LENGTH patch element sets, whether it targets
+    the table, one group, or one port. Values of an unexpected shape are left to
+    YANG validation."""
+    parts = jsonpointer.JsonPointer(patch_element["path"]).parts
+    value = patch_element.get("value")
+    depth = len(parts)  # 1: /CABLE_LENGTH, 2: /CABLE_LENGTH/<group>, 3: /CABLE_LENGTH/<group>/<port>
+    if depth == 3 and isinstance(value, str):
+        return [(parts[2], value)]
+    groups = []
+    if depth == 2 and isinstance(value, dict):
+        groups = [value]
+    elif depth == 1 and isinstance(value, dict):
+        groups = [g for g in value.values() if isinstance(g, dict)]
+    return [(port, length) for g in groups for port, length in g.items() if isinstance(length, str)]
+
+
+def _config_field(target_config, table, key, field):
+    return target_config.get(table, {}).get(key, {}).get(field)
+
+
+def _port_cable_length(target_config, port):
+    """``port``'s cable length from whichever CABLE_LENGTH group lists it, or None."""
+    groups = target_config.get("CABLE_LENGTH", {}).values()
+    return next((g[port] for g in groups if isinstance(g, dict) and port in g), None)
+
+
+def _pg_profile_lookup_to_check(scope, target_config):
+    """The pg_profile_lookup.ini table a (speed, cable length) pair must have a row
+    in, or None when buffermgrd would not consult one: no lookup file, or the
+    dynamic buffer model."""
+    if _config_field(target_config, "DEVICE_METADATA", "localhost", "buffer_model") == "dynamic":
+        return None
+    return get_pg_profile_lookup(scope)
+
+
+def _has_pg_profile(lookup, port, speed, cable_length):
+    """Whether buffermgrd can build ``port``'s lossless PG profile from ``lookup``
+    at ``speed`` and ``cable_length``. Missing speed or length can't be checked;
+    0m means "no lossless profile" to buffermgrd. A miss is logged."""
+    if not speed or not cable_length or cable_length == "0m":
+        return True
+    if cable_length in lookup.get(speed, ()):
+        return True
+    logger.log_error(
+        "port {}: no PG profile for speed {} and cable length {} in {}; lengths listed at that speed: {}"
+        .format(port, speed, cable_length, PG_PROFILE_LOOKUP_FILE,
+                ", ".join(sorted(lookup.get(speed, ()))) or "none"))
+    return False
