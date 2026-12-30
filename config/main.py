@@ -6392,7 +6392,8 @@ def advertised_types(ctx, interface_name, interface_type_list, verbose):
 @click.option('-y', '--yes', is_flag=True, callback=_abort_if_false, expose_value=False, prompt='Do you want to Breakout the port, continue?')
 @click.option('-v', '--verbose', is_flag=True, help="Enable verbose output")
 @click.pass_context
-# The lock covers the extra-tables confirmation too: its answer depends on the state the breakout then rewrites
+# The lock covers the extra-tables confirmation too: its answer depends on the state the breakout then rewrites.
+# CONFIG_DB writes are rare, so another writer seldom waits while a person answers, and no recheck is needed.
 @config_lock(CONFIG_LOCK, exclusive=True, name='interface breakout')
 def breakout(ctx, interface_name, mode, verbose, force_remove_dependencies, load_predefined_config):
     """ Set interface breakout mode """
