@@ -397,13 +397,20 @@ def counters(tunnel, period, verbose):
     ns_list = multi_asic_util.multi_asic_get_ns_list(namespace)
 
     # When a tunnel name is provided without a namespace, only run tunnelstat
-    # in namespaces where the tunnel is configured.
+    # in namespaces where the tunnel is configured or has counters. EVPN P2P
+    # tunnels (EVPN_<remote_ip>) are created by vxlanorch and are in
+    # COUNTERS_TUNNEL_NAME_MAP but not in CONFIG_DB.
     if namespace is None and tunnel is not None:
         filtered = []
         for ns in ns_list:
             config_db = ConfigDBConnector(use_unix_socket_path=cli_uses_unix_socket(), namespace=ns)
             config_db.connect()
             if config_db.get_entry('VXLAN_TUNNEL', tunnel):
+                filtered.append(ns)
+                continue
+            counters_db = SonicV2Connector(use_unix_socket_path=cli_uses_unix_socket(), namespace=ns)
+            counters_db.connect(counters_db.COUNTERS_DB)
+            if counters_db.get(counters_db.COUNTERS_DB, 'COUNTERS_TUNNEL_NAME_MAP', tunnel):
                 filtered.append(ns)
         ns_list = filtered
 

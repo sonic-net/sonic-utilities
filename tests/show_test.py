@@ -1060,6 +1060,65 @@ class TestShowVxlan(object):
         assert result.exit_code == 0
         mock_run_command.assert_called_once_with(['tunnelstat', '-T', 'vxlan', '-p', '3', '-i', 'tunnel1'], display_cmd=True)
 
+    @patch('show.vxlan.SonicV2Connector')
+    @patch('show.vxlan.ConfigDBConnector')
+    @patch('utilities_common.cli.run_command')
+    def test_counters_evpn_tunnel(self, mock_run_command, mock_cfg_db_cls, mock_db_cls):
+        # vxlanorch creates EVPN_<remote_ip> tunnels: they are in COUNTERS_TUNNEL_NAME_MAP, not in CONFIG_DB
+        mock_cfg_db_cls.return_value.get_entry.return_value = {}
+        counters = {'COUNTERS_TUNNEL_NAME_MAP': {'EVPN_10.0.0.1': 'oid:0x2a0000000035f'}}
+        mock_db_cls.return_value.get.side_effect = lambda db, table, key: counters.get(table, {}).get(key)
+        runner = CliRunner()
+        result = runner.invoke(show.cli.commands['vxlan'].commands['counters'], ['EVPN_10.0.0.1'])
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code == 0
+        assert 'not configured' not in result.output
+        mock_run_command.assert_called_once_with(
+            ['tunnelstat', '-T', 'vxlan', '-i', 'EVPN_10.0.0.1'], display_cmd=False)
+
+    @patch('show.vxlan.multi_asic.is_multi_asic', MagicMock(return_value=True))
+    @patch('show.vxlan.multi_asic_util.multi_asic_get_ns_list', MagicMock(return_value=['asic0', 'asic1']))
+    @patch('show.vxlan.SonicV2Connector')
+    @patch('show.vxlan.ConfigDBConnector')
+    @patch('utilities_common.cli.run_command')
+    def test_counters_evpn_tunnel_multi_asic(self, mock_run_command, mock_cfg_db_cls, mock_db_cls):
+        mock_cfg_db_cls.return_value.get_entry.return_value = {}
+        counters = {
+            'asic0': {'COUNTERS_TUNNEL_NAME_MAP': {}},
+            'asic1': {'COUNTERS_TUNNEL_NAME_MAP': {'EVPN_10.0.0.1': 'oid:0x2a0000000035f'}},
+        }
+
+        def counters_db(use_unix_socket_path=False, namespace=None):
+            db = MagicMock()
+            db.get.side_effect = lambda db_name, table, key: counters[namespace].get(table, {}).get(key)
+            return db
+        mock_db_cls.side_effect = counters_db
+        runner = CliRunner()
+        result = runner.invoke(show.cli.commands['vxlan'].commands['counters'], ['EVPN_10.0.0.1'])
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code == 0
+        assert 'Namespace: asic1' in result.output
+        assert 'Namespace: asic0' not in result.output
+        mock_run_command.assert_called_once_with(
+            ['sudo', 'ip', 'netns', 'exec', 'asic1', 'tunnelstat', '-T', 'vxlan', '-i', 'EVPN_10.0.0.1'],
+            display_cmd=False)
+
+    @patch('show.vxlan.SonicV2Connector')
+    @patch('show.vxlan.ConfigDBConnector')
+    @patch('utilities_common.cli.run_command')
+    def test_counters_tunnel_not_configured(self, mock_run_command, mock_cfg_db_cls, mock_db_cls):
+        mock_cfg_db_cls.return_value.get_entry.return_value = {}
+        mock_db_cls.return_value.get.return_value = None
+        runner = CliRunner()
+        result = runner.invoke(show.cli.commands['vxlan'].commands['counters'], ['EVPN_10.0.0.2'])
+        print(result.exit_code)
+        print(result.output)
+        assert result.exit_code == 0
+        assert result.output == 'VXLAN tunnel EVPN_10.0.0.2 not configured\n'
+        mock_run_command.assert_not_called()
+
     def teardown_method(self):
         print('TEAR DOWN')
 
