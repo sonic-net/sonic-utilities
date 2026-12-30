@@ -101,8 +101,8 @@ class TestPortChannel(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code != 0
-        assert "Interface 'PortChannel10' is in use by Vlan100, remove it first: " \
-               "config dhcpv4_relay del Vlan100 --source-interface" in result.output
+        assert ("Cannot remove PortChannel10. Remove these references first:\n"
+                "/DHCPV4_RELAY/Vlan100/source_interface\n") in result.output
 
         db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan100", None)
 

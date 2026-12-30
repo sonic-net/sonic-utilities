@@ -9597,7 +9597,9 @@ This sub-section explains how to create and delete loopback interfaces.
 This command is used to add or delete loopback interfaces.
 It is recommended to use loopback names in the format "Loopbackxxx", where "xxx" is number of 1 to 3 digits. Ex: "Loopback11".
 
-A loopback interface cannot be deleted while a `DHCPV4_RELAY` entry uses it as `source_interface`; the error names the command to run first. The same applies to the commands that delete it as a side effect: removing its last IP address while it is not bound to a VRF, `config interface vrf unbind`, and `config vrf del` or `config vnet del` for the VRF or VNET it is bound to.
+A loopback interface cannot be deleted while a `DHCPV4_RELAY` entry uses it as `source_interface`. The error lists the referencing CONFIG_DB path, for example `/DHCPV4_RELAY/Vlan100/source_interface`. The same applies to the commands that delete it as a side effect: removing its last IP address while it is not bound to a VRF, `config interface vrf unbind`, and `config vrf del` or `config vnet del` for the VRF or VNET it is bound to.
+
+`config loopback del` also checks YANG references before removing any addresses. If other configuration still references the loopback, the command lists the CONFIG_DB paths to change first. The loopback's own IP addresses do not block deletion.
 
 - Usage:
   ```
@@ -9671,7 +9673,7 @@ Note: vrf-name should always start with keyword "Vrf"
 
 This command deletes vrf with name vrf-name.
 
-A VRF cannot be deleted while a `DHCPV4_RELAY` entry uses it as `server_vrf`, or uses a loopback interface bound to it as `source_interface`. Deleting a VRF also removes the IP addresses of the VLANs bound to it, so it fails while such a VLAN has legacy DHCP servers (see `config interface ip remove`). The error names the command to run first.
+A VRF cannot be deleted while a `DHCPV4_RELAY` entry uses it as `server_vrf`, or uses a loopback interface bound to it as `source_interface`. The error lists the referencing CONFIG_DB paths. Deleting a VRF also removes the IP addresses of the VLANs bound to it, so it fails while such a VLAN has legacy DHCP servers (see `config interface ip remove`).
 
 - Usage:
   ```
@@ -11838,7 +11840,7 @@ Command takes two optional arguements given below.
 2) fallback - true/false. LACP fallback feature can be enabled / disabled.  When it is set to true, only one member port will be selected as active per portchannel during fallback mode. Refer https://github.com/sonic-net/SONiC/blob/master/doc/lag/LACP%20Fallback%20Feature%20for%20SONiC_v0.5.md for more details about fallback feature.
 3) fast-rate - true/false, default is false (slow). Option specifying the rate in which we'll ask our link partner to transmit LACPDU packets in 802.3ad mode. slow - request partner to transmit LACPDUs every 30 seconds, fast - request partner to transmit LACPDUs every 1 second. In slow mode 60-90 seconds needed to detect linkdown, in fast mode only 2-3 seconds.
 
-A port channel can be deleted only if it does not have any members or the members are already deleted. When a user tries to delete a port channel and the port channel still has one or more members that exist, the deletion of port channel is blocked. A port channel also cannot be deleted while a `DHCPV4_RELAY` entry uses it as `source_interface`; the error names the command to run first.
+A port channel can be deleted only if it does not have any members or the members are already deleted. When a user tries to delete a port channel and the port channel still has one or more members that exist, the deletion of port channel is blocked. A port channel also cannot be deleted while a `DHCPV4_RELAY` entry uses it as `source_interface`; the error lists the referencing CONFIG_DB paths.
 
 - Usage:
   ```
@@ -15041,7 +15043,7 @@ This command is used to add or delete the vlan.
   admin@sonic:~$ sudo config vlan add 100
   ```
 
-A VLAN cannot be deleted while it has IP addresses, members or VXLAN mappings, while it has DHCP relay configuration in the `DHCPV4_RELAY` or `DHCP_RELAY` table, or while a `DHCPV4_RELAY` entry uses it as `source_interface`. Remove those first; the DHCP relay errors name the command to run, except for a `DHCP_RELAY` entry that has no servers. Legacy DHCP servers in the `VLAN` entry are deleted with the VLAN. The `--no_restart_dhcp_relay` option no longer has any effect: `config vlan del` used to delete the VLAN's `DHCP_RELAY` entry and restart the DHCP relay service, and now refuses instead, the same as for `DHCPV4_RELAY`.
+A VLAN cannot be deleted while it has IP addresses, members or VXLAN mappings, while it has DHCP relay configuration in the `DHCPV4_RELAY` or `DHCP_RELAY` table, or while a `DHCPV4_RELAY` entry uses it as `source_interface`. Remove those first; the DHCP relay errors list the referencing CONFIG_DB paths, including entries without servers. Legacy DHCP servers in the `VLAN` entry are deleted with the VLAN. The `--no_restart_dhcp_relay` option no longer has any effect: `config vlan del` used to delete the VLAN's `DHCP_RELAY` entry and restart the DHCP relay service, and now refuses instead, the same as for `DHCPV4_RELAY`.
 
 
 **config vlan add/del -m**
@@ -15644,7 +15646,9 @@ Optional Parameters: peer_list, guid, scope, advertised_prefix, overlay_dmac, sr
 
 This command deletes vnet with vnet-name and its associated binded interfaces and routes.
 
-A VNET cannot be deleted while a `DHCPV4_RELAY` entry uses a loopback interface bound to it as `source_interface`. Deleting a VNET also removes the IP addresses of the VLANs bound to it, so it fails while such a VLAN has legacy DHCP servers (see `config interface ip remove`). The error names the command to run first.
+A VNET cannot be deleted while a `DHCPV4_RELAY` entry uses a loopback interface bound to it as `source_interface`. Deleting a VNET also removes the IP addresses of the VLANs bound to it, so it fails while such a VLAN has legacy DHCP servers (see `config interface ip remove`).
+
+`config vnet del` also checks YANG references to the VNET and any loopbacks it would delete. It lists the CONFIG_DB paths to change first, excluding the bindings, addresses and routes it removes itself. If either command cannot load the running configuration for this check, it stops before making changes.
 
 - Usage:
   ```
