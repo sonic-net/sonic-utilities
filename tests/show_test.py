@@ -1923,3 +1923,19 @@ class TestCsonicNeighborEnv(object):
 
     def teardown_method(self):
         print('TEAR DOWN')
+
+
+class TestShowManagementInterface(object):
+    @patch('show.main.ConfigDBConnector')
+    def test_address_without_gateway(self, mock_connector):
+        mock_connector.return_value.get_table.return_value = {
+            ('eth0', '10.0.0.100/24'): {},
+            ('eth0', '2001:db8::100/64'): {'gwaddr': '2001:db8::1'},
+        }
+        result = CliRunner().invoke(show.cli.commands['management_interface'].commands['address'], [])
+        assert result.exit_code == SUCCESS
+        assert result.output == (
+            'Management IP address = 10.0.0.100/24\n'
+            'Management Network Default Gateway = N/A\n'
+            'Management IP address = 2001:db8::100/64\n'
+            'Management Network Default Gateway = 2001:db8::1\n')

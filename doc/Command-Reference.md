@@ -9742,7 +9742,7 @@ This command displays the routes that are present in the routing table 6000 that
 
 **show management_interface address**
 
-This command displays the IP address(es) configured for the management interface "eth0" and the management network default gateway.
+This command displays the IP address(es) configured for the management interface "eth0" and the management network default gateway. The gateway is shown as `N/A` for an address configured without one.
 
 - Usage:
   ```
