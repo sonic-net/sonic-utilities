@@ -356,34 +356,26 @@ class TestConfigLock:
             finally:
                 holder.close()
 
-    def test_inherited_marker_needs_the_exporter_to_hold_the_lock(self):
+    def test_exclusive_marker_without_the_lock_descriptor_proves_nothing(self, capsys):
         with tempfile.NamedTemporaryFile() as lock:
             parent = os.getppid()
-            exclusive = flock.CONFIG_LOCK_EXCLUSIVE
-            marker = "{}:{}:{}".format(lock.name, exclusive, parent)
+            marker = "{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_EXCLUSIVE, parent)
             with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: marker}):
                 # Nobody holds the lock
                 assert flock._held_mode(lock.name) is None
                 holder = open(lock.name, "r+")
                 try:
+                    # Somebody holds it, and the record still names the live process that exported the marker. It
+                    # may be a writer that took the lock after the exporter released it, so the child must wait
                     assert flock.acquire_flock(holder, 0, shared=False)
-                    # An unrelated writer holds it, not the exporter
-                    holder.write("other, pid 1\n")
-                    holder.flush()
-                    assert flock._held_mode(lock.name) is None
-                    holder.seek(0)
-                    holder.truncate()
                     holder.write("config, pid {}\n".format(parent))
                     holder.flush()
-                    assert flock._held_mode(lock.name) == exclusive
+                    assert flock._held_mode(lock.name) is None
+                    self._busy(self._decorated(lock.name, True), capsys)
                 finally:
                     holder.close()
             # A shared hold cannot be proven, the child takes its own shared lock
             marker = "{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_SHARED, parent)
-            with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: marker}):
-                assert flock._held_mode(lock.name) is None
-            # The exporting process is gone
-            marker = "{}:{}:{}".format(lock.name, exclusive, 2 ** 22 + 12345)
             with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: marker}):
                 assert flock._held_mode(lock.name) is None
 
@@ -411,15 +403,16 @@ class TestConfigLock:
     def test_only_an_exclusive_holder_hands_out_its_lock_descriptor(self, exclusive):
         with tempfile.NamedTemporaryFile() as lock:
             with flock.config_lock_context(exclusive, lock.name, "holder"):
-                fds = flock.held_fds()
+                args = flock.popen_lock_args()
                 marker = os.environ[flock.CONFIG_LOCK_ENV]
                 if exclusive:
-                    assert len(fds) == 1
+                    fds = args["pass_fds"]
+                    assert args == {"pass_fds": fds} and len(fds) == 1
                     assert marker == "{}:{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_EXCLUSIVE, os.getpid(), fds[0])
                 else:
-                    assert fds == ()
+                    assert args == {}
                     assert marker == "{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_SHARED, os.getpid())
-            assert flock.held_fds() == ()
+            assert flock.popen_lock_args() == {}
 
     def test_inherited_descriptor_proves_the_hold_without_its_exporter(self):
         gone = 2 ** 22 + 12345
@@ -431,20 +424,22 @@ class TestConfigLock:
             def seen_with(descriptor):
                 marker = "{}:{}:{}:{}".format(lock.name, flock.CONFIG_LOCK_EXCLUSIVE, gone, descriptor)
                 with mock.patch.dict(os.environ, {flock.CONFIG_LOCK_ENV: marker}):
-                    return flock._held_mode(lock.name), flock.held_fds()
+                    args = flock.popen_lock_args()
+                    passed_on = flock.CONFIG_LOCK_ENV in (args.get("env") or os.environ)
+                    return flock._held_mode(lock.name), args.get("pass_fds", ()), passed_on
 
             try:
                 # Nobody holds the lock
-                assert seen_with(fd) == (None, ())
+                assert seen_with(fd) == (None, (), False)
                 assert flock.acquire_flock(fd, 0)
                 os.pwrite(fd, "config, pid {}\n".format(gone).encode(), 0)
-                assert seen_with(fd) == (flock.CONFIG_LOCK_EXCLUSIVE, (fd,))
-                # A descriptor of another file, or one that does not hold the lock, proves nothing
-                assert seen_with(elsewhere) == (None, ())
-                assert seen_with(other) == (None, ())
+                assert seen_with(fd) == (flock.CONFIG_LOCK_EXCLUSIVE, (fd,), True)
+                # A descriptor of another file, or one that does not hold the lock, proves nothing and is not passed on
+                assert seen_with(elsewhere) == (None, (), False)
+                assert seen_with(other) == (None, (), False)
                 # The exporter clears the record before it releases the lock
                 os.ftruncate(fd, 0)
-                assert seen_with(fd) == (None, ())
+                assert seen_with(fd) == (None, (), False)
             finally:
                 for descriptor in (fd, other, elsewhere):
                     os.close(descriptor)
@@ -483,11 +478,11 @@ class TestConfigLock:
             middle = prologue + (
                 "@flock.config_lock({0!r})\n"
                 "def run():\n"
-                "    subprocess.Popen([sys.executable, '-c', {1!r}], pass_fds=flock.held_fds())\n"
+                "    subprocess.Popen([sys.executable, '-c', {1!r}], **flock.popen_lock_args())\n"
                 "run()\n").format(lock_file, last)
             holder_code = prologue + (
                 "with flock.config_lock_context(True, {0!r}, 'holder'):\n"
-                "    subprocess.Popen([sys.executable, '-c', {1!r}], pass_fds=flock.held_fds())\n"
+                "    subprocess.Popen([sys.executable, '-c', {1!r}], **flock.popen_lock_args())\n"
                 "    time.sleep(60)\n").format(lock_file, middle)
 
             holder = subprocess.Popen([sys.executable, "-c", holder_code])
@@ -519,7 +514,7 @@ class TestConfigLock:
                 holder.kill()
 
     @pytest.mark.parametrize("naming_mode", ["default", "alias"])
-    def test_run_command_starts_commands_with_the_lock_descriptor(self, naming_mode):
+    def test_run_command_starts_commands_with_the_lock_of_the_calling_thread(self, naming_mode):
         from utilities_common import cli as clicommon
         process = mock.MagicMock(returncode=0)
         process.communicate.return_value = ("", "")
@@ -530,14 +525,25 @@ class TestConfigLock:
             with mock.patch.object(clicommon.subprocess, "Popen", return_value=process) as popen, \
                     mock.patch.object(clicommon, "get_interface_naming_mode", return_value=naming_mode):
                 clicommon.run_command(["config", "interface", "startup", "Ethernet0"])
-            return popen.call_args.kwargs["pass_fds"]
+            return {name: value for name, value in popen.call_args.kwargs.items() if name in ("pass_fds", "env")}
+
+        def run_in_other_thread():
+            results = []
+            thread = threading.Thread(target=lambda: results.append(run()))
+            thread.start()
+            thread.join()
+            return results[0]
 
         with tempfile.NamedTemporaryFile() as lock:
-            assert run() == ()
+            assert run() == {}
             with flock.config_lock_context(True, lock.name, "holder"):
-                fds = flock.held_fds()
+                fds = flock.popen_lock_args()["pass_fds"]
                 assert len(fds) == 1
-                assert run() == fds
+                assert run() == {"pass_fds": fds}
+                # A thread that does not take part in the hold gets neither the descriptor nor the marker
+                args = run_in_other_thread()
+                assert list(args) == ["env"] and flock.CONFIG_LOCK_ENV not in args["env"]
+                assert flock.CONFIG_LOCK_ENV in os.environ
 
     def test_worker_thread_shares_hold(self):
         with tempfile.NamedTemporaryFile() as lock:
@@ -559,6 +565,48 @@ class TestConfigLock:
 
             with mock.patch.object(flock, "CONFIG_LOCK_TIMEOUT", 0):
                 assert outer() == ["ran"]
+
+    @pytest.mark.parametrize("bypass", [False, True])
+    def test_only_the_threads_in_the_hold_share_it_with_their_commands(self, bypass):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+        def in_thread(func):
+            results = []
+            thread = threading.Thread(target=lambda: results.append(func()))
+            thread.start()
+            thread.join()
+            return results[0]
+
+        with tempfile.NamedTemporaryFile() as lock:
+            child = ("import sys; sys.path.insert(0, {!r}); from utilities_common import flock; "
+                     "flock.CONFIG_LOCK_TIMEOUT = 0; "
+                     "print(flock.config_lock({!r}, exclusive=True)(lambda: 'ok')())").format(root, lock.name)
+
+            def start_command():
+                result = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=20,
+                                        **flock.popen_lock_args())
+                return result.returncode, result.stdout.strip()
+
+            # A bypass holds nothing, so let somebody else hold the lock that the commands ask for
+            other = open(lock.name, "r") if bypass else None
+            try:
+                if bypass:
+                    assert flock.acquire_flock(other, 0)
+                hold = flock.config_lock_bypass(lock.name) if bypass else flock.config_lock_context(True, lock.name)
+                with hold:
+                    snapshot = flock.held_snapshot()
+
+                    def start_in_worker():
+                        with flock.adopt_held(snapshot):
+                            return start_command()
+
+                    own, worker, unrelated = start_command(), in_thread(start_in_worker), in_thread(start_command)
+            finally:
+                if other:
+                    other.close()
+
+            assert own == worker == (0, "ok")
+            assert unrelated[0] == flock.CONFIG_LOCK_BUSY_EXIT
 
     def test_nested_exclusive_in_shared_fails(self, capsys):
         with tempfile.NamedTemporaryFile() as lock:
@@ -583,7 +631,8 @@ class TestConfigLock:
 
             @flock.config_lock(lock.name, exclusive=True)
             def outer():
-                return subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=20)
+                return subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=20,
+                                      **flock.popen_lock_args())
 
             result = outer()
             assert result.returncode == 0, result.stderr
