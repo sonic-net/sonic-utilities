@@ -1,8 +1,10 @@
 import sys
 import os
+import json
 import traceback
 
 from click.testing import CliRunner
+from utilities_common.cli import UserCache
 
 test_path = os.path.dirname(os.path.abspath(__file__))
 modules_path = os.path.dirname(test_path)
@@ -98,6 +100,21 @@ class TestTunnelstat(object):
         show.run_command(['tunnelstat', '-D'])
         for line in expected:
             assert line in result.output
+
+    def test_single_tunnel_not_in_snapshot(self):
+        # Snapshot saved before vtep1 existed: it holds only the time
+        cache_dir = UserCache(app_name='tunnelstat', tag='').get_directory()
+        with open(os.path.join(cache_dir, 'tunnelstat'), 'w') as f:
+            json.dump({'time': '2026-12-30T10:00:00'}, f)
+        runner = CliRunner()
+        result = runner.invoke(show.cli.commands["vxlan"].commands["counters"], ["vtep1"])
+        print(result.output)
+
+        # remove the counters snapshot
+        show.run_command(['tunnelstat', '-D'])
+        assert result.exit_code == 0
+        assert result.output == ("Last cached time was 2026-12-30T10:00:00\n" +
+                                 show_vxlan_counters_interface_output)
 
     @classmethod
     def teardown_class(cls):
