@@ -208,13 +208,12 @@ class Tunnelstat(object):
 
         cntr = cnstat_new_dict.get(tunnel)
 
-        if cnstat_old_dict:
+        if cnstat_old_dict and cnstat_old_dict.get(tunnel):
             old_cntr = cnstat_old_dict.get(tunnel)
-            if old_cntr:
-                body = body % (ns_diff(cntr['rx_p_ok'], old_cntr['rx_p_ok']),
-                            ns_diff(cntr['rx_b_ok'], old_cntr['rx_b_ok']),
-                            ns_diff(cntr['tx_p_ok'], old_cntr['tx_p_ok']),
-                            ns_diff(cntr['tx_b_ok'], old_cntr['tx_b_ok']))
+            body = body % (ns_diff(cntr['rx_p_ok'], old_cntr['rx_p_ok']),
+                           ns_diff(cntr['rx_b_ok'], old_cntr['rx_b_ok']),
+                           ns_diff(cntr['tx_p_ok'], old_cntr['tx_p_ok']),
+                           ns_diff(cntr['tx_b_ok'], old_cntr['tx_b_ok']))
         else:
             body = body % (cntr['rx_p_ok'], cntr['rx_b_ok'], cntr['tx_p_ok'], cntr['tx_b_ok'])
 
