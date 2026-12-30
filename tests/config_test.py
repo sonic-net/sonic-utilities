@@ -1740,7 +1740,8 @@ class TestLoadMinigraph(object):
             result = CliRunner().invoke(config.config.commands["load_minigraph"], args)
 
         assert result.exit_code == 0
-        assert markers == [f"{config.CONFIG_LOCK}:{mode}:{os.getpid()}"]
+        assert len(markers) == 1
+        assert markers[0].startswith(f"{config.CONFIG_LOCK}:{mode}:{os.getpid()}")
 
     @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
                 mock.MagicMock(return_value=load_minigraph_platform_path))

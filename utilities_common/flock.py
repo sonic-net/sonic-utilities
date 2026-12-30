@@ -5,6 +5,7 @@ import fcntl
 import functools
 import inspect
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -102,6 +103,9 @@ CONFIG_LOCK_EXCLUSIVE = "exclusive"
 CONFIG_LOCK_SHARED = "shared"
 # Not a hold: the command was told to run without the lock (-b), and so are the config commands it starts
 CONFIG_LOCK_BYPASSED = "bypassed"
+# <lock file>:<mode>:<pid of the holder>, and for an exclusive hold also :<descriptor of the lock>
+_MARKER = re.compile(
+    rf"(.+):({CONFIG_LOCK_EXCLUSIVE}|{CONFIG_LOCK_SHARED}|{CONFIG_LOCK_BYPASSED}):(\d+)(?::(\d+))?")
 
 # /run is root-only, unlike the world-writable /run/lock
 CONFIG_LOCK_FILE = "/run/sonic-config.lock"
@@ -128,6 +132,18 @@ class _Held(threading.local):
 _held = _Held()
 
 
+def _read_marker():
+    """Return (lock_file, mode, pid, fd) from the marker that an ancestor process exported, or None.
+
+    fd is the descriptor of the lock that an exclusive holder passes on (see held_fds), else None.
+    """
+    match = _MARKER.fullmatch(os.environ.get(CONFIG_LOCK_ENV, ""))
+    if not match:
+        return None
+    lock_file, mode, pid, fd = match.groups()
+    return lock_file, mode, int(pid), None if fd is None else int(fd)
+
+
 def _held_mode(lock_file):
     """Return the mode in which a caller already holds lock_file, or None.
 
@@ -137,38 +153,61 @@ def _held_mode(lock_file):
     """
     if lock_file in _held.modes:
         return _held.modes[lock_file]
-    parts = os.environ.get(CONFIG_LOCK_ENV, "").rsplit(":", 2)
-    if len(parts) == 3 and parts[0] == lock_file and parts[2].isdigit() and int(parts[2]) != os.getpid():
-        if _marker_is_live(lock_file, parts[1], int(parts[2])):
-            return parts[1]
+    marker = _read_marker()
+    if marker and marker[0] == lock_file and marker[2] != os.getpid():
+        if _inherited_fd(lock_file) is not None or _marker_is_live(lock_file, marker[1], marker[2]):
+            return marker[1]
     return None
+
+
+def _inherited_fd(lock_file):
+    """Return the descriptor on which an ancestor passed down its exclusive hold of lock_file, if it is in force.
+
+    The kernel releases a flock when the last copy of its descriptor is closed. A command that inherited the
+    descriptor keeps the lock when the ancestor is killed, so no other writer can take it in between. The ancestor
+    clears the lock record before it releases the lock, so a record that still names it proves that it has not
+    given the lock up.
+    """
+    marker = _read_marker()
+    if not marker or marker[0] != lock_file or marker[1] != CONFIG_LOCK_EXCLUSIVE or marker[3] is None:
+        return None
+    pid, fd = marker[2:]
+    try:
+        if not os.path.samestat(os.fstat(fd), os.stat(lock_file)):
+            return None
+        if not os.pread(fd, 256, 0).decode(errors="replace").strip().endswith(f"pid {pid}"):
+            return None
+        # Changes nothing when this descriptor holds the lock, and fails when somebody else does
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None
+    return fd
 
 
 def _shared_ancestor_alive(lock_file):
     """True if a live ancestor exported a shared hold of lock_file that is still in force."""
-    parts = os.environ.get(CONFIG_LOCK_ENV, "").rsplit(":", 2)
-    if len(parts) == 3 and parts[0] == lock_file and parts[1] == CONFIG_LOCK_SHARED and parts[2].isdigit():
-        pid = int(parts[2])
-        if pid != os.getpid():
-            try:
-                os.kill(pid, 0)
-                fd = os.open(lock_file, os.O_RDONLY)
-            except OSError:
-                return False
-            try:
-                # If an exclusive probe succeeds nobody holds the lock, so the parent has released it
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                return True
-            finally:
-                os.close(fd)
+    marker = _read_marker()
+    if marker and marker[0] == lock_file and marker[1] == CONFIG_LOCK_SHARED and marker[2] != os.getpid():
+        try:
+            os.kill(marker[2], 0)
+            fd = os.open(lock_file, os.O_RDONLY)
+        except OSError:
+            return False
+        try:
+            # If an exclusive probe succeeds nobody holds the lock, so the parent has released it
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        finally:
+            os.close(fd)
     return False
 
 
 def _marker_is_live(lock_file, mode, pid):
     """Check that the exporting process still holds the exclusive lock, or still bypasses it.
 
-    A marker inherited from a killed parent, or from one that released the lock, must not let a child skip it.
+    This is the proof for a child that did not inherit the lock descriptor (see _inherited_fd). A marker
+    inherited from a killed parent, or from one that released the lock, must not let such a child skip it.
     Only an exclusive hold can be proven: its holder writes its pid into the lock file. A child of a shared
     holder takes the shared lock itself, which cannot deadlock because shared holders do not block each other.
     A bypass holds nothing, so it is live as long as the process that was told to bypass the lock is.
@@ -199,14 +238,14 @@ _env_holders = 0
 _env_previous = None
 
 
-def _export_marker(lock_file, mode):
+def _export_marker(lock_file, mode, fd=None):
     """Name this process as the holder of lock_file in the marker that its child processes inherit."""
     global _env_holders, _env_previous
     with _env_mutex:
         if _env_holders == 0:
             _env_previous = os.environ.get(CONFIG_LOCK_ENV)
         _env_holders += 1
-        os.environ[CONFIG_LOCK_ENV] = f"{lock_file}:{mode}:{os.getpid()}"
+        os.environ[CONFIG_LOCK_ENV] = f"{lock_file}:{mode}:{os.getpid()}" + ("" if fd is None else f":{fd}")
 
 
 def _restore_marker():
@@ -221,12 +260,15 @@ def _restore_marker():
                 os.environ[CONFIG_LOCK_ENV] = _env_previous
 
 
-def _enter_held(lock_file, mode, waited=False):
-    """Record that this thread holds lock_file and export the marker for child processes."""
+def _enter_held(lock_file, mode, waited=False, fd=None):
+    """Record that this thread holds lock_file and export the marker for child processes.
+
+    fd is the descriptor of an exclusive hold, which child commands may inherit (see held_fds).
+    """
     _held.modes[lock_file] = mode
     if waited:
         _held.waited.add(lock_file)
-    _export_marker(lock_file, mode)
+    _export_marker(lock_file, mode, fd)
 
 
 def _exit_held(lock_file):
@@ -234,6 +276,21 @@ def _exit_held(lock_file):
     del _held.modes[lock_file]
     _held.waited.discard(lock_file)
     _restore_marker()
+
+
+def held_fds():
+    """Return the descriptor of the exclusive config lock that a command started by this process must inherit.
+
+    Pass it as pass_fds when you start a config command. The kernel keeps a flock until every copy of its
+    descriptor is closed, so if the process that took the lock is killed, the lock stays held until the last
+    command that inherited it has exited. A command started without it is recognised while the holder runs,
+    but it does not keep the lock when the holder is killed.
+    """
+    marker = _read_marker()
+    if marker and marker[1] == CONFIG_LOCK_EXCLUSIVE and marker[3] is not None:
+        if marker[2] == os.getpid() or _inherited_fd(marker[0]) is not None:
+            return (marker[3],)
+    return ()
 
 
 def waited_for_lock(lock_file):
@@ -272,58 +329,6 @@ def _lock_owner(fd):
 
 
 @contextlib.contextmanager
-def _takeover_watch(lock_file, mode, owner):
-    """Pick up the config lock when the ancestor that holds it goes away before this command is done.
-
-    The ancestor normally waits for its child, so the lock is never free while the child runs. If the
-    ancestor is killed, the lock is released, and this watcher tries to take it every 0.2 s so that another
-    writer does not start in the middle of the child's operation. A writer that already waits for the lock
-    tries at the same rate and can get it first; the child then keeps running without the lock until the
-    watcher gets it. From then on this process is the holder: the marker for the commands it starts names it
-    instead of the ancestor that is gone, so that they do not wait for the lock that this process now holds.
-    """
-    stop = threading.Event()
-    exclusive = mode == CONFIG_LOCK_EXCLUSIVE
-
-    def _watch():
-        try:
-            fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-        except OSError:
-            return
-        try:
-            while not stop.is_set():
-                if _try_flock(fd, exclusive):
-                    if exclusive:
-                        os.ftruncate(fd, 0)
-                        os.pwrite(fd, f"{owner}, pid {os.getpid()}\n".encode(), 0)
-                    _export_marker(lock_file, mode)
-                    stop.wait()
-                    _restore_marker()
-                    if exclusive:
-                        os.ftruncate(fd, 0)
-                    return
-                stop.wait(0.2)
-        finally:
-            os.close(fd)
-
-    watcher = threading.Thread(target=_watch, daemon=True)
-    watcher.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        watcher.join()
-
-
-def _try_flock(fd, exclusive):
-    try:
-        fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-    except OSError:
-        return False
-    return True
-
-
-@contextlib.contextmanager
 def config_lock_context(exclusive=True, lock_file=None, owner=None):
     """Hold the config reader-writer lock for the duration of the block.
 
@@ -332,7 +337,9 @@ def config_lock_context(exclusive=True, lock_file=None, owner=None):
     CONFIG_LOCK_BUSY_EXIT and a "config is busy" error. The exclusive holder
     records its command and pid in the lock file. While the lock is held,
     CONFIG_LOCK_ENV is set so that a nested config command (in-process or a
-    child process) does not take the lock again.
+    child process) does not take the lock again. An exclusive holder also names
+    its lock descriptor there, and a child command that inherits it (see
+    held_fds) keeps the lock until it exits, also when the holder is killed.
     """
     lock_file = lock_file or config_lock_path()
     mode = CONFIG_LOCK_EXCLUSIVE if exclusive else CONFIG_LOCK_SHARED
@@ -347,15 +354,11 @@ def config_lock_context(exclusive=True, lock_file=None, owner=None):
         if lock_file in _held.modes:
             yield
             return
-        # The hold belongs to an ancestor process. Take the lock over if it dies while this command still runs.
-        # Record the hold for this thread so nested calls and worker threads reuse it
+        # The hold belongs to an ancestor process. Record it for this thread so nested calls and worker threads
+        # reuse it
         _held.modes[lock_file] = held_mode
         try:
-            if held_mode == CONFIG_LOCK_BYPASSED:
-                yield
-            else:
-                with _takeover_watch(lock_file, held_mode, owner):
-                    yield
+            yield
         finally:
             del _held.modes[lock_file]
         return
@@ -385,7 +388,7 @@ def config_lock_context(exclusive=True, lock_file=None, owner=None):
     if exclusive:
         os.ftruncate(fd, 0)
         os.pwrite(fd, f"{owner}, pid {os.getpid()}\n".encode(), 0)
-    _enter_held(lock_file, mode, waited)
+    _enter_held(lock_file, mode, waited, fd if exclusive else None)
     try:
         yield
     finally:
