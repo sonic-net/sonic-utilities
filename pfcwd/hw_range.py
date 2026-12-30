@@ -6,13 +6,17 @@ Kept free of import-time side effects (no logger, no DB, no click) so code outsi
 CLI can use it without changing its syslog identity.
 """
 
-# the timer ranges sonic-pfcwd.yang allows
+# Per-port CLI limits
 DETECTION_TIME_RANGE = (100, 5000)
 RESTORATION_TIME_RANGE = (100, 60000)
-# (CONFIG_DB field, hardware limit name, sonic-pfcwd.yang range) of each hardware watchdog timer
+# (CONFIG_DB field, hardware limit name, configuration range)
 HW_TIMERS = (
     ('detection_time', 'detection', DETECTION_TIME_RANGE),
     ('restoration_time', 'restoration', RESTORATION_TIME_RANGE),
+)
+GLOBAL_TIMERS = (
+    ('detection_time', 'detection', (20, 7500)),
+    ('restoration_time', 'restoration', (20, 60000)),
 )
 
 
@@ -36,13 +40,14 @@ def parse_hw_recovery_limits(entry):
     }
 
 
-def configurable_limits(limits):
+def configurable_limits(limits, global_mode=False):
     """Return {field: (min, max)} each hardware timer can be set to: the hardware range narrowed to
     the one sonic-pfcwd.yang allows; min > max means no value is in both. A timer whose limits are
     not reported, or whose maximum is 0 (orchagent then refuses every value), is left out and not
     checked."""
     ranges = {}
-    for field, name, (yang_low, yang_high) in HW_TIMERS:
+    timers = GLOBAL_TIMERS if global_mode else HW_TIMERS
+    for field, name, (yang_low, yang_high) in timers:
         low, high = limits[name + '_min'], limits[name + '_max']
         if low is not None and high:
             ranges[field] = (max(low, yang_low), min(high, yang_high))

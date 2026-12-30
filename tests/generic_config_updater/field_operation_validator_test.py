@@ -543,6 +543,58 @@ class TestValidateFieldOperation:
             "PFC_WD|GLOBAL {} is not supported with hardware based PFC watchdog".format(refused_fields)
         read_statedb_entry.assert_called_once_with("asic0", "PFC_WD_STATE_TABLE", "PFC_WD", "RECOVERY_MECHANISM")
 
+    @pytest.mark.parametrize("before, after", [
+        ({}, {"PFC_WD": {"GLOBAL": {"detection_time": "20", "restoration_time": "400", "action": "drop"}}}),
+        ({"PFC_WD": {"Ethernet0": {"action": "drop"}}},
+         {"PFC_WD": {"Ethernet0": {"action": "drop"}, "GLOBAL": {"detection_time": "200", "restoration_time": "400"}}}),
+        ({"PFC_WD": {"GLOBAL": {"action": "drop", "POLL_INTERVAL": "200"}}},
+         {"PFC_WD": {"GLOBAL": {"action": "forward", "POLL_INTERVAL": "200"}}}),
+        ({"PFC_WD": {"GLOBAL": {"detection_time": "20", "restoration_time": "400"}}}, {}),
+        ({"PFC_WD": {"GLOBAL": {"action": "drop"}, "Ethernet0": {"action": "drop"}}},
+         {"PFC_WD": {"Ethernet0": {"action": "drop"}}}),
+    ])
+    def test_global_hw_pfcwd_timer_operations(self, before, after):
+        with patch.object(fov, "read_statedb_entry", side_effect=["HARDWARE", "GLOBAL"]) as read:
+            gu_common.ConfigWrapper(scope="asic0").validate_field_operation(before, after)
+        assert read.call_args_list == [mock.call("asic0", "PFC_WD_STATE_TABLE", "PFC_WD", field)
+                                       for field in ("RECOVERY_MECHANISM", "HW_CAPABLE")]
+
+    @pytest.mark.parametrize("capability, fields, refused", [
+        ("GLOBAL", {"action": "drop", "POLL_INTERVAL": "200"}, "POLL_INTERVAL"),
+        ("GLOBAL", {"action": "drop", "BIG_RED_SWITCH": "enable"}, "BIG_RED_SWITCH"),
+        ("PORT", {"action": "drop"}, "action"),
+        ("UNAVAILABLE", {"action": "drop"}, "action"),
+        (None, {"action": "drop"}, "action"),
+    ])
+    def test_hw_pfcwd_global_unsupported_fields(self, capability, fields, refused):
+        with patch.object(fov, "read_statedb_entry", side_effect=["HARDWARE", capability]):
+            with pytest.raises(gu_common.IllegalPatchOperationError, match="GLOBAL " + refused + " is not supported"):
+                gu_common.ConfigWrapper().validate_field_operation({}, {"PFC_WD": {"GLOBAL": fields}})
+
+    @pytest.mark.parametrize("op", ["add", "remove"])
+    def test_global_hw_pfcwd_first_and_last_port(self, op):
+        config = {"PFC_WD": {"Ethernet0": {"action": "drop", "detection_time": "20", "restoration_time": "20"}}}
+        before, after = ({}, config) if op == "add" else (config, {})
+        with patch.object(fov, "read_statedb_entry", side_effect=["HARDWARE", "GLOBAL"]), \
+             patch.object(fov, "rdma_config_update_validator", return_value=True) as rdma:
+            gu_common.ConfigWrapper().validate_field_operation(before, after)
+        rdma.assert_called_once()
+        element = rdma.call_args.args[1]
+        assert (element["op"], element["path"]) == (op, "/PFC_WD/Ethernet0")
+
+    def test_global_hw_pfcwd_preserves_other_field_checks(self):
+        old = {"PFC_WD": {"GLOBAL": {"action": "drop", "POLL_INTERVAL": "200"}}}
+        with patch.object(fov, "read_statedb_entry", side_effect=["HARDWARE", "GLOBAL"]):
+            with pytest.raises(gu_common.IllegalPatchOperationError, match="POLL_INTERVAL"):
+                gu_common.ConfigWrapper().validate_field_operation(old, {})
+        target = {"PFC_WD": {"GLOBAL": {"action": "drop"}, "Ethernet0": {"action": "drop"}}}
+        with patch.object(fov, "read_statedb_entry", side_effect=["HARDWARE", "GLOBAL"]), \
+             patch.object(fov, "rdma_config_update_validator", return_value=False) as rdma:
+            with pytest.raises(gu_common.IllegalPatchOperationError, match="rdma_config_update_validator"):
+                gu_common.ConfigWrapper().validate_field_operation({}, target)
+        rdma.assert_called_once()
+        assert rdma.call_args.args[1]["path"] == "/PFC_WD/Ethernet0"
+
     @pytest.mark.parametrize("mechanism", ["SOFTWARE", "", None])
     @patch("os.path.exists", mock.Mock(return_value=True))
     @patch("builtins.open", mock_open(read_data='{"tables": {}}'))

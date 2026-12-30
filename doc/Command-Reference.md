@@ -11304,6 +11304,25 @@ This command enables or disables PFCWD related counters polling
   config pfcwd counter_poll disable
   ```
 
+**config pfcwd global**
+
+Set switch-level detection and restoration timers and the recovery action:
+
+```text
+config pfcwd global set --detection-time 200 --restoration-time 400 --action drop
+config pfcwd global remove
+```
+
+Both timers must be set together. GLOBAL accepts only drop or forward.
+On NVIDIA switches that support PFC watchdog hardware offload, these
+values apply to all monitored ports. Port entries enable individual ports,
+but their timers and action are ignored. Without GLOBAL timers no queue is watched.
+`global remove` preserves POLL_INTERVAL and BIG_RED_SWITCH.
+Software watchdog platforms store GLOBAL values but do not use them.
+Other hardware watchdog platforms reject GLOBAL timer configuration.
+When STATE_DB reports GLOBAL support, `start_default` sets both GLOBAL timers to 200 ms and the action to drop.
+If the GLOBAL capability check fails, the CLI reports that the PFC watchdog is unavailable.
+
 **config pfcwd big_red_switch \<enable/disable\>**
 
 This command enables or disables PFCWD's "BIG RED SWITCH"(BRS). After enabling BRS PFC Watchdog will be activated on all ports/queues it is configured for no matter whether the storm was detected or not

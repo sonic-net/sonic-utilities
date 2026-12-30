@@ -344,3 +344,30 @@ class TestControlPlaneAssistantLeftoverTunnel:
         res, calls = run_setup_control_plane_assistant(tmp_path, vxlan_tunnel=False, assistant_ip_list='10.0.0.1')
         assert res.returncode == 0, res.stderr
         assert calls == ['assistant -s 10.0.0.1 -m set', 'check_mirror_session_acls']
+
+
+@pytest.mark.parametrize("status,capable,reboot,expected", [
+    (0, "GLOBAL", "warm-reboot", 0),
+    (1, "GLOBAL", "warm-reboot", 23),
+    (2, "UNAVAILABLE", "warm-reboot", 0),
+    (2, "GLOBAL", "warm-reboot", 23),
+    (2, "UNAVAILABLE", "fast-reboot", 23),
+])
+def test_pfc_storm_reboot_check(status, capable, reboot, expected):
+    function = re.search(r"^function check_pfc_storm_active\(\).*?^}", FAST_REBOOT.read_text(), re.M | re.S).group()
+    driver = function + '''
+debug() { :; }
+error() { :; }
+logger() { echo "$*"; }
+pfcwd() { return "$STATUS"; }
+sonic-db-cli() {
+    [[ "$*" == "-n asic1 STATE_DB HGET PFC_WD_STATE_TABLE|PFC_WD HW_CAPABLE" ]] || return 1
+    echo "$CAPABLE"
+}
+check_pfc_storm_active
+'''
+    env = dict(os.environ, STATUS=str(status), CAPABLE=capable, REBOOT_TYPE=reboot,
+               NETNS='asic1', REBOOT_SCRIPT_NAME=reboot, EXIT_PFC_STORM_DETECTED='23')
+    result = subprocess.run(['bash', '-c', driver], env=env, capture_output=True, text=True)
+    assert result.returncode == expected
+    assert ('user.warning' in result.stdout) == (status == 2 and expected == 0)
