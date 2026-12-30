@@ -37,5 +37,14 @@
     },
     "VLAN_MEMBER_TABLE|Vlan8|Ethernet72": {
         "state": "ok"
+    },
+    "VLAN_TABLE|Vlan9": {
+        "state": "ok"
+    },
+    "VLAN_MEMBER_TABLE|Vlan9|Ethernet4": {
+        "state": "ok"
+    },
+    "VLAN_MEMBER_TABLE|Vlan9|Ethernet40": {
+        "state": "ok"
     }
 }
