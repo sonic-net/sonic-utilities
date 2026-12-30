@@ -1321,6 +1321,21 @@ class TestShow(object):
         assert '-n' in call_args or '-d' in call_args
 
     @patch('show.main.run_command')
+    def test_show_arp_count(self, mock_run_command):
+        runner = CliRunner()
+        result = runner.invoke(show.cli.commands["arp"], ['-c'])
+        assert result.exit_code == 0
+        mock_run_command.assert_called_with(['nbrshow', '-4', '-d', 'all', '-c'], display_cmd=False)
+
+    @patch('show.main.run_command')
+    def test_show_ndp_count(self, mock_run_command):
+        runner = CliRunner()
+        result = runner.invoke(show.cli.commands["ndp"], ['-if', 'Ethernet0', '-c'])
+        assert result.exit_code == 0
+        mock_run_command.assert_called_with(
+            ['nbrshow', '-6', '-if', 'Ethernet0', '-d', 'all', '-c'], display_cmd=False)
+
+    @patch('show.main.run_command')
     @patch('show.main.is_mgmt_vrf_enabled', MagicMock(return_value=True))
     def test_show_mgmt_vrf_routes(self, mock_run_command):
         runner = CliRunner()

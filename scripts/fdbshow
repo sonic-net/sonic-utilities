@@ -32,7 +32,7 @@ import sys
 import os
 import re
 
-from utilities_common.general import load_db_config
+from utilities_common.general import load_db_config, bulk_hgetall, get_vlan_id_map_from_bvids
 
 #Option used to display only locally learnt mac(s)
 display_only_local = False
@@ -94,13 +94,17 @@ class FdbShow(object):
             if not SonicDBConfig.isGlobalInit():
                 SonicDBConfig.load_sonic_global_db_config()
 
-            self.db = SonicV2Connector(use_unix_socket_path=True, namespace=namespace)
-        else:
-            self.db = SonicV2Connector(use_unix_socket_path=cli_uses_unix_socket(), host="127.0.0.1")
+        self.use_unix_socket = namespace is not None or cli_uses_unix_socket()
+        self.db = SonicV2Connector(use_unix_socket_path=self.use_unix_socket, namespace=namespace)
 
         self.if_name_map, \
         self.if_oid_map = port_util.get_interface_oid_map(self.db)
         self.if_br_oid_map = port_util.get_bridge_port_map(self.db)
+        # Lookup caches for EVPN multihoming bridge ports, shared by all FDB entries
+        self.mh_endpoints_tlb = {}
+        self.nhg_members_tlb = None
+        self.next_hop_tlb = {}
+        self.tunnel_tlb = {}
         self.fetch_fdb_data()
         return
 
@@ -110,6 +114,26 @@ class FdbShow(object):
         return oid[len(self.OID_PREFIX):]
 
     def get_evpn_mh_remote_endpoints(self, br_port_id):
+        if br_port_id not in self.mh_endpoints_tlb:
+            self.mh_endpoints_tlb[br_port_id] = self._get_evpn_mh_remote_endpoints(br_port_id)
+        return self.mh_endpoints_tlb[br_port_id]
+
+    def get_nhg_members(self):
+        """
+            All next hop group members, read once (in bulk) and shared by every bridge port.
+        """
+        if self.nhg_members_tlb is None:
+            keys = self.db.keys(self.db.ASIC_DB, self.NHG_MEMBER_KEY_PATTERN) or []
+            entries = bulk_hgetall(self.db, 'ASIC_DB', keys, use_unix_socket=self.use_unix_socket)
+            self.nhg_members_tlb = list(zip(keys, entries))
+        return self.nhg_members_tlb
+
+    def get_cached_entry(self, cache, key):
+        if key not in cache:
+            cache[key] = self.db.get_all(self.db.ASIC_DB, key)
+        return cache[key]
+
+    def _get_evpn_mh_remote_endpoints(self, br_port_id):
         br_port = self.db.get_all(self.db.ASIC_DB, self.BRIDGE_PORT_KEY + br_port_id)
         if not br_port or br_port.get("SAI_BRIDGE_PORT_ATTR_TYPE") != self.BRIDGE_PORT_NHG_TYPE:
             return []
@@ -120,9 +144,7 @@ class FdbShow(object):
             return []
 
         endpoints = []
-        next_hop_grp_mem_keys = self.db.keys(self.db.ASIC_DB, self.NHG_MEMBER_KEY_PATTERN) or []
-        for member_key in next_hop_grp_mem_keys:
-            grp_mem = self.db.get_all(self.db.ASIC_DB, member_key)
+        for _, grp_mem in self.get_nhg_members():
             member_grp_oid = grp_mem.get("SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_GROUP_ID") \
                 if grp_mem else None
             member_grp_id = self.get_oid_value(member_grp_oid)
@@ -132,11 +154,11 @@ class FdbShow(object):
             next_hop_oid = grp_mem.get("SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID")
             if not next_hop_oid:
                 continue
-            next_hop = self.db.get_all(self.db.ASIC_DB, self.NEXT_HOP_KEY + next_hop_oid)
+            next_hop = self.get_cached_entry(self.next_hop_tlb, self.NEXT_HOP_KEY + next_hop_oid)
             tunnel_oid = next_hop.get("SAI_NEXT_HOP_ATTR_TUNNEL_ID") if next_hop else None
             if not tunnel_oid:
                 continue
-            tunnel = self.db.get_all(self.db.ASIC_DB, self.TUNNEL_KEY + tunnel_oid)
+            tunnel = self.get_cached_entry(self.tunnel_tlb, self.TUNNEL_KEY + tunnel_oid)
             dst_ip = tunnel.get("SAI_TUNNEL_ATTR_ENCAP_DST_IP") if tunnel else None
             if dst_ip:
                 endpoints.append(dst_ip)
@@ -158,15 +180,19 @@ class FdbShow(object):
         if not fdb_str:
             return
 
-        bvid_tlb = {}
-        oid_pfx = len("oid:0x")
+        fdb_keys = []
         for s in fdb_str:
-            fdb_entry = s
-            fdb = json.loads(fdb_entry .split(":", 2)[-1])
-            if not fdb:
-                continue
+            fdb = json.loads(s.split(":", 2)[-1])
+            if fdb:
+                fdb_keys.append((s, fdb))
 
-            ent = self.db.get_all(self.db.ASIC_DB, s)
+        # Read all FDB entries and the VLAN objects they refer to in bulk, instead of
+        # one round trip (and one scan of the whole ASIC DB per bvid) for every entry.
+        fdb_ents = bulk_hgetall(self.db, 'ASIC_DB', [s for s, _ in fdb_keys], use_unix_socket=self.use_unix_socket)
+        bvids = {fdb["bvid"] for _, fdb in fdb_keys if 'vlan' not in fdb and 'bvid' in fdb}
+        bvid_tlb = get_vlan_id_map_from_bvids(self.db, bvids, use_unix_socket=self.use_unix_socket)
+        oid_pfx = len("oid:0x")
+        for (s, fdb), ent in zip(fdb_keys, fdb_ents):
             if not ent:
                 continue
 
@@ -216,17 +242,13 @@ class FdbShow(object):
                 bvid = fdb["bvid"]
                 if bvid in bvid_tlb:
                     vlan_id = bvid_tlb[bvid]
+                    if vlan_id is None:
+                        # the situation could be faced if the system has an FDB entries,
+                        # which are linked to default Vlan(caused by untagged traffic)
+                        continue
                 else:
-                    try:
-                        vlan_id = port_util.get_vlan_id_from_bvid(self.db, bvid)
-                        bvid_tlb[bvid] = vlan_id
-                        if vlan_id is None:
-                            # the situation could be faced if the system has an FDB entries,
-                            # which are linked to default Vlan(caused by untagged traffic)
-                            continue
-                    except Exception:
-                        vlan_id = bvid
-                        print("Failed to get Vlan id for bvid {}\n".format(bvid))
+                    vlan_id = bvid
+                    print("Failed to get Vlan id for bvid {}\n".format(bvid))
 
             if vlan_id is not None:
                 self.bridge_mac_list.append((int(vlan_id),) + (fdb["mac"],) + (if_name,) + (fdb_type,))
