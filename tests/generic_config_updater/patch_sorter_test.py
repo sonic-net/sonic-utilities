@@ -3808,6 +3808,17 @@ class TestSortAlgorithmFactory(unittest.TestCase):
         self.assertCountEqual(expected_validator, actual_validators)
 
 class TestPatchSorter(unittest.TestCase):
+    # Alternative position of one expected_changes step, per test case: (from_index, to_index).
+    # ADD_RACK: the sorter breaks ties between tables by their number of YANG must statements.
+    # The trimming must on BUFFER_PG in sonic-yang-models makes it add BUFFER_PG after
+    # BUFFER_QUEUE, DEVICE_NEIGHBOR and PORT_QOS_MAP, while older models keep BUFFER_PG first.
+    # Both orders are valid.
+    # TODO: cleanup needed once sonic-buildimage master ships the new sonic-yang-models:
+    # move step 3 of ADD_RACK to index 6 in files/patch_sorter_test_success.json and remove this.
+    ALTERNATIVE_STEP_POSITION = {
+        "ADD_RACK": (3, 6),
+    }
+
     def setUp(self):
         self.config_wrapper = ConfigWrapper()
 
@@ -3843,6 +3854,13 @@ class TestPatchSorter(unittest.TestCase):
         actual_changes = sorter.sort(patch, trace_io=trace_io)
         trace = trace_io.getvalue()
         trace_io.close()
+
+        if test_case_name in self.ALTERNATIVE_STEP_POSITION:
+            from_index, to_index = self.ALTERNATIVE_STEP_POSITION[test_case_name]
+            alternative_changes = list(expected_changes)
+            alternative_changes.insert(to_index, alternative_changes.pop(from_index))
+            if actual_changes == alternative_changes:
+                expected_changes = alternative_changes
 
         if expected_changes != actual_changes:
             print(f"{test_case_name} failed, trace: \n{trace}", file=sys.stderr)
