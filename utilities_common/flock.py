@@ -264,10 +264,11 @@ def _takeover_watch(lock_file, mode, owner):
     """Pick up the config lock when the ancestor that holds it goes away before this command is done.
 
     The ancestor normally waits for its child, so the lock is never free while the child runs. If the
-    ancestor is killed, the lock is released, and this watcher takes it within one poll so that another
-    writer does not start in the middle of the child's operation. From then on this process is the holder:
-    the marker for the commands it starts names it instead of the ancestor that is gone, so that they do not
-    wait for the lock that this process now holds.
+    ancestor is killed, the lock is released, and this watcher tries to take it every 0.2 s so that another
+    writer does not start in the middle of the child's operation. A writer that already waits for the lock
+    tries at the same rate and can get it first; the child then keeps running without the lock until the
+    watcher gets it. From then on this process is the holder: the marker for the commands it starts names it
+    instead of the ancestor that is gone, so that they do not wait for the lock that this process now holds.
     """
     stop = threading.Event()
     exclusive = mode == CONFIG_LOCK_EXCLUSIVE
