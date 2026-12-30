@@ -1654,13 +1654,13 @@ class TestLoadMinigraph(object):
             finally:
                 flock.release_flock(fd)
 
-    def _invoke_load_minigraph(self, config, args, wait):
-        """Run load_minigraph; with wait, another command holds the lock for a moment first."""
+    def _invoke_load_minigraph(self, config, args, holder_mode=None):
+        """Run load_minigraph; with a holder_mode, another command holds the lock in that mode for a moment first."""
         command = config.config.commands["load_minigraph"]
-        if not wait:
+        if not holder_mode:
             return CliRunner().invoke(command, args)
         holder = open(config.CONFIG_LOCK, 'r')
-        assert flock.acquire_flock(holder, 0)
+        assert flock.acquire_flock(holder, 0, shared=holder_mode == flock.CONFIG_LOCK_SHARED)
         timer = threading.Timer(0.5, flock.release_flock, args=(holder,))
         timer.start()
         try:
@@ -1687,21 +1687,22 @@ class TestLoadMinigraph(object):
         checks[check] = mock.Mock(return_value=not passing)
         with mock.patch.multiple(config, **checks), \
                 mock.patch("utilities_common.cli.run_command") as mock_run_command:
-            result = self._invoke_load_minigraph(config, ["-y"], wait=True)
+            result = self._invoke_load_minigraph(config, ["-y"], flock.CONFIG_LOCK_EXCLUSIVE)
 
         assert result.exit_code == config.CONFIG_RELOAD_NOT_READY
         assert message in result.output
         mock_run_command.assert_not_called()
 
-    @pytest.mark.parametrize("args,wait", [
-        (["-y"], False),
-        (["-y", "-n"], True),
+    @pytest.mark.parametrize("args,holder_mode", [
+        (["-y"], None),
+        (["-y", "-n"], flock.CONFIG_LOCK_EXCLUSIVE),
+        (["-y", "-n"], flock.CONFIG_LOCK_SHARED),
     ])
     @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
                 mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_checks_readiness_only_after_a_wait_without_n(
-            self, get_cmd_module, setup_single_broadcom_asic, args, wait):
-        """At boot the system is starting, and with -n no service is stopped, so the check does not apply."""
+            self, get_cmd_module, setup_single_broadcom_asic, args, holder_mode):
+        """The boot scripts run load_minigraph with -n: it is never refused, also behind a save or a reload."""
         (config, _) = get_cmd_module
         checks = {
             "_is_system_starting": mock.Mock(return_value=True),
@@ -1711,7 +1712,7 @@ class TestLoadMinigraph(object):
         args = args + ["--override_config", "--golden_config_path", "non_exist.json"]
         with mock.patch.multiple(config, **checks), \
                 mock.patch("utilities_common.cli.run_command") as mock_run_command:
-            result = self._invoke_load_minigraph(config, args, wait)
+            result = self._invoke_load_minigraph(config, args, holder_mode)
 
         assert "Cannot find 'non_exist.json'" in result.output
         for check in checks.values():
