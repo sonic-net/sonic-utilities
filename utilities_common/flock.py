@@ -24,7 +24,7 @@ def acquire_flock(fd, timeout=-1, shared=False):
     else:
         timeout = 0
 
-    start_time = current_time = time.time()
+    start_time = current_time = time.monotonic()
     ret = False
     while current_time - start_time <= timeout:
         try:
@@ -34,7 +34,7 @@ def acquire_flock(fd, timeout=-1, shared=False):
         else:
             ret = True
             break
-        current_time = time.time()
+        current_time = time.monotonic()
         if timeout != 0:
             time.sleep(0.2)
     return ret

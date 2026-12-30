@@ -98,6 +98,25 @@ class TestFLock:
 
             flock.release_flock(fd0.fileno())
 
+    @pytest.mark.parametrize("step", [3600, -5])
+    def test_flock_acquire_lock_timeout_ignores_wall_clock_steps(self, step):
+        """A step of the wall clock after the wait has started does not change how long the wait lasts."""
+        real_time = time.time
+        calls = []
+
+        def stepped_time():
+            calls.append(None)
+            return real_time() + (step if len(calls) > 1 else 0)
+
+        with tempfile.NamedTemporaryFile() as holder, open(holder.name, "r") as waiter:
+            assert flock.acquire_flock(holder.fileno(), 0)
+            with mock.patch.object(flock, "time", mock.Mock(wraps=time, time=stepped_time)):
+                start = time.monotonic()
+                assert not flock.acquire_flock(waiter.fileno(), 1)
+                elapsed = time.monotonic() - start
+
+        assert 1 <= elapsed < 3
+
     @mock.patch("click.echo")
     def test_try_lock(self, mock_echo):
         """Test try_lock decorator."""
