@@ -1,9 +1,11 @@
+import io
 import os
 import tarfile
 import importlib
 import sys
 import pytest
 from unittest.mock import call, patch, MagicMock
+from urllib.error import HTTPError, URLError
 
 # fwutil/__init__.py imports sonic_platform at module level;
 # inject before importing fwutil.lib so collection succeeds.
@@ -45,6 +47,42 @@ def make_fw_double(method_name, *, supports_force, raises_type_error=False,
     double = type("_FwDouble", (), {method_name: method})()
     double.calls = calls
     return double
+
+
+class TestURL(object):
+    IMAGE_URL = "http://192.0.2.1/firmware.bin"
+
+    @pytest.mark.parametrize("code, reason, message", [
+        (404, "Not Found", "Image file not found on remote machine"),
+        (410, "Gone", "Image file not found on remote machine"),
+        (403, "Forbidden", "Remote machine returned HTTP error 403: Forbidden"),
+        (503, "Service Unavailable", "Remote machine returned HTTP error 503: Service Unavailable"),
+    ])
+    @patch('fwutil.lib.urlretrieve')
+    @patch('fwutil.lib.urlopen')
+    def test_retrieve_http_error(self, mock_urlopen, mock_urlretrieve, code, reason, message):
+        mock_urlopen.side_effect = HTTPError(self.IMAGE_URL, code, reason, None, io.BytesIO())
+        with pytest.raises(RuntimeError) as exc_info:
+            fwutil_lib.URL(self.IMAGE_URL).retrieve()
+        assert str(exc_info.value) == message
+        mock_urlretrieve.assert_not_called()
+
+    @patch('fwutil.lib.urlretrieve')
+    @patch('fwutil.lib.urlopen', side_effect=URLError("Connection refused"))
+    def test_retrieve_no_response(self, mock_urlopen, mock_urlretrieve):
+        with pytest.raises(RuntimeError, match="Did not receive a response from remote machine"):
+            fwutil_lib.URL(self.IMAGE_URL).retrieve()
+        mock_urlretrieve.assert_not_called()
+
+    @patch('fwutil.lib.urlretrieve', return_value=("/tmp/firmware.bin", {}))
+    @patch('fwutil.lib.urlopen', MagicMock())
+    def test_retrieve_success(self, mock_urlretrieve):
+        assert fwutil_lib.URL(self.IMAGE_URL).retrieve() == ("/tmp/firmware.bin", {})
+        mock_urlretrieve.assert_called_once()
+
+    def test_retrieve_malformed_url(self):
+        with pytest.raises(RuntimeError, match="URL is malformed"):
+            fwutil_lib.URL("ftp://192.0.2.1/firmware.bin").retrieve()
 
 
 class TestSquashFs(object):
