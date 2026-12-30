@@ -9,6 +9,7 @@ from jsonpatch import JsonPatchConflict
 from time import sleep
 from .utils import log
 from .validated_config_db_connector import ValidatedConfigDBConnector
+from . import ipv6_nd
 from . import stp
 
 ADHOC_VALIDATION = True
@@ -200,11 +201,13 @@ def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
             if clicommon.check_if_vlanid_exist(db.cfgdb, vlan) is False:
                 ctx.fail("{} does not exist".format(vlan))
 
+            # An ND-only VLAN_INTERFACE row is cleared below and does not block deletion
+            nd_only_row = ipv6_nd.is_nd_only_parent_row(db.cfgdb, 'VLAN_INTERFACE', vlan)
             intf_table = db.cfgdb.get_table('VLAN_INTERFACE')
             for intf_key in intf_table:
-                if ((type(
-                    intf_key) is str and intf_key == 'Vlan{}'.format(vid)) or  # TODO: MISSING CONSTRAINT IN YANG MODEL
-                        (type(intf_key) is tuple and intf_key[0] == 'Vlan{}'.format(vid))):
+                if ((type(intf_key) is str and intf_key == vlan and  # TODO: MISSING CONSTRAINT IN YANG MODEL
+                     not nd_only_row) or
+                        (type(intf_key) is tuple and intf_key[0] == vlan)):
                     ctx.fail("{} can not be removed. First remove IP addresses assigned to this VLAN".format(vlan))
 
             keys = [(k, v) for k, v in db.cfgdb.get_table('VLAN_MEMBER') if k == 'Vlan{}'.format(vid)]
@@ -220,6 +223,7 @@ def del_vlan(ctx, vid, multiple, no_restart_dhcp_relay):
                               vid, '|'.join(vxmap_key)))
 
             dhcp_relay_util.check_dhcp_relay_dependencies(ctx, db.cfgdb, vlan, 'vlan')
+            ipv6_nd.clear_interface_nd_config(db.cfgdb, vlan)
             # Legacy DHCP servers in the VLAN entry are removed with it
             set_dhcp_relay_table('VLAN', db.cfgdb, vlan, None)
 
