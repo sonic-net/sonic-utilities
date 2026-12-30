@@ -86,6 +86,7 @@ def atomic_write_json(data, filename):
                 json.dump(data, tmp_file, indent=4)
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())
+            # A target that is a bind mount is not supported: rename cannot replace a mount point (EBUSY)
             os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
             try:

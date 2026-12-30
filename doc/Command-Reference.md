@@ -9569,7 +9569,7 @@ The lock is taken in the operations themselves, so `gcu-standalone`, YANG-valida
 
 A command waits up to 60 seconds for the lock. If it cannot get it, it does nothing, prints a "config is busy" error that names the exclusive holder (command and pid) and exits with status 75 (`EX_TEMPFAIL`), so a script can tell "try again later" from a real failure. A config command started by another config command that holds the lock does not take the lock again (an exclusive holder passes the hold to its child commands; if the holder is killed while a child still runs, the child takes the lock over within a second and passes the hold on to the commands it starts). `config reload` and `config load_minigraph` still accept `-b|--bypass-lock` to skip the lock, and the config commands they start, such as `config qos reload` and `config override-config-table` in `config load_minigraph`, skip it too. The lock does not cover tools that write CONFIG_DB directly instead of going through these commands.
 
-`config save` writes each file atomically (temp file in the same directory, fsync, rename). A new file follows the umask; an existing file keeps its mode and owner.
+`config save` writes each file atomically (temp file in the same directory, fsync, rename). A new file follows the umask; an existing file keeps its mode and owner. A save target that is a bind mount is not supported: the save replaces the file by rename, and the kernel does not allow a rename over a mount point (EBUSY), so the save fails and the old file stays as it was.
 
 
 ### Saving Configuration to a File for Persistence
