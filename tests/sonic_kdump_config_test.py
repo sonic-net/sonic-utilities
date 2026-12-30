@@ -728,7 +728,7 @@ class TestSonicKdumpConfig(unittest.TestCase):
                 with open(name, 'w') as f:
                     f.write('#!/usr/bin/env python3\n')
                     f.write(py_content)
-                os.chmod(name, 0o777)
+                os.chmod(name, 0o700)
             except IOError as e:
                 print(f"Error creating file {e}")
 
@@ -737,7 +737,7 @@ class TestSonicKdumpConfig(unittest.TestCase):
             try:
                 with open(name, 'w') as f:
                     f.write('#!/usr/bin/env python3\n')
-                os.chmod(name, 0o777)
+                os.chmod(name, 0o700)
             except IOError as e:
                 print(f"Error creating file {e}")
 
@@ -792,7 +792,7 @@ class TestSonicKdumpConfig(unittest.TestCase):
         sonic_kdump_config.get_uboot_env()
         sonic_kdump_config.dump_uboot_env("mock-uboot-env.txt")
         self.create_mock_file("fw_printenv")
-        os.chmod("fw_printenv", 0o777)
+        os.chmod("fw_printenv", 0o700)
         sonic_kdump_config.dump_uboot_env("mock-uboot-env.txt")
         os.remove("fw_printenv")
         sonic_kdump_config.set_uboot_env("mock_key", "mock_value")
