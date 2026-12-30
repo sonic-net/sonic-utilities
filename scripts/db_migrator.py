@@ -10,6 +10,7 @@ import re
 from sonic_py_common import device_info, logger
 from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector, SonicDBConfig
 from minigraph import parse_xml
+from utilities_common import dhcp_relay_migration
 from utilities_common.helper import update_config
 
 INIT_CFG_FILE = '/etc/sonic/init_cfg.json'
@@ -59,6 +60,7 @@ class DBMigrator():
               build: sequentially increase within a minor version domain.
         """
         self.CURRENT_VERSION = 'version_202605_01'
+        self.namespace = namespace
 
         self.TABLE_NAME      = 'VERSIONS'
         self.TABLE_KEY       = 'DATABASE'
@@ -1297,6 +1299,8 @@ class DBMigrator():
         return 'version_202305_01'
 
     def check_has_sonic_dhcpv4_relay_flag(self):
+        if dhcp_relay_migration.native_only():
+            return False
         device_metadata_table = self.configDB.get_table("DEVICE_METADATA")
         dhcp_relay_feature = device_metadata_table.get("localhost", {})
         if dhcp_relay_feature.get("has_sonic_dhcpv4_relay") == "True":
@@ -1495,7 +1499,43 @@ class DBMigrator():
         self.migrate_tacplus()
         self.migrate_aaa()
 
+    def migrate_dhcp_relay(self):
+        """Keep relay conversion failures local to the relay service.
+
+        Use the same namespace as CONFIG_DB. Readiness expires at the next boot
+        so a restored STATE_DB cannot authorize an unconverted configuration.
+        """
+        if not dhcp_relay_migration.native_only():
+            return
+        state = SonicV2Connector(use_unix_socket_path=True, namespace=self.namespace, authenticate=True)
+        state.connect(state.STATE_DB)
+        key = dhcp_relay_migration.MIGRATION_STATE_KEY
+        with open("/proc/sys/kernel/random/boot_id") as stream:
+            boot_id = stream.read().strip()
+        state.hmset(state.STATE_DB, key, {"state": "pending", "boot_id": boot_id, "error": ""})
+        try:
+            dhcp_relay_migration.migrate_database(self.configDB)
+            suffix = self.namespace.removeprefix("asic") if self.namespace else ""
+            dhcp_relay_migration.migrate_saved_config("/etc/sonic/config_db{}.json".format(suffix))
+        except Exception as exc:
+            # A failed relay import must not block management, swss or routing.
+            # start_dhcp4relay.sh refuses to run until this is repaired.
+            error = " ".join(str(exc).splitlines())
+            state.hmset(state.STATE_DB, key, {"state": "failed", "boot_id": boot_id, "error": error})
+            log.log_error("DHCP relay conversion failed in {}: {}".format(self.namespace or "host", error))
+            return False
+        state.hmset(state.STATE_DB, key, {"state": "ready", "boot_id": boot_id, "error": ""})
+        return True
+
     def migrate(self):
+        """Run shared migrations without making relay conversion a boot blocker.
+
+        Shared migration errors propagate. A False result from relay conversion
+        or saved-file migration is deliberately ignored here so other services
+        can start. Those failures are logged and recorded in STATE_DB, and the
+        relay startup check requires readiness. Use -o migrate_dhcp_relay for a
+        nonzero exit on relay conversion failure.
+        """
         version = self.get_version()
         log.log_info('Upgrading from version ' + version)
         while version:
@@ -1505,6 +1545,7 @@ class DBMigrator():
             version = next_version
         # Perform common migration ops
         self.common_migration_ops()
+        self.migrate_dhcp_relay()
 
 def main():
     try:
@@ -1512,10 +1553,10 @@ def main():
 
         parser.add_argument('-o',
                             dest='operation',
-                            metavar='operation (migrate, set_version, get_version)',
+                            metavar='operation (migrate, migrate_dhcp_relay, set_version, get_version)',
                             type = str,
                             required = False,
-                            choices=['migrate', 'set_version', 'get_version'],
+                            choices=['migrate', 'migrate_dhcp_relay', 'set_version', 'get_version'],
                             help = 'operation to perform [default: get_version]',
                             default='get_version')
         parser.add_argument('-s',
@@ -1552,6 +1593,8 @@ def main():
             dbmgtr = DBMigrator(namespace)
 
         result = getattr(dbmgtr, operation)()
+        if operation == "migrate_dhcp_relay":
+            sys.exit(1 if result is False else 0)
         if result:
             print(str(result))
 

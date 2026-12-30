@@ -4165,7 +4165,7 @@ This sub-section of commands is used to show the DHCP Relay IP address(es) in a 
 
 **show dhcp_relay ipv4 helper**
 
-This command is used to show ipv4 dhcp_relay helper. By default it shows the configuration used by the running DHCPv4 relay; `--relay-type legacy` shows the `VLAN` table and `--relay-type sonic` shows the `DHCPV4_RELAY` table.
+This command shows IPv4 DHCP relay helpers from `DHCPV4_RELAY` on images that have removed ISC. Omit `--relay-type` or use `--relay-type sonic`; `--relay-type legacy` reports that ISC has been removed. On earlier images with both agents, the default follows the running relay and `--relay-type legacy` shows the `VLAN` table.
 
 - Usage:
   ```
@@ -4325,6 +4325,14 @@ This command is used to clear ipv4 dhcp_relay counters.
 ### DHCP Relay config commands
 
 This sub-section of commands is used to add or remove the DHCP Relay Destination IP address(es) for a VLAN interface.
+
+On images that have removed ISC DHCPv4 relay, IPv4 commands always use `DHCPV4_RELAY`. Omit `--relay-type` or use `--relay-type sonic`. An explicit IPv4 `--relay-type legacy` fails before changing configuration. The `has_sonic_dhcpv4_relay` selector no longer selects an agent. IPv6 commands retain their existing behavior. Native IPv4 changes are applied without restarting the relay service.
+
+Boot migration, `config load` and `config reload` convert previous-release IPv4 `VLAN.dhcp_servers` values into `DHCPV4_RELAY`. A source selector of `False` or an absent selector identifies ISC configuration: active legacy IPv4 helpers replace dormant native entries, with `agent_relay_mode=discard` and `max_hop_count=10`. Native settings are preserved when the source selector is `True`. IPv6 values in the old mixed helper field remain inactive and never enable an IPv6 relay. Invalid conversion input fails before replacing the affected relay configuration.
+
+`config save` applies the same conversion to the exported file, including when boot migration is incomplete, and sets the compatibility selector to `True`. This applies to single-ASIC saves, separate files per ASIC and combined multi-ASIC files.
+
+The agent-selection and legacy IPv4 behavior described below applies to earlier images that still contain ISC.
 
 DHCP relay servers can be configured in two places: the legacy configuration in the `VLAN` table (`dhcp_servers`, `dhcpv6_servers`), and the SONiC relay configuration in the `DHCPV4_RELAY` and `DHCP_RELAY` tables. The DHCPv4 relay that runs is selected by `has_sonic_dhcpv4_relay` in `DEVICE_METADATA`; the DHCPv6 relay always uses `DHCP_RELAY`. By default the commands below change the configuration used by the running relay. `--relay-type legacy` or `--relay-type sonic` selects the configuration explicitly, for example to remove legacy servers left behind after enabling the SONiC DHCPv4 relay. A change to the configuration that the running relay does not use is saved without restarting the DHCP relay service, and the command says that it has no effect.
 

@@ -33,7 +33,7 @@ from socket import AF_INET, AF_INET6
 from sonic_py_common import device_info, multi_asic
 from sonic_py_common.general import getstatusoutput_noshell
 from sonic_py_common.interface import get_interface_table_name, get_port_table_name, get_intf_longname
-from utilities_common import util_base
+from utilities_common import util_base, dhcp_relay_migration
 from swsscommon import swsscommon
 from swsscommon.swsscommon import SonicV2Connector, ConfigDBConnector, ConfigDBPipeConnector, \
                                 isInterfaceNameValid, IFACE_NAME_MAX_LEN
@@ -1803,6 +1803,8 @@ def multiasic_save_to_singlefile(db, filename):
         current_config = config_db.get_config()
         sonic_cfggen.FormatConverter.to_serialized(current_config)
         asic_name = "localhost" if ns == DEFAULT_NAMESPACE else ns
+        if dhcp_relay_migration.native_only():
+            current_config = dhcp_relay_migration.normalize_config(current_config)
         all_current_config[asic_name] = sort_dict(current_config)
     click.echo("Integrate each ASIC's config into a single JSON file {}.".format(filename))
     with open(filename, 'w') as file:
@@ -1883,6 +1885,8 @@ def migrate_db_to_lastest(namespace=DEFAULT_NAMESPACE):
 
 def multiasic_write_to_db(filename, load_sysinfo):
     file_input = read_json_file(filename)
+    if dhcp_relay_migration.native_only():
+        file_input = dhcp_relay_migration.normalize_config(file_input)
     for ns in [DEFAULT_NAMESPACE, *multi_asic.get_namespace_list()]:
         asic_name = HOST_NAMESPACE if ns == DEFAULT_NAMESPACE else ns
         asic_config = file_input[asic_name]
@@ -1921,8 +1925,13 @@ def multiasic_write_to_db(filename, load_sysinfo):
         migrate_db_to_lastest(ns)
 
 
-def config_file_yang_validation(filename):
+def config_file_yang_validation(filename, partial=False):
     config = read_json_file(filename)
+    if dhcp_relay_migration.native_only():
+        try:
+            config = dhcp_relay_migration.normalize_config(config, partial=partial)
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
 
     # Check if the config is not a dictionary
     if not isinstance(config, dict):
@@ -2092,7 +2101,10 @@ def save(db, filename):
         log.log_info("'save' executing...")
         clicommon.run_command(command, display_cmd=True, shell=True)
 
-        config_db = sort_dict(read_json_file(file))
+        config_db = read_json_file(file)
+        if dhcp_relay_migration.native_only():
+            config_db = dhcp_relay_migration.normalize_config(config_db)
+        config_db = sort_dict(config_db)
         with open(file, 'w') as config_db_file:
             json.dump(config_db, config_db_file, indent=4)
             config_db_file.flush()
@@ -2150,6 +2162,16 @@ def load(filename, yes):
         if not os.path.exists(file):
             click.echo("The config_db file {} doesn't exist".format(file))
             return
+
+        if dhcp_relay_migration.native_only():
+            config_db = ConfigDBConnector(use_unix_socket_path=True, namespace=namespace, authenticate=True)
+            config_db.connect()
+            try:
+                dhcp_relay_migration.load_config(config_db, read_json_file(file))
+            except (ValueError, sonic_yang.SonicYangException,
+                    dhcp_relay_migration.ConcurrentConfigUpdateError) as exc:
+                raise click.ClickException(str(exc)) from exc
+            continue
 
         if namespace is None:
             command = [str(SONIC_CFGGEN_PATH), '-j', file, '--write-to-db']
@@ -2411,6 +2433,32 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
             click.echo("Input {} config file(s) separated by comma for multiple files ".format(num_cfg_file))
             return
 
+    # Only config-setup's forced fallback may load the previous image's raw
+    # relay data. The subsequent migrator records relay readiness separately.
+    # Live imports still validate before stopping services or clearing CONFIG_DB.
+    relay_boot_fallback = (os.environ.get("SONIC_DHCP_RELAY_BOOT_MIGRATION") == "1"
+                           and force and no_service_restart and filename is None)
+    if relay_boot_fallback:
+        log.log_warning("Loading boot configuration before isolated DHCP relay conversion")
+    native_stdin_input = None
+    if file_format == 'config_db' and dhcp_relay_migration.native_only() and not relay_boot_fallback:
+        import_files = cfg_files or [DEFAULT_CONFIG_DB_FILE] + [
+            "/etc/sonic/config_db{}.json".format(index)
+            for index in range(num_cfg_file - 1)
+        ]
+        try:
+            for import_file in import_files:
+                if import_file == "/dev/stdin":
+                    native_stdin_input = dhcp_relay_migration.normalize_config(read_json_file(import_file))
+                    dhcp_relay_migration.validate_relay_config(native_stdin_input)
+                    if not force:
+                        dhcp_relay_migration.validate_config(native_stdin_input)
+                elif os.path.isfile(import_file):
+                    converted = dhcp_relay_migration.normalize_config(read_json_file(import_file))
+                    dhcp_relay_migration.validate_relay_config(converted)
+        except (ValueError, sonic_yang.SonicYangException) as exc:
+            raise click.ClickException(str(exc)) from exc
+
     if filename is None and file_format == 'config_db':
         if not force:
             cfg_files_to_validate = [DEFAULT_CONFIG_DB_FILE]
@@ -2504,7 +2552,7 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
                 file = cfg_files[inst+1]
                 # Save to tmpfile in case of stdin input which can only be read once
                 if file == "/dev/stdin":
-                    file_input = read_json_file(file)
+                    file_input = native_stdin_input if native_stdin_input is not None else read_json_file(file)
                     (_, tmpfname) = tempfile.mkstemp(dir="/tmp", suffix="_configReloadStdin")
                     write_json_file(file_input, tmpfname)
                     file = tmpfname
@@ -2524,6 +2572,8 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
 
             if file_format == 'config_db':
                 file_input = read_json_file(file)
+                if dhcp_relay_migration.native_only() and not relay_boot_fallback:
+                    file_input = dhcp_relay_migration.normalize_config(file_input)
                 if not load_sysinfo:
                     load_sysinfo = load_sysinfo_if_missing(file_input)
 
@@ -2576,9 +2626,18 @@ def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_form
             if namespace is not DEFAULT_NAMESPACE:
                 config_gen_opts += ['-n', str(namespace)]
 
-            command = [SONIC_CFGGEN_PATH] + config_gen_opts + ['--write-to-db']
-
-            clicommon.run_command(command, display_cmd=True)
+            if file_format == 'config_db' and dhcp_relay_migration.native_only():
+                if os.path.isfile(INIT_CFG_FILE):
+                    init_options = ['-j', str(INIT_CFG_FILE)]
+                    if namespace is not DEFAULT_NAMESPACE:
+                        init_options += ['-n', str(namespace)]
+                    clicommon.run_command([SONIC_CFGGEN_PATH] + init_options + ['--write-to-db'],
+                                          display_cmd=True)
+                sonic_cfggen.FormatConverter.to_deserialized(file_input)
+                config_db.mod_config(sonic_cfggen.FormatConverter.output_to_db(file_input))
+            else:
+                command = [SONIC_CFGGEN_PATH] + config_gen_opts + ['--write-to-db']
+                clicommon.run_command(command, display_cmd=True)
             client.set(config_db.INIT_INDICATOR, 1)
 
             if os.path.exists(file) and file.endswith("_configReloadStdin"):
@@ -2667,7 +2726,8 @@ def load_minigraph(db, no_service_restart, traffic_shift_away, override_config, 
                         fg='magenta')
             raise click.Abort()
 
-        if not config_file_yang_validation(golden_config_path):
+        validation_options = {"partial": True} if dhcp_relay_migration.native_only() else {}
+        if not config_file_yang_validation(golden_config_path, **validation_options):
             click.secho("Invalid golden config file:'{}'!".format(golden_config_path),
                         fg='magenta')
             raise click.Abort()
@@ -2940,6 +3000,13 @@ def override_config_table(db, input_config_db, dry_run):
             # if ns_config_input is not defined, define it
             # it could be single-asic dut, or config_input is empty
             ns_config_input = config_input
+        if dhcp_relay_migration.native_only():
+            had_metadata = "DEVICE_METADATA" in ns_config_input
+            ns_config_input = dhcp_relay_migration.normalize_config(ns_config_input, partial=True)
+            if not had_metadata:
+                # Golden overrides replace tables, so do not add a partial
+                # DEVICE_METADATA table over the switch's existing metadata.
+                ns_config_input.pop("DEVICE_METADATA", None)
         # Generate sysinfo if missing in ns_config_input
         generate_sysinfo(current_config, ns_config_input, ns)
         # Use deepcopy by default to avoid modifying input config
