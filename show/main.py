@@ -60,6 +60,7 @@ from . import kube
 from . import muxcable
 from . import nat
 from . import platform
+from . import pmon_daemon
 from . import p4_table
 from . import processes
 from . import reboot_cause
@@ -338,6 +339,7 @@ cli.add_command(kube.kubernetes)
 cli.add_command(muxcable.muxcable)
 cli.add_command(nat.nat)
 cli.add_command(platform.platform)
+cli.add_command(pmon_daemon.pmon_daemon)
 cli.add_command(p4_table.p4_table)
 cli.add_command(processes.processes)
 cli.add_command(reboot_cause.reboot_cause)
