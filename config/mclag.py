@@ -182,6 +182,7 @@ def del_mclag_domain(ctx, domain_id):
 
     click.echo("MCLAG Domain delete takes care of deleting all associated MCLAG Interfaces")
 
+    # Dependent entries are deleted before the domain, so that every intermediate config stays YANG-valid.
     #get all MCLAG Interface associated with this domain and delete
     interface_table_keys = db.get_table('MCLAG_INTERFACE').keys()
 
@@ -190,14 +191,27 @@ def del_mclag_domain(ctx, domain_id):
         if (int(iface_domain_id) == domain_id):
             try:
                 db.set_entry('MCLAG_INTERFACE', (iface_domain_id, iface_name), None )
-            except (JsonPointerException, JsonPatchConflict) as e:
+            except (ValueError, JsonPointerException, JsonPatchConflict) as e:
                 ctx.fail("Invalid ConfigDB. Error: {}".format(e))
-    
+
+    # MCLAG_UNIQUE_IP is keyed by VLAN only and needs an MCLAG domain. Only one domain can be configured,
+    # so delete the unique IP entries only when the last domain is deleted.
+    if list(db.get_table('MCLAG_DOMAIN').keys()) == [str(domain_id)]:
+        unique_ip_ifnames = sorted(db.get_table('MCLAG_UNIQUE_IP').keys())
+        if unique_ip_ifnames:
+            click.echo("MCLAG Domain delete also deletes MCLAG unique IP on {}".format(", ".join(unique_ip_ifnames)))
+        for unique_ip_ifname in unique_ip_ifnames:
+            try:
+                db.set_entry('MCLAG_UNIQUE_IP', unique_ip_ifname, None)
+            except (ValueError, JsonPointerException, JsonPatchConflict) as e:
+                ctx.fail("Invalid ConfigDB. Error: MCLAG unique IP on {} failed to be deleted: {}".format(
+                    unique_ip_ifname, e))
+
     #delete mclag domain
     try:
         db.set_entry('MCLAG_DOMAIN', domain_id, None)
-    except (JsonPointerException, JsonPatchConflict) as e:
-        ctx.fail("Invalid ConfigDB. Error: MCLAG_DOMAIN {} failed to be deleted".format(domain_id))
+    except (ValueError, JsonPointerException, JsonPatchConflict) as e:
+        ctx.fail("Invalid ConfigDB. Error: MCLAG_DOMAIN {} failed to be deleted: {}".format(domain_id, e))
 
 
 #keepalive timeout config
