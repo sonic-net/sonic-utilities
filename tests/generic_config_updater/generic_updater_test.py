@@ -1,3 +1,5 @@
+import copy
+import io
 import json
 import jsonpatch
 import os
@@ -711,6 +713,88 @@ class TestMultiASICConfigRollbacker(unittest.TestCase):
         self.assertEqual(replacer.return_value.replace.call_args_list, [
             call(host_config), call(asic_config)
         ])
+
+
+class TestMultiASICDryRun(unittest.TestCase):
+    def setUp(self):
+        self.current_config = {"VLAN": {"Vlan100": {"vlanid": "100"}, "Vlan200": {"vlanid": "200"}}}
+        self.target_config = {"VLAN": {"Vlan100": {"vlanid": "100"}}}
+        self.config_db = {
+            gu.multi_asic.DEFAULT_NAMESPACE: copy.deepcopy(self.current_config),
+            "asic0": copy.deepcopy(self.current_config),
+        }
+
+    def get_config_db_as_json(self, scope=None):
+        return copy.deepcopy(self.config_db[scope])
+
+    def create_change_applier(self, scope=gu.multi_asic.DEFAULT_NAMESPACE):
+        # Stands in for ChangeApplier, which writes each change to CONFIG_DB of its scope
+        def apply(current_config, change):
+            self.config_db[scope] = change.apply(current_config)
+            return self.config_db[scope]
+
+        change_applier = Mock()
+        change_applier.apply.side_effect = apply
+        return change_applier
+
+    def run_on_multi_asic(self, action):
+        with patch.object(gu.multi_asic, 'is_multi_asic', return_value=True), \
+                patch.object(gu.multi_asic, 'get_namespace_list', return_value=['asic0']), \
+                patch('generic_config_updater.gu_common.get_config_db_as_json',
+                      side_effect=self.get_config_db_as_json), \
+                patch.object(gu, 'ChangeApplier', side_effect=self.create_change_applier), \
+                patch.object(gu, 'StrictPatchSorter') as strict_sorter, \
+                patch.object(gu, 'NonStrictPatchSorter') as non_strict_sorter, \
+                patch('sys.stdout', new_callable=io.StringIO) as stdout:
+            for sorter in (strict_sorter, non_strict_sorter):
+                sorter.return_value.sort.side_effect = lambda json_patch, trace_io=None: [JsonChange(json_patch)]
+            action(gu.GenericUpdater())
+        return stdout.getvalue(), strict_sorter, non_strict_sorter
+
+    def test_replace__dry_run__does_not_write_config_db(self):
+        target_config = {gu.HOST_NAMESPACE: copy.deepcopy(self.target_config),
+                         "asic0": copy.deepcopy(self.target_config)}
+
+        output, _, _ = self.run_on_multi_asic(lambda updater: updater.replace(
+            target_config, gu.ConfigFormat.CONFIGDB, False, True, False, []))
+
+        self.assertEqual(self.config_db, {gu.multi_asic.DEFAULT_NAMESPACE: self.current_config,
+                                          "asic0": self.current_config})
+        self.assertEqual(output.count("** DryRun: Would apply"), 2)
+
+    def test_replace__no_dry_run__writes_config_db_of_each_scope(self):
+        target_config = {gu.HOST_NAMESPACE: copy.deepcopy(self.target_config),
+                         "asic0": copy.deepcopy(self.target_config)}
+
+        output, _, _ = self.run_on_multi_asic(lambda updater: updater.replace(
+            target_config, gu.ConfigFormat.CONFIGDB, False, False, False, []))
+
+        self.assertEqual(self.config_db, {gu.multi_asic.DEFAULT_NAMESPACE: self.target_config,
+                                          "asic0": self.target_config})
+        self.assertNotIn("** DryRun", output)
+
+    def test_rollback__dry_run__does_not_write_config_db(self):
+        checkpoint = {gu.HOST_NAMESPACE: copy.deepcopy(self.target_config),
+                      "asic0": copy.deepcopy(self.target_config)}
+
+        with patch.object(gu.Util, 'check_checkpoint_exists', return_value=True), \
+                patch.object(gu.Util, 'get_checkpoint_content', return_value=checkpoint):
+            output, _, _ = self.run_on_multi_asic(lambda updater: updater.rollback(
+                "checkpoint", False, True, False, []))
+
+        self.assertEqual(self.config_db, {gu.multi_asic.DEFAULT_NAMESPACE: self.current_config,
+                                          "asic0": self.current_config})
+        self.assertEqual(output.count("** DryRun: Would apply"), 2)
+
+    def test_replace__ignore_non_yang_tables__used_for_each_scope(self):
+        target_config = {gu.HOST_NAMESPACE: copy.deepcopy(self.target_config),
+                         "asic0": copy.deepcopy(self.target_config)}
+
+        _, strict_sorter, non_strict_sorter = self.run_on_multi_asic(lambda updater: updater.replace(
+            target_config, gu.ConfigFormat.CONFIGDB, False, True, True, []))
+
+        strict_sorter.return_value.sort.assert_not_called()
+        self.assertEqual(non_strict_sorter.return_value.sort.call_count, 2)
 
 
 class TestGenericUpdateFactory(unittest.TestCase):
