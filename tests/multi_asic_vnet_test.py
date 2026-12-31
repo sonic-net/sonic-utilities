@@ -456,11 +456,12 @@ class TestMultiAsicVnet:
         assert result.exit_code != 0
         assert "namespace" in result.output.lower() or "required" in result.output.lower()
 
-    def test_config_vnet_add_del_with_namespace(self):
+    def test_config_vnet_add_del_with_namespace(self, empty_config_db):
         runner = CliRunner()
-        db = Db()
+        db = empty_config_db
 
         db.cfgdb_clients["asic0"].set_entry("VXLAN_TUNNEL", "vtep1", {"src_ip": "10.10.10.1"})
+        db.cfgdb_clients["asic1"].set_entry("NTP", "global", {"src_intf": ["Loopback99"]})
 
         result = runner.invoke(
             config.main.config.commands["vnet"],
@@ -483,6 +484,7 @@ class TestMultiAsicVnet:
         assert result.exit_code == 0
         assert "deleted" in result.output
         assert "Vnet_Test" not in db.cfgdb_clients["asic0"].get_table("VNET")
+        assert db.cfgdb_clients["asic1"].get_entry("NTP", "global")["src_intf"] == ["Loopback99"]
 
     def test_config_vnet_add_del_route_with_namespace(self):
         runner = CliRunner()

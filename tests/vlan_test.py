@@ -311,6 +311,13 @@ def get_intf_switchport_status(self, output: str, interface: str) -> str:
     return "interface not found"
 
 
+@pytest.fixture
+def vlan_db(empty_config_db):
+    """Keep another VLAN so relay tests do not trigger last-VLAN ndppd shutdown."""
+    empty_config_db.cfgdb.set_entry("VLAN", "Vlan1000", {"vlanid": "1000"})
+    return empty_config_db
+
+
 class TestVlan(object):
     _old_run_bgp_command = None
 
@@ -911,7 +918,7 @@ class TestVlan(object):
         db.cfgdb.set_entry('VLAN', vlan_name, vlan)
         db.cfgdb.set_entry('DHCP_RELAY', vlan_name, None)
 
-    def test_config_vlan_del_vlan(self, mock_restart_dhcp_relay_service):
+    def test_config_vlan_del_vlan(self, mock_restart_dhcp_relay_service, no_yang_references):
         runner = CliRunner()
         db = Db()
         obj = {'config_db': db.cfgdb}
@@ -982,15 +989,55 @@ class TestVlan(object):
         assert result.exit_code == 0
         assert result.output == show_vlan_brief_empty_output
 
-    def test_config_vlan_del_last_vlan(self):
+    @pytest.mark.parametrize("args", [["101"], ["100-101", "--multiple"]])
+    def test_vlan_del_checks_entire_selection(self, empty_config_db, args):
+        db = empty_config_db
+        db.cfgdb.set_entry("STP_PORT", "Ethernet0", {"enabled": "true"})
+        for vid in ("100", "101", "1010"):
+            db.cfgdb.set_entry("VLAN", "Vlan" + vid, {"vlanid": vid})
+            db.cfgdb.set_entry("STP_VLAN", "Vlan" + vid, {"enabled": "true"})
+            db.cfgdb.set_entry("STP_VLAN_PORT", ("Vlan" + vid, "Ethernet0"), {"NULL": "NULL"})
+        db.cfgdb.set_entry("ROUTE_MAP", ("MAP", "10"), {"match_interface": "Vlan101"})
+        command = config.config.commands["vlan"].commands["del"]
         runner = CliRunner()
-        db = Db()
-        db.cfgdb.delete_table("VLAN_MEMBER")
-        db.cfgdb.delete_table("VLAN_INTERFACE")
-        db.cfgdb.set_entry("VLAN", "Vlan2000", None)
-        db.cfgdb.set_entry("VLAN", "Vlan3000", None)
-        db.cfgdb.set_entry("VLAN", "Vlan4000", None)
-        db.cfgdb.set_entry("DHCP_RELAY", "Vlan1000", None)
+        with mock.patch.object(db.cfgdb, "get_config", wraps=db.cfgdb.get_config) as snapshot, \
+                mock.patch.object(db.cfgdb, "set_entry") as write, \
+                mock.patch.object(vlan_config, "delete_db_entry") as clear_counters, \
+                mock.patch.object(vlan_config.clicommon, "run_command") as service:
+            result = runner.invoke(command, args, obj=db)
+        assert result.exit_code == 2, result.output
+        assert "/ROUTE_MAP/MAP|10/match_interface" in result.output
+        assert "/STP_VLAN/" not in result.output
+        assert "/STP_VLAN_PORT/" not in result.output
+        snapshot.assert_called_once()
+        write.assert_not_called()
+        clear_counters.assert_not_called()
+        service.assert_not_called()
+
+        db.cfgdb.set_entry("ROUTE_MAP", ("MAP", "10"), {"match_interface": "Vlan1010"})
+        result = runner.invoke(command, args, obj=db)
+        assert result.exit_code == 0, result.output
+        remaining = {"Vlan1010"} if "--multiple" in args else {"Vlan100", "Vlan1010"}
+        assert set(db.cfgdb.get_keys("VLAN")) == remaining
+        assert set(db.cfgdb.get_keys("STP_VLAN")) == remaining
+        assert set(db.cfgdb.get_keys("STP_VLAN_PORT")) == {(vlan, "Ethernet0") for vlan in remaining}
+        assert "Ethernet0" in db.cfgdb.get_keys("STP_PORT")
+
+    def test_vlan_del_lookup_failure(self, empty_config_db):
+        db = empty_config_db
+        db.cfgdb.set_entry("VLAN", "Vlan100", {"vlanid": "100"})
+        db.cfgdb.set_entry("NTP", "global", {"src_intf": ["Loopback99"]})
+        command = config.config.commands["vlan"].commands["del"]
+        with mock.patch.object(db.cfgdb, "set_entry") as write:
+            result = CliRunner().invoke(command, ["100"], obj=db)
+        assert result.exit_code == 2, result.output
+        assert "failed to check YANG references" in result.output
+        write.assert_not_called()
+
+    def test_config_vlan_del_last_vlan(self, empty_config_db):
+        runner = CliRunner()
+        db = empty_config_db
+        db.cfgdb.set_entry("VLAN", "Vlan1000", {"vlanid": "1000"})
 
         with mock.patch("utilities_common.cli.run_command", mock.Mock(return_value=("", 0))) as mock_run_command:
             result = runner.invoke(config.config.commands["vlan"].commands["del"], ["1000"], obj=db)
@@ -1035,7 +1082,7 @@ class TestVlan(object):
         assert result.exit_code != 0
         assert "Error: Ethernet0 is not a member of Vlan1000" in result.output
 
-    def test_config_add_del_vlan_and_vlan_member(self, mock_restart_dhcp_relay_service):
+    def test_config_add_del_vlan_and_vlan_member(self, mock_restart_dhcp_relay_service, no_yang_references):
         runner = CliRunner()
         db = Db()
 
@@ -1078,7 +1125,8 @@ class TestVlan(object):
         assert result.exit_code == 0
         assert result.output == show_vlan_brief_output
 
-    def test_config_add_del_vlan_and_vlan_member_in_alias_mode(self, mock_restart_dhcp_relay_service):
+    def test_config_add_del_vlan_and_vlan_member_in_alias_mode(
+            self, mock_restart_dhcp_relay_service, no_yang_references):
         runner = CliRunner()
         db = Db()
 
@@ -1126,7 +1174,7 @@ class TestVlan(object):
 
         os.environ['SONIC_CLI_IFACE_MODE'] = "default"
 
-    def test_config_add_del_multiple_vlan_and_vlan_member(self, mock_restart_dhcp_relay_service):
+    def test_config_add_del_multiple_vlan_and_vlan_member(self, mock_restart_dhcp_relay_service, no_yang_references):
         runner = CliRunner()
         db = Db()
 
@@ -1169,7 +1217,8 @@ class TestVlan(object):
         assert result.exit_code == 0
         assert result.output == show_vlan_brief_output
 
-    def test_config_add_del_add_vlans_and_add_vlans_member_except_vlan(self, mock_restart_dhcp_relay_service):
+    def test_config_add_del_add_vlans_and_add_vlans_member_except_vlan(
+            self, mock_restart_dhcp_relay_service, no_yang_references):
         runner = CliRunner()
         db = Db()
 
@@ -1233,7 +1282,8 @@ class TestVlan(object):
         assert result.exit_code == 0
         assert result.output == show_vlan_brief_output
 
-    def test_config_add_del_add_vlans_and_add_all_vlan_member(self, mock_restart_dhcp_relay_service):
+    def test_config_add_del_add_vlans_and_add_all_vlan_member(
+            self, mock_restart_dhcp_relay_service, no_yang_references):
         runner = CliRunner()
         db = Db()
 
@@ -1276,7 +1326,8 @@ class TestVlan(object):
         assert result.exit_code == 0
         assert result.output == show_vlan_brief_output
 
-    def test_config_add_del_vlan_and_vlan_member_with_switchport_modes(self, mock_restart_dhcp_relay_service):
+    def test_config_add_del_vlan_and_vlan_member_with_switchport_modes(
+            self, mock_restart_dhcp_relay_service, no_yang_references):
         runner = CliRunner()
         db = Db()
 
@@ -1600,9 +1651,10 @@ class TestVlan(object):
         assert "Error: Ethernet32 is part of portchannel!" in result.output
 
     @pytest.mark.parametrize("ip_version", ["ipv4", "ipv6"])
-    def test_config_add_del_vlan_dhcp_relay_with_empty_entry(self, ip_version, mock_restart_dhcp_relay_service):
+    def test_config_add_del_vlan_dhcp_relay_with_empty_entry(
+            self, ip_version, mock_restart_dhcp_relay_service, vlan_db):
         runner = CliRunner()
-        db = Db()
+        db = vlan_db
 
         # add vlan 1001
         result = runner.invoke(config.config.commands["vlan"].commands["add"], ["1001"], obj=db)
@@ -1622,9 +1674,10 @@ class TestVlan(object):
         assert "Restart service dhcp_relay failed with error" not in result.output
 
     @pytest.mark.parametrize("ip_version", ["ipv4", "ipv6"])
-    def test_config_add_del_vlan_dhcp_relay_with_non_empty_entry(self, ip_version, mock_restart_dhcp_relay_service):
+    def test_config_add_del_vlan_dhcp_relay_with_non_empty_entry(
+            self, ip_version, mock_restart_dhcp_relay_service, vlan_db):
         runner = CliRunner()
-        db = Db()
+        db = vlan_db
 
         # add vlan 1001
         result = runner.invoke(config.config.commands["vlan"].commands["add"], ["1001"], obj=db)
@@ -1643,18 +1696,18 @@ class TestVlan(object):
             print(result.output)
 
             assert result.exit_code != 0
-            assert "Vlan1001 cannot be removed as it is being used in DHCP_RELAY table, remove it first: " \
-                   "config dhcp_relay ipv6 destination del 1001 fc02:2000::5" in result.output
+            assert "Cannot remove Vlan1001. Remove these references first:\n/DHCP_RELAY/Vlan1001\n" in result.output
             assert "Vlan1001" in db.cfgdb.get_keys("VLAN")
             mock_handle_restart.assert_not_called()
 
-        # An entry with options only cannot be removed with that command, so only the condition is reported
+        # A malformed relay row prevents loading the current configuration.
         db.cfgdb.set_entry("DHCP_RELAY", "Vlan1001", {"dhcpv6_option|interface_id": "true"})
         result = runner.invoke(config.config.commands["vlan"].commands["del"], ["1001"], obj=db)
         print(result.exit_code)
         print(result.output)
         assert result.exit_code != 0
-        assert "Vlan1001 cannot be removed as it is being used in DHCP_RELAY table.\n" in result.output
+        assert "Cannot remove Vlan1001: failed to check YANG references" in result.output
+        assert "Vlan1001" in db.cfgdb.get_keys("VLAN")
 
         db.cfgdb.set_entry("DHCP_RELAY", "Vlan1001", None)
         result = runner.invoke(config.config.commands["vlan"].commands["del"], ["1001"], obj=db)
@@ -1663,9 +1716,9 @@ class TestVlan(object):
         assert result.exit_code == 0
         assert "Vlan1001" not in db.cfgdb.get_keys("VLAN")
 
-    def test_config_add_del_vlan_dhcpv4_relay_with_non_empty_entry(self, mock_restart_dhcp_relay_service):
+    def test_config_add_del_vlan_dhcpv4_relay_with_non_empty_entry(self, mock_restart_dhcp_relay_service, vlan_db):
         runner = CliRunner()
-        db = Db()
+        db = vlan_db
 
         result = runner.invoke(config.config.commands["vlan"].commands["add"], ["999"], obj=db)
         print(result.exit_code)
@@ -1673,6 +1726,7 @@ class TestVlan(object):
         assert result.exit_code == 0
         assert db.cfgdb.get_entry("VLAN", "Vlan999") == {"vlanid": "999"}
 
+        db.cfgdb.set_entry("PORT", "Ethernet4", {"lanes": "4,5,6,7", "speed": "100000"})
         db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan999", {
             "dhcpv4_servers": ["192.0.2.1"],
             "source_interface": "Ethernet4"
@@ -1684,8 +1738,7 @@ class TestVlan(object):
             print(result.output)
 
             assert result.exit_code != 0
-            assert "Vlan999 cannot be removed as it is being used in DHCPV4_RELAY table, remove it first: " \
-                   "config dhcpv4_relay del Vlan999" in result.output
+            assert "Cannot remove Vlan999. Remove these references first:\n/DHCPV4_RELAY/Vlan999\n" in result.output
 
         db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan999", None)
 
@@ -1697,9 +1750,9 @@ class TestVlan(object):
             assert result.exit_code == 0
             assert "Vlan999" not in db.cfgdb.get_keys("VLAN")
 
-    def test_config_del_vlan_used_as_dhcpv4_relay_source_interface(self, mock_restart_dhcp_relay_service):
+    def test_config_del_vlan_used_as_dhcpv4_relay_source_interface(self, mock_restart_dhcp_relay_service, vlan_db):
         runner = CliRunner()
-        db = Db()
+        db = vlan_db
 
         result = runner.invoke(config.config.commands["vlan"].commands["add"], ["999"], obj=db)
         print(result.exit_code)
@@ -1707,6 +1760,7 @@ class TestVlan(object):
         assert result.exit_code == 0
 
         db.cfgdb.mod_entry("DEVICE_METADATA", "localhost", {"has_sonic_dhcpv4_relay": "False"})
+        db.cfgdb.set_entry("VRF", "Vrf1", {"NULL": "NULL"})
         db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan1000", {
             "dhcpv4_servers": ["192.0.2.1"],
             "source_interface": "Vlan999",
@@ -1720,8 +1774,8 @@ class TestVlan(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code != 0
-        assert "Interface 'Vlan999' is in use by Vlan1000, remove it first: config dhcpv4_relay del Vlan1000 " \
-               "--source-interface --link-selection --server-vrf" in result.output
+        assert ("Cannot remove Vlan999. Remove these references first:\n"
+                "/DHCPV4_RELAY/Vlan1000/source_interface\n") in result.output
         assert "Vlan999" in db.cfgdb.get_keys("VLAN")
 
         db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan1000", None)
@@ -1732,9 +1786,9 @@ class TestVlan(object):
         assert "Vlan999" not in db.cfgdb.get_keys("VLAN")
 
     @pytest.mark.parametrize("ip_version", ["ipv4", "ipv6"])
-    def test_config_add_del_vlan_with_dhcp_relay_not_running(self, ip_version):
+    def test_config_add_del_vlan_with_dhcp_relay_not_running(self, ip_version, vlan_db):
         runner = CliRunner()
-        db = Db()
+        db = vlan_db
 
         # add vlan 1001
         result = runner.invoke(config.config.commands["vlan"].commands["add"], ["1001"], obj=db)
@@ -1758,9 +1812,9 @@ class TestVlan(object):
             assert "Restarting DHCP relay service..." not in result.output
             assert "Restart service dhcp_relay failed with error" not in result.output
 
-    def test_config_add_del_vlan_with_not_restart_dhcp_relay_ipv6(self):
+    def test_config_add_del_vlan_with_not_restart_dhcp_relay_ipv6(self, vlan_db):
         runner = CliRunner()
-        db = Db()
+        db = vlan_db
 
         # add vlan 1001
         result = runner.invoke(config.config.commands["vlan"].commands["add"], ["1001"], obj=db)
@@ -1780,7 +1834,7 @@ class TestVlan(object):
 
             assert result.exit_code != 0
             assert mock_restart_dhcp_relay_service.call_count == 0
-            assert "Vlan1001 cannot be removed as it is being used in DHCP_RELAY table" in result.output
+            assert "Cannot remove Vlan1001. Remove these references first:\n/DHCP_RELAY/Vlan1001\n" in result.output
 
         db.cfgdb.set_entry("DHCP_RELAY", "Vlan1001", None)
         # del vlan 1001
@@ -1807,7 +1861,7 @@ class TestVlan(object):
         assert result.exit_code != 0
         assert "DHCPv6 relay config for Vlan1001 already exists" in result.output
 
-    def test_config_vlan_del_dhcp_relay_restart(self):
+    def test_config_vlan_del_dhcp_relay_restart(self, no_yang_references):
         runner = CliRunner()
         db = Db()
         obj = {"config_db": db.cfgdb}

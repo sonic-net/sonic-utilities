@@ -112,7 +112,7 @@ def test_delete_is_idempotent_and_rejects_value(cli):
 
 @pytest.mark.parametrize("adhoc", [True, False])
 @pytest.mark.parametrize("entry", [{}, {"NULL": "NULL"}, {"admin_mode": "AUTO"}])
-def test_portchannel_delete_requires_protection_removal(cli, monkeypatch, adhoc, entry):
+def test_portchannel_delete_requires_protection_removal(cli, monkeypatch, adhoc, entry, no_yang_references):
     runner, db = cli
     monkeypatch.setattr(config, "ADHOC_VALIDATION", adhoc)
     # Exercise the dependency check independently of YANG/GCU backend writes.
