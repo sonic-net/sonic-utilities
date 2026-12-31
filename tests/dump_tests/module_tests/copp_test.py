@@ -205,6 +205,21 @@ class TestCoppModule:
         ddiff = DeepDiff(returned, expect, ignore_order=True)
         assert not ddiff, ddiff
 
+    def test_multiple_asic_trap_keys(self, match_engine, capsys):
+        '''
+        Scenario: ASIC_DB has two HOSTIF_TRAP objects with the same trap type.
+                  The ambiguity is reported and the module proceeds with one of them
+        '''
+        params = {Copp.ARG_NAME: "dest_nat_miss", "namespace": ""}
+        m_copp = Copp(match_engine)
+        returned = m_copp.execute(params)
+        trap_keys = [key for key in returned["ASIC_DB"]["keys"]
+                     if key.startswith("ASIC_STATE:SAI_OBJECT_TYPE_HOSTIF_TRAP:")]
+        assert len(trap_keys) == 1, trap_keys
+        assert trap_keys[0] in ["ASIC_STATE:SAI_OBJECT_TYPE_HOSTIF_TRAP:oid:0x220000000004e1",
+                                "ASIC_STATE:SAI_OBJECT_TYPE_HOSTIF_TRAP:oid:0x220000000004e2"]
+        assert "for the trap_sai_type SAI_HOSTIF_TRAP_TYPE_DNAT_MISS in the ASIC_DB" in capsys.readouterr().err
+
     def test_all_args(self, match_engine):
         params = {}
         m_copp = Copp(match_engine)

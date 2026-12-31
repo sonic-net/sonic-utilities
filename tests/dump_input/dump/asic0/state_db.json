@@ -16,5 +16,11 @@
         "specification_compliance": "{'10/40G Ethernet Compliance Code': '40G Active Cable (XLPPI)'}",
         "nominal_bit_rate": "255",
         "application_advertisement": "N/A"
+    },
+    "COPP_TRAP_TABLE|bgp": {
+        "state": "ok"
+    },
+    "COPP_GROUP_TABLE|queue4_group1": {
+        "state": "ok"
     }
 }

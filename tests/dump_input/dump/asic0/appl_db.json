@@ -10,5 +10,19 @@
         "role": "Ext",
         "speed": "40000",
         "asic_port_name": "Eth0-ASIC0"
+    },
+    "ROUTE_TABLE:192.168.0.0/21": {
+        "ifname": "PortChannel0002",
+        "nexthop": "10.0.0.1"
+    },
+    "ROUTE_TABLE:fc00:1::/64": {
+        "ifname": "PortChannel0002",
+        "nexthop": "fc00::2"
+    },
+    "COPP_TABLE:queue4_group1": {
+        "trap_action": "trap",
+        "trap_priority": "4",
+        "queue": "4",
+        "trap_ids": "bgp,bgpv6"
     }
 }

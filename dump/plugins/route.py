@@ -59,7 +59,7 @@ class Route(Executor):
         self.nh_type = ''
 
     def get_all_args(self, ns=""):
-        req = MatchRequest(db="APPL_DB", table="ROUTE_TABLE", key_pattern="*", ns=self.ns)
+        req = MatchRequest(db="APPL_DB", table="ROUTE_TABLE", key_pattern="*", ns=ns)
         ret = self.match_engine.fetch(req)
         all_routes = ret.get("keys", [])
         return [key[len("ROUTE_TABLE:"):] for key in all_routes]
