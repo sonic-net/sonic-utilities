@@ -1047,7 +1047,7 @@ class TestConfigReload(object):
         held = []
 
         def fails_once_the_lock_is_taken(*args):
-            held.append(flock.held_snapshot())
+            held.append({name: hold.mode for name, hold in flock.held_snapshot().items()})
             return passing if len(held) == 1 else not passing
 
         checks = {
@@ -1734,7 +1734,7 @@ class TestLoadMinigraph(object):
 
         def run_command(command, *cmd_args, **kwargs):
             if command[:3] == ['config', 'qos', 'reload']:
-                markers.append(os.environ.get(flock.CONFIG_LOCK_ENV))
+                markers.append(flock.popen_lock_args()["env"][flock.CONFIG_LOCK_ENV])
             return mock_run_command_side_effect(command, *cmd_args, **kwargs)
 
         with mock.patch("utilities_common.cli.run_command", mock.MagicMock(side_effect=run_command)):
@@ -1788,7 +1788,7 @@ class TestLoadMinigraph(object):
 
         def popen(command, *args, **kwargs):
             if command == [plugin]:
-                launches.append((kwargs, os.environ.get(flock.CONFIG_LOCK_ENV)))
+                launches.append(kwargs)
             return real_popen(command, *args, **kwargs)
 
         with mock.patch("config.main.subprocess.Popen", side_effect=popen), \
@@ -1798,8 +1798,8 @@ class TestLoadMinigraph(object):
 
         assert result.exit_code == 0
         assert len(launches) == 1
-        kwargs, marker = launches[0]
-        assert kwargs["pass_fds"] == (int(marker.rsplit(":", 1)[1]),)
+        marker = launches[0]["env"][flock.CONFIG_LOCK_ENV]
+        assert launches[0]["pass_fds"] == (int(marker.rsplit(":", 1)[1]),)
 
     @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_with_port_config_bad_format(self, get_cmd_module, setup_single_broadcom_asic):
