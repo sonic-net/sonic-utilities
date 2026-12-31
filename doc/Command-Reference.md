@@ -15705,6 +15705,18 @@ This command requires root privilege.
     -D    : detached mode - closing terminal will not cause stopping reboot
   ```
 
+The optional control plane assistant (`-c`), also used by fast and express reboot,
+connects to Ferret over HTTPS with certificate verification enabled. Before enabling
+the assistant, provision the Ferret CA through the image's approved trust mechanism
+or an administrator-managed CA bundle selected by `REQUESTS_CA_BUNDLE` in the
+assistant process environment. Each service certificate must match its configured
+service IP address.
+
+Certificate verification failures are logged and the next configured service IP
+is tried. If all service requests fail, assistant setup fails and reboot preparation
+can abort. There is no fallback to unverified TLS or HTTP. Qualify CA trust and
+certificate identities before deploying or rotating Ferret certificates.
+
 - Example:
   ```
   admin@sonic:~$ sudo warm-reboot -v
