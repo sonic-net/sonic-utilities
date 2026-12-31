@@ -911,7 +911,7 @@ class TestVlan(object):
         db.cfgdb.set_entry('VLAN', vlan_name, vlan)
         db.cfgdb.set_entry('DHCP_RELAY', vlan_name, None)
 
-    def test_config_vlan_del_vlan(self, mock_restart_dhcp_relay_service):
+    def test_config_vlan_del_vlan(self, mock_restart_dhcp_relay_service, no_yang_references):
         runner = CliRunner()
         db = Db()
         obj = {'config_db': db.cfgdb}
@@ -1643,18 +1643,17 @@ class TestVlan(object):
             print(result.output)
 
             assert result.exit_code != 0
-            assert "Vlan1001 cannot be removed as it is being used in DHCP_RELAY table, remove it first: " \
-                   "config dhcp_relay ipv6 destination del 1001 fc02:2000::5" in result.output
+            assert "Cannot remove Vlan1001. Remove these references first:\n/DHCP_RELAY/Vlan1001\n" in result.output
             assert "Vlan1001" in db.cfgdb.get_keys("VLAN")
             mock_handle_restart.assert_not_called()
 
-        # An entry with options only cannot be removed with that command, so only the condition is reported
+        # An options-only entry still references the VLAN.
         db.cfgdb.set_entry("DHCP_RELAY", "Vlan1001", {"dhcpv6_option|interface_id": "true"})
         result = runner.invoke(config.config.commands["vlan"].commands["del"], ["1001"], obj=db)
         print(result.exit_code)
         print(result.output)
         assert result.exit_code != 0
-        assert "Vlan1001 cannot be removed as it is being used in DHCP_RELAY table.\n" in result.output
+        assert "Cannot remove Vlan1001. Remove these references first:\n/DHCP_RELAY/Vlan1001\n" in result.output
 
         db.cfgdb.set_entry("DHCP_RELAY", "Vlan1001", None)
         result = runner.invoke(config.config.commands["vlan"].commands["del"], ["1001"], obj=db)
@@ -1684,8 +1683,7 @@ class TestVlan(object):
             print(result.output)
 
             assert result.exit_code != 0
-            assert "Vlan999 cannot be removed as it is being used in DHCPV4_RELAY table, remove it first: " \
-                   "config dhcpv4_relay del Vlan999" in result.output
+            assert "Cannot remove Vlan999. Remove these references first:\n/DHCPV4_RELAY/Vlan999\n" in result.output
 
         db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan999", None)
 
@@ -1720,8 +1718,8 @@ class TestVlan(object):
         print(result.exit_code)
         print(result.output)
         assert result.exit_code != 0
-        assert "Interface 'Vlan999' is in use by Vlan1000, remove it first: config dhcpv4_relay del Vlan1000 " \
-               "--source-interface --link-selection --server-vrf" in result.output
+        assert ("Cannot remove Vlan999. Remove these references first:\n"
+                "/DHCPV4_RELAY/Vlan1000/source_interface\n") in result.output
         assert "Vlan999" in db.cfgdb.get_keys("VLAN")
 
         db.cfgdb.set_entry("DHCPV4_RELAY", "Vlan1000", None)
@@ -1780,7 +1778,7 @@ class TestVlan(object):
 
             assert result.exit_code != 0
             assert mock_restart_dhcp_relay_service.call_count == 0
-            assert "Vlan1001 cannot be removed as it is being used in DHCP_RELAY table" in result.output
+            assert "Cannot remove Vlan1001. Remove these references first:\n/DHCP_RELAY/Vlan1001\n" in result.output
 
         db.cfgdb.set_entry("DHCP_RELAY", "Vlan1001", None)
         # del vlan 1001
@@ -1807,7 +1805,7 @@ class TestVlan(object):
         assert result.exit_code != 0
         assert "DHCPv6 relay config for Vlan1001 already exists" in result.output
 
-    def test_config_vlan_del_dhcp_relay_restart(self):
+    def test_config_vlan_del_dhcp_relay_restart(self, no_yang_references):
         runner = CliRunner()
         db = Db()
         obj = {"config_db": db.cfgdb}

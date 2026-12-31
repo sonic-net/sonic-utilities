@@ -335,6 +335,24 @@ def get_cmd_module():
 
     return (config, show)
 
+
+@pytest.fixture
+def empty_config_db(monkeypatch):
+    """Start with a coherent snapshot for commands that load CONFIG_DB into YANG."""
+    from utilities_common.db import Db
+
+    empty = os.path.join(test_path, 'generic_config_updater', 'files', 'empty_config_db')
+    monkeypatch.setitem(dbconnector.dedicated_dbs, 'CONFIG_DB', empty)
+    return Db()
+
+
+@pytest.fixture
+def no_yang_references():
+    """Isolate CLI tests using partial, non-loadable CONFIG_DB fixtures from GCU's full-tree lookup."""
+    with mock.patch("config.removal.PathAddressing.find_ref_paths", return_value=[]):
+        yield
+
+
 def set_mock_apis():
     import config.main as config
     cwd = os.path.dirname(os.path.realpath(__file__))
@@ -719,13 +737,8 @@ def setup_fib_commands():
 @pytest.fixture(scope='function')
 def mock_restart_dhcp_relay_service():
     print("We are mocking restart dhcp_relay")
-    origin_funcs = []
-    origin_funcs.append(config.vlan.dhcp_relay_util.restart_dhcp_relay_service)
-    config.vlan.dhcp_relay_util.restart_dhcp_relay_service = mock.MagicMock(return_value=0)
-
-    yield
-
-    config.vlan.dhcp_relay_util.restart_dhcp_relay_service = origin_funcs[0]
+    with mock.patch("utilities_common.dhcp_relay_util.restart_dhcp_relay_service", return_value=0):
+        yield
 
 
 @pytest.fixture(scope='class')
