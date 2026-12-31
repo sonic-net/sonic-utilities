@@ -1,6 +1,7 @@
 #!/bin/bash
 DEVPATH="/usr/share/sonic/device"
 REBOOT_CAUSE_FILE="/host/reboot-cause/reboot-cause.txt"
+SET_EPOCH_SCRIPT="/usr/local/sbin/set-epoch.sh"
 REBOOT_TIME=$(date)
 REBOOT_METHOD="/sbin/kexec -e"
 LOG_SSD_HEALTH="/usr/local/bin/log_ssd_health"
@@ -239,6 +240,19 @@ if [[ CHECK_SECURE_UPGRADE_ENABLED -ne 0 ]]; then
     load_kernel
 else
     load_kernel_secure
+fi
+
+# Persist clock epoch before sync/kexec so kexec paths that bypass systemd
+# shutdown.target still advance /host/clock-epoch. Require the hardened helper
+# capability marker so older images with the legacy helper cannot move
+# /host/clock-epoch backward. Bound execution with SIGKILL so a stalled helper
+# cannot hang reboot even if SIGTERM is ignored.
+if [[ -x "${SET_EPOCH_SCRIPT}" ]] && grep -q '^# sonic-set-epoch-capabilities:.*monotonic-flush' "${SET_EPOCH_SCRIPT}" 2>/dev/null; then
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -s KILL 15 "${SET_EPOCH_SCRIPT}" || { debug "WARNING: Failed to persist clock epoch: rc=$?" || true; }
+    else
+        "${SET_EPOCH_SCRIPT}" || { debug "WARNING: Failed to persist clock epoch: rc=$?" || true; }
+    fi
 fi
 
 # Update the reboot cause file to reflect that user issued 'reboot' command
