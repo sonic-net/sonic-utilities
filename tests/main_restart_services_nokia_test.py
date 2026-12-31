@@ -7,6 +7,8 @@ import subprocess
 from unittest import mock
 from unittest.mock import patch, mock_open
 
+import pytest
+
 from config.main import (
     get_device_name,
     get_mgmt_interface,
@@ -80,20 +82,56 @@ class TestResetMgmtInterfaceIfUsbNotRunning(object):
         reset_mgmt_interface_if_usb_not_running()
         _sub.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "link_down_fails, ifup_statuses, expected_warning",
+        [
+            (False, [0], None),
+            (False, [89, 89, 0], None),
+            (False, [89, 89, 89], "Failed to restore USB mgmt interface"),
+            (False, [1], "Failed to restore USB mgmt interface"),
+            (True, [0], "Failed to set USB mgmt interface"),
+        ],
+        ids=["success", "lock-clears", "lock-persists", "ifup-error", "link-down-error"],
+    )
+    @patch("config.main.time.sleep")
+    @patch("config.main.log.log_warning")
     @patch("config.main.subprocess.run")
     @patch("config.main.click.echo")
     @patch("builtins.open", side_effect=_open_mock_operstate("down\n"))
     @patch("config.main.os.path.realpath", return_value="/sys/bus/usb/devices/usb1")
     @patch("config.main.get_mgmt_interface", return_value="eth0")
-    def test_runs_ip_link_when_usb_and_not_up(self, _gm, _rp, _op, _echo, sub):
+    def test_resets_usb_interface(
+        self, _gm, _rp, _op, _echo, sub, log_warning, sleep,
+        link_down_fails, ifup_statuses, expected_warning,
+    ):
+        down_cmd = ["ip", "link", "set", "eth0", "down"]
+        ifup_cmd = ["ifup", "eth0"]
+        ifup_results = [subprocess.CalledProcessError(status, ifup_cmd) if status else None for status in ifup_statuses]
+        sub.side_effect = [
+            None,
+            subprocess.CalledProcessError(1, down_cmd) if link_down_fails else None,
+            *ifup_results,
+        ]
+        steps = mock.Mock()
+        steps.attach_mock(sub, "run")
+        steps.attach_mock(sleep, "sleep")
+
         reset_mgmt_interface_if_usb_not_running()
-        sub.assert_any_call(["ip", "link", "set", "eth0", "down"], check=True)
-        sub.assert_any_call(["ip", "link", "set", "eth0", "up"], check=True)
+
+        assert steps.mock_calls == [
+            mock.call.run(["ifdown", "--force", "eth0"], check=True),
+            mock.call.run(down_cmd, check=True),
+        ] + [mock.call.sleep(1.0), mock.call.run(ifup_cmd, check=True)] * len(ifup_statuses)
+        if expected_warning:
+            log_warning.assert_called_once()
+            assert expected_warning in log_warning.call_args.args[0]
+        else:
+            log_warning.assert_not_called()
 
     @patch("config.main.log.log_warning")
     @patch(
         "config.main.subprocess.run",
-        side_effect=subprocess.CalledProcessError(1, ["ip"]),
+        side_effect=subprocess.CalledProcessError(1, ["ifdown", "--force", "eth0"]),
     )
     @patch("config.main.click.echo")
     @patch("builtins.open", side_effect=_open_mock_operstate("down\n"))
@@ -103,6 +141,7 @@ class TestResetMgmtInterfaceIfUsbNotRunning(object):
         self, _gm, _rp, _op, _echo, _sub, log_warning
     ):
         reset_mgmt_interface_if_usb_not_running()
+        _sub.assert_called_once_with(["ifdown", "--force", "eth0"], check=True)
         log_warning.assert_called_once()
         assert "eth0" in str(log_warning.call_args)
 

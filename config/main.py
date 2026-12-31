@@ -1308,11 +1308,33 @@ def reset_mgmt_interface_if_usb_not_running():
 
     click.echo("Reset USB-based mgmt interface for re-negotiation")
     try:
-        subprocess.run(["ip", "link", "set", iface, "down"], check=True)
-        time.sleep(1.0)
-        subprocess.run(["ip", "link", "set", iface, "up"], check=True)
+        subprocess.run(["ifdown", "--force", iface], check=True)
     except (subprocess.CalledProcessError, OSError) as err:
         log.log_warning("USB mgmt interface reset failed for {}: {}".format(iface, err))
+        return
+
+    # Older ifupdown2 versions may detach a VRF member without lowering the link.
+    try:
+        subprocess.run(["ip", "link", "set", iface, "down"], check=True)
+    except (subprocess.CalledProcessError, OSError) as err:
+        # ifdown already removed the interface configuration, so still run ifup.
+        log.log_warning(f"Failed to set USB mgmt interface {iface} down: {err}")
+
+    time.sleep(1.0)
+    ifupdown_already_running = 89
+    max_ifup_attempts = 3
+    for attempt in range(max_ifup_attempts):
+        try:
+            subprocess.run(["ifup", iface], check=True)
+            return
+        except (subprocess.CalledProcessError, OSError) as err:
+            if (isinstance(err, subprocess.CalledProcessError)
+                    and err.returncode == ifupdown_already_running
+                    and attempt < max_ifup_attempts - 1):
+                time.sleep(1.0)
+                continue
+            log.log_warning(f"Failed to restore USB mgmt interface {iface}: {err}")
+            return
 
 
 def _restart_services():
