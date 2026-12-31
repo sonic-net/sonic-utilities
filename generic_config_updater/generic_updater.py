@@ -325,10 +325,13 @@ class MultiASICConfigReplacer(ConfigReplacer):
                  patch_applier=None,
                  config_wrapper=None,
                  patch_wrapper=None,
-                 scope=multi_asic.DEFAULT_NAMESPACE):
+                 scope=multi_asic.DEFAULT_NAMESPACE,
+                 scope_replacer_factory=None):
         self.logger = genericUpdaterLogging.get_logger(title="MultiASICConfigReplacer",
                                                        print_all_to_console=True)
         self.scopelist = [HOST_NAMESPACE, *multi_asic.get_namespace_list()]
+        self.scope_replacer_factory = \
+            scope_replacer_factory if scope_replacer_factory is not None else ConfigReplacer
         super().__init__(patch_applier, config_wrapper, patch_wrapper, scope)
 
     def replace(self, target_config, trace_io: Optional[IO] = None):
@@ -341,19 +344,22 @@ class MultiASICConfigReplacer(ConfigReplacer):
             scope_config = target_config.pop(scope)
             if scope.lower() == HOST_NAMESPACE:
                 scope = multi_asic.DEFAULT_NAMESPACE
-            ConfigReplacer(scope=scope).replace(scope_config, trace_io=trace_io)
+            self.scope_replacer_factory(scope=scope).replace(scope_config, trace_io=trace_io)
 
 
 class MultiASICConfigRollbacker(FileSystemConfigRollbacker):
     def __init__(self,
                  checkpoints_dir=CHECKPOINTS_DIR,
                  config_replacer=None,
-                 config_wrapper=None):
+                 config_wrapper=None,
+                 scope_replacer_factory=None):
         self.logger = genericUpdaterLogging.get_logger(title="MultiASICConfigRollbacker",
                                                        print_all_to_console=True)
         self.scopelist = [HOST_NAMESPACE, *multi_asic.get_namespace_list()]
         self.checkpoints_dir = checkpoints_dir
         self.util = Util(checkpoints_dir=checkpoints_dir)
+        self.scope_replacer_factory = \
+            scope_replacer_factory if scope_replacer_factory is not None else ConfigReplacer
         super().__init__(config_wrapper=config_wrapper, config_replacer=config_replacer)
 
     def rollback(self, checkpoint_name):
@@ -371,7 +377,7 @@ class MultiASICConfigRollbacker(FileSystemConfigRollbacker):
             config = target_config.pop(scope)
             if scope.lower() == HOST_NAMESPACE:
                 scope = multi_asic.DEFAULT_NAMESPACE
-            ConfigReplacer(scope=scope).replace(config)
+            self.scope_replacer_factory(scope=scope).replace(config)
 
         self.logger.log_notice("Config rollbacking completed.")
 
@@ -587,8 +593,10 @@ class GenericUpdateFactory:
                                      changeapplier=change_applier,
                                      scope=self.scope)
         if multi_asic.is_multi_asic():
+            scope_replacer_factory = self.get_scope_replacer_factory(dry_run, ignore_non_yang_tables, ignore_paths)
             config_replacer = MultiASICConfigReplacer(patch_applier=patch_applier,
-                                                      config_wrapper=config_wrapper)
+                                                      config_wrapper=config_wrapper,
+                                                      scope_replacer_factory=scope_replacer_factory)
         else:
             config_replacer = ConfigReplacer(patch_applier=patch_applier,
                                              config_wrapper=config_wrapper,
@@ -621,10 +629,13 @@ class GenericUpdateFactory:
                                      changeapplier=change_applier,
                                      scope=self.scope)
         if multi_asic.is_multi_asic():
+            scope_replacer_factory = self.get_scope_replacer_factory(dry_run, ignore_non_yang_tables, ignore_paths)
             config_replacer = MultiASICConfigReplacer(config_wrapper=config_wrapper,
-                                                      patch_applier=patch_applier)
+                                                      patch_applier=patch_applier,
+                                                      scope_replacer_factory=scope_replacer_factory)
             config_rollbacker = MultiASICConfigRollbacker(config_wrapper=config_wrapper,
-                                                          config_replacer=config_replacer)
+                                                          config_replacer=config_replacer,
+                                                          scope_replacer_factory=scope_replacer_factory)
         else:
             config_replacer = ConfigReplacer(config_wrapper=config_wrapper,
                                              patch_applier=patch_applier,
@@ -667,6 +678,26 @@ class GenericUpdateFactory:
         config_splitter = ConfigSplitter(config_wrapper, inner_config_splitters)
 
         return NonStrictPatchSorter(config_wrapper, patch_wrapper, config_splitter)
+
+    def get_scope_replacer_factory(self, dry_run, ignore_non_yang_tables, ignore_paths):
+        # Multi-ASIC replace and rollback build one ConfigReplacer per scope; give each one the same options
+        def create_scope_replacer(scope):
+            scope_factory = GenericUpdateFactory(scope=scope)
+            config_wrapper = scope_factory.get_config_wrapper(dry_run)
+            change_applier = scope_factory.get_change_applier(dry_run, config_wrapper)
+            patch_wrapper = PatchWrapper(config_wrapper, scope=scope)
+            patch_sorter = scope_factory.get_patch_sorter(ignore_non_yang_tables, ignore_paths,
+                                                          config_wrapper, patch_wrapper)
+            patch_applier = PatchApplier(config_wrapper=config_wrapper,
+                                         patchsorter=patch_sorter,
+                                         patch_wrapper=patch_wrapper,
+                                         changeapplier=change_applier,
+                                         scope=scope)
+            return ConfigReplacer(patch_applier=patch_applier,
+                                  config_wrapper=config_wrapper,
+                                  scope=scope)
+
+        return create_scope_replacer
 
 
 class GenericUpdater:
