@@ -10874,6 +10874,10 @@ def add_mac(db, mac_address):
         click.get_current_context().fail(
             f'static-anycast-gateway MAC address {mac_address} is multicast, only allow unicast.')
 
+    if gateway_mac.value == 0:
+        click.get_current_context().fail(
+            f'static-anycast-gateway MAC address {mac_address} is all zeros, not allowed.')
+
     if not db.cfgdb.get_entry('SAG', 'GLOBAL'):
         db.cfgdb.set_entry('SAG', 'GLOBAL', {'gateway_mac': mac_address})
     else:

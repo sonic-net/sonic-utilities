@@ -13104,7 +13104,9 @@ This section explains all the commands that are supported in SONiC to configure 
 
 **config static-anycast-gateway mac_address add <mac_address>**
 
-This command enables use to add a static-anycast-gateway MAC address
+This command enables use to add a static-anycast-gateway MAC address.
+
+The MAC address must be a unicast address and must not be all zeros (00:00:00:00:00:00).
 - Usage:
   ```
   config static-anycast-gateway mac_address add <mac_address>

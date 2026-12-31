@@ -86,6 +86,21 @@ class TestSag(object):
         )
         assert {"gateway_mac": "00:22:33:44:55:66"} == db.cfgdb.get_entry("SAG", "GLOBAL")
 
+    def test_config_del_add_zero_sag_mac_address(self):
+        runner = CliRunner()
+        db = Db()
+        disable_vlan_static_anycast(db)
+
+        result = runner.invoke(config.config.commands["static-anycast-gateway"].commands["mac_address"].commands["del"],
+                               obj=db)
+        assert result.exit_code == 0, f"sag delete mac failed: {result.output}"
+
+        result = runner.invoke(config.config.commands["static-anycast-gateway"].commands["mac_address"].commands["add"],
+                               ["00:00:00:00:00:00"], obj=db)
+        assert result.exit_code != 0, f"Expected failure for an all-zero SAG MAC: {result.output}"
+        assert "is all zeros" in result.output
+        assert not db.cfgdb.get_entry("SAG", "GLOBAL")
+
     def test_config_del_sag_mac_preserves_other_global_fields(self):
         runner = CliRunner()
         db = Db()
