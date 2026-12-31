@@ -522,6 +522,11 @@ fi
 
 if [ -x ${DEVPATH}/${PLATFORM}/${PLAT_REBOOT} ]; then
     VERBOSE=yes debug "Rebooting with platform ${PLATFORM} specific tool ..."
+    # The platform tool may power-cycle the device right away, while the file
+    # systems are still mounted read-write. Flush what was written since the
+    # sync above, otherwise the tail of the logs can be lost or read back as
+    # NUL bytes after the reboot.
+    sync
     ${DEVPATH}/${PLATFORM}/${PLAT_REBOOT} $@
 
     # There are a couple reasons execution reaches here:
