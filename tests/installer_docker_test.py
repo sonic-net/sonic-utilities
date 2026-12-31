@@ -35,6 +35,22 @@ def test_get_container_image_id_all(mock_popen):
     sonic_installer.get_container_image_id_all(image_name)
     mock_popen.assert_called_with(expected_call, stdout=subprocess.PIPE, text=True)
 
+def _docker26_inspect(cmd, **kwargs):
+    """Emulate 'docker inspect --format' on Docker 26+, which no longer has ContainerConfig."""
+    mock_proc = MagicMock()
+    if '.ContainerConfig.' in cmd[3]:
+        mock_proc.communicate.return_value = ("", 'template: :1:17: executing "" at <.ContainerConfig.Labels.Tag>: '
+                                                  'map has no entry for key "ContainerConfig"')
+        mock_proc.returncode = 1
+    else:
+        mock_proc.communicate.return_value = ("20260510.29\n", "")
+        mock_proc.returncode = 0
+    return mock_proc
+
+@patch("sonic_installer.main.subprocess.Popen", side_effect=_docker26_inspect)
+def test_get_docker_tag_name_docker26(mock_popen):
+    assert sonic_installer.get_docker_tag_name('docker-fpm-frr:latest') == '20260510.29'
+
 @patch('sonic_installer.main.get_container_image_name', MagicMock(return_value='docker-fpm-frr'))
 @patch('sonic_installer.main.get_container_image_id_all', MagicMock(return_value=['1', '2']))
 @patch('sonic_installer.main.get_container_image_id', MagicMock(return_value=['1']))
