@@ -119,6 +119,13 @@ PortChannel0004      883  608.99 KB/s    0.00/s         0        0  883.00 B/s  
        Vlan1000        0     0.00 B/s    0.00/s         0        0    0.00 B/s    0.00/s         0
 """
 
+intfstat_tag_no_snapshot_output = """\
+
+File '{}' does not exist
+Did you run 'intfstat -c -t nosuchtag' to record the counters via tag nosuchtag?
+
+"""
+
 class TestIntfstat(object):
     @classmethod
     def setup_class(cls):
@@ -192,6 +199,19 @@ class TestIntfstat(object):
         show.run_command(["intfstat", "-D"])
         assert 'Last cached time was' in result.output.split('\n')[0]
         assert show_interfaces_counters_rif_clear in result.output
+
+    def test_tag_without_snapshot_ignores_untagged_snapshot(self):
+        runner = CliRunner()
+        result = runner.invoke(clear.cli.commands["rifcounters"], [])
+        print(result.stdout)
+        assert result.exit_code == 0
+        output = show.run_command(["intfstat", "-t", "nosuchtag"], return_cmd=True)
+        print(output)
+        # remove the counters snapshot
+        show.run_command(["intfstat", "-D"])
+        cnstat_fqn_file = os.path.join(os.environ.get("SONIC_CLI_CACHE_DIR", "/tmp/cache/"), "intfstat",
+                                       "{}-nosuchtag".format(os.getuid()), "intfstat")
+        assert output == intfstat_tag_no_snapshot_output.format(cnstat_fqn_file)
 
     def test_alias_mode(self):
         os.environ["SONIC_CLI_IFACE_MODE"] = "alias"

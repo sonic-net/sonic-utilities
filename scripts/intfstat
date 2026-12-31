@@ -332,13 +332,9 @@ def main():
             sys.exit(0)
 
     if wait_time_in_seconds == 0:
-        if os.path.isfile(cnstat_fqn_file) or (os.path.isfile(cnstat_fqn_general_file)):
+        if os.path.isfile(cnstat_fqn_file):
             try:
-                cnstat_cached_dict = {}
-                if os.path.isfile(cnstat_fqn_file):
-                    cnstat_cached_dict = json.load(open(cnstat_fqn_file, 'r'))
-                else:
-                    cnstat_cached_dict = json.load(open(cnstat_fqn_general_file, 'r'))
+                cnstat_cached_dict = json.load(open(cnstat_fqn_file, 'r'))
 
                 print("Last cached time was " + str(cnstat_cached_dict.get('time')))
                 if interface_name:
