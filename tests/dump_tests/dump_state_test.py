@@ -340,6 +340,31 @@ class TestDumpStateMultiAsic(object):
         ddiff = compare_json_output(expected, result.output)
         assert not ddiff, ddiff
 
+    def test_route_all_namespace_asic0(self, match_engine_masic):
+        runner = CliRunner()
+        result = runner.invoke(dump.state, ["route", "all", "--db", "APPL_DB", "--key-map", "--namespace", "asic0"],
+                               obj=match_engine_masic)
+        expected = {"192.168.0.0/21": {"APPL_DB": {"keys": ["ROUTE_TABLE:192.168.0.0/21"], "tables_not_found": []}},
+                    "fc00:1::/64": {"APPL_DB": {"keys": ["ROUTE_TABLE:fc00:1::/64"], "tables_not_found": []}}}
+        assert result.exit_code == 0, "exit code: {}, Exception: {}, Output: {}".format(
+            result.exit_code, result.exception, result.output)
+        ddiff = compare_json_output(expected, result.output)
+        assert not ddiff, ddiff
+
+    @mock.patch("dump.plugins.copp.Copp.CONFIG_FILE",
+                os.path.join(os.path.dirname(__file__), "../dump_input/copp_cfg.json"))
+    def test_copp_namespace_asic0(self, match_engine_masic):
+        runner = CliRunner()
+        result = runner.invoke(dump.state, ["copp", "bgp", "--db", "APPL_DB", "--db", "STATE_DB", "--key-map",
+                                            "--namespace", "asic0"], obj=match_engine_masic)
+        expected = {"bgp": {"APPL_DB": {"keys": ["COPP_TABLE:queue4_group1"], "tables_not_found": []},
+                            "STATE_DB": {"keys": ["COPP_TRAP_TABLE|bgp", "COPP_GROUP_TABLE|queue4_group1"],
+                                         "tables_not_found": []}}}
+        assert result.exit_code == 0, "exit code: {}, Exception: {}, Output: {}".format(
+            result.exit_code, result.exception, result.output)
+        ddiff = compare_json_output(expected, result.output)
+        assert not ddiff, ddiff
+
     def test_invalid_namespace(self, match_engine_masic):
         runner = CliRunner()
         result = runner.invoke(dump.state, ["port", "Ethernet0", "--namespace", "asic3"], obj=match_engine_masic)

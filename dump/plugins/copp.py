@@ -106,17 +106,17 @@ class Copp(Executor):
         return self.ret_temp
 
     def handle_state_db(self):
-        req = MatchRequest(db="STATE_DB", table="COPP_TRAP_TABLE", key_pattern=self.copp_trap_cfg_key)
+        req = MatchRequest(db="STATE_DB", table="COPP_TRAP_TABLE", key_pattern=self.copp_trap_cfg_key, ns=self.ns)
         ret = self.match_engine.fetch(req)
         self.add_to_ret_template(req.table, req.db, ret["keys"], ret["error"])
 
-        req = MatchRequest(db="STATE_DB", table="COPP_GROUP_TABLE", key_pattern=self.trap_group)
+        req = MatchRequest(db="STATE_DB", table="COPP_GROUP_TABLE", key_pattern=self.trap_group, ns=self.ns)
         ret = self.match_engine.fetch(req)
         self.add_to_ret_template(req.table, req.db, ret["keys"], ret["error"])
 
     def handle_appl_db(self):
         req = MatchRequest(db="APPL_DB", table=APP_COPP_TABLE_NAME, key_pattern="*", field="trap_ids",
-                           value=self.trap_id, match_entire_list=False, return_fields=["trap_group"])
+                           value=self.trap_id, match_entire_list=False, ns=self.ns, return_fields=["trap_group"])
         ret = self.match_engine.fetch(req)
         tg = ""
         if not ret["error"] and len(ret["keys"]) > 0:
@@ -167,7 +167,8 @@ class Copp(Executor):
         ret = self.match_engine.fetch(req)
         if not ret["error"] and len(ret["keys"]) > 0:
             if len(ret["keys"]) > 1:
-                err_str = "ERROR: Multiple {} Keys found for the trap_sai_type {} in the ASIC_DB, keys found: {}".format(ASIC_TRAP_OBJ, trap_sai_obj, str(ret["keys"]))
+                err_str = "ERROR: Multiple {} Keys found for the trap_sai_type {} in the ASIC_DB, keys found: {}"
+                err_str = err_str.format(ASIC_TRAP_OBJ, sai_trap_id, str(ret["keys"]))
                 handle_multiple_keys_matched_error(err_str, ret["keys"][0])
             trap_asic_key = ret["keys"][0]
             self.ret_temp["ASIC_DB"]["keys"].append(trap_asic_key)
