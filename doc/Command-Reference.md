@@ -8834,6 +8834,13 @@ Go Back To [Beginning of the document](#) or [Beginning of this section](#ipv6-l
 
 This command displays the kubernetes server configuration, if any, else would report as not configured.
 
+When a `config kubernetes server` command creates or completes a server entry, a missing `insecure` field defaults to `False`.
+HTTPS server certificate verification is enabled during cluster CA bootstrap unless `insecure` is explicitly set to `True`.
+The server certificate must be trusted by the device's configured trust store and match the configured server identity.
+The `config kubernetes server insecure on|off` command remains available to explicitly select this behavior.
+Enabling insecure mode disables server certificate verification and should only be used with an independently authenticated bootstrap process.
+Existing explicit values are preserved; upgrading does not automatically change previously stored `insecure=True` entries.
+
 - Usage:
   ```
   show kubernetes server config
@@ -8844,7 +8851,7 @@ This command displays the kubernetes server configuration, if any, else would re
   admin@sonic:~$ show kubernetes server config
   ip           port    insecure    disable
   -----------  ------  ----------  ---------
-  10.3.157.24  6443    True        False
+  10.3.157.24  6443    False       False
   ```
 
 **show kubernetes server status**
