@@ -79,6 +79,7 @@ from . import srv6
 from . import switch
 from . import icmp
 from . import copp
+from . import cpo
 from . import orchagent
 from . import bridge_port_protection
 
@@ -322,6 +323,7 @@ def cli(ctx):
 # Add groups from other modules
 cli.add_command(show_acl.acl)
 cli.add_command(chassis_modules.chassis)
+cli.add_command(cpo.cpo)
 cli.add_command(dropcounters.dropcounters)
 cli.add_command(evpn.evpn)
 cli.add_command(fabric.fabric)
