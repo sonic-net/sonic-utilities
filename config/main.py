@@ -1406,15 +1406,18 @@ def _is_system_starting():
     return out.strip() == "starting"
 
 
-def _check_reload_ready(force, no_service_restart):
-    """Exit unless the system is up and swss has settled; reload is about to stop the services."""
+def _check_reload_ready(force, no_service_restart, skip_option='-f'):
+    """Exit unless the system is up and swss has settled; reload is about to stop the services.
+
+    skip_option names the option that skips the check in the hint; load_minigraph has no -f.
+    """
     if force or no_service_restart:
         return
     if _is_system_starting():
-        click.echo("System is not up. Retry later or use -f to avoid system checks")
+        click.echo(f"System is not up. Retry later or use {skip_option} to avoid system checks")
         sys.exit(CONFIG_RELOAD_NOT_READY)
     if not _swss_ready():
-        click.echo("SwSS container is not ready. Retry later or use -f to avoid system checks")
+        click.echo(f"SwSS container is not ready. Retry later or use {skip_option} to avoid system checks")
         sys.exit(CONFIG_RELOAD_NOT_READY)
 
 
@@ -2688,7 +2691,7 @@ def load_minigraph(db, no_service_restart, traffic_shift_away, override_config, 
     # Only a command that had to wait checks again: the command before it can have just started the services that
     # this one stops. Boot runs this command with -n, which skips the check also after a wait
     if waited_for_lock(CONFIG_LOCK):
-        _check_reload_ready(False, no_service_restart)
+        _check_reload_ready(False, no_service_restart, skip_option='-n')
 
     argv_str = ' '.join(['config', *sys.argv[1:]])
     log.log_notice(f"'load_minigraph' executing with command: {argv_str}")

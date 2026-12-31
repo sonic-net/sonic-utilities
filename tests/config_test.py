@@ -1060,7 +1060,7 @@ class TestConfigReload(object):
             result = CliRunner().invoke(config.config.commands["reload"], ["-y"])
 
         assert result.exit_code == config.CONFIG_RELOAD_NOT_READY
-        assert message in result.output
+        assert f"{message}. Retry later or use -f to avoid system checks" in result.output
         assert held == [{}, {config.CONFIG_LOCK: flock.CONFIG_LOCK_EXCLUSIVE}]
         mock_run_command.assert_not_called()
 
@@ -1690,7 +1690,8 @@ class TestLoadMinigraph(object):
             result = self._invoke_load_minigraph(config, ["-y"], flock.CONFIG_LOCK_EXCLUSIVE)
 
         assert result.exit_code == config.CONFIG_RELOAD_NOT_READY
-        assert message in result.output
+        assert f"{message}. Retry later or use -n to avoid system checks" in result.output
+        assert "-f" not in result.output
         mock_run_command.assert_not_called()
 
     @pytest.mark.parametrize("args,holder_mode", [
