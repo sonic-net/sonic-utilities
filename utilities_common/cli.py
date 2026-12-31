@@ -14,6 +14,7 @@ import netaddr
 from natsort import natsorted
 from sonic_py_common import multi_asic
 from utilities_common.db import Db
+from utilities_common.flock import popen_lock_args
 from utilities_common.general import load_db_config
 from utilities_common.redis_transport import cli_uses_unix_socket
 VLAN_SUB_INTERFACE_SEPARATOR = '.'
@@ -634,7 +635,7 @@ def run_command_in_alias_mode(command, shell=False):
         command_str = ' '.join(command)
     else:
         command_str = command
-    process = subprocess.Popen(command, text=True, shell=shell, stdout=subprocess.PIPE)
+    process = subprocess.Popen(command, text=True, shell=shell, stdout=subprocess.PIPE, **popen_lock_args())
 
     while True:
         output = process.stdout.readline()
@@ -777,7 +778,7 @@ def run_command(command, display_cmd=False, ignore_error=False, return_cmd=False
             "show ip|ipv6 route", command_str)):
         return run_command_in_alias_mode(command, shell=shell)
 
-    proc = subprocess.Popen(command, shell=shell, text=True, stdout=subprocess.PIPE)
+    proc = subprocess.Popen(command, shell=shell, text=True, stdout=subprocess.PIPE, **popen_lock_args())
 
     if return_cmd:
         output = proc.communicate()[0]

@@ -3,6 +3,7 @@ import jsonpatch
 import jsonpointer
 import os
 import subprocess
+import threading
 
 from datetime import datetime, timezone
 from enum import Enum
@@ -15,6 +16,7 @@ from .patch_sorter import StrictPatchSorter, NonStrictPatchSorter, ConfigSplitte
 from .change_applier import ChangeApplier, DryRunChangeApplier
 from sonic_py_common import multi_asic
 from utilities_common import port_mirror
+from generic_config_updater.lock_compat import config_lock_context, atomic_write_json
 
 CHECKPOINTS_DIR = "/etc/sonic/checkpoints"
 CHECKPOINT_EXT = ".cp.json"
@@ -77,13 +79,18 @@ def get_config_json():
 
 
 class ConfigLock:
-    def acquire_lock(self):
-        # TODO: Implement ConfigLock
-        pass
+    """Holds the shared config lock (utilities_common.flock) for a write action."""
+    def __init__(self):
+        self._stacks = threading.local()
+
+    def acquire_lock(self, exclusive=True, owner=None):
+        stack = self._stacks.__dict__.setdefault("stack", [])
+        context = config_lock_context(exclusive=exclusive, owner=owner)
+        context.__enter__()
+        stack.append(context)
 
     def release_lock(self):
-        # TODO: Implement ConfigLock
-        pass
+        self._stacks.stack.pop().__exit__(None, None, None)
 
 
 class ConfigFormat(Enum):
@@ -400,8 +407,7 @@ class Util:
         os.makedirs(self.checkpoints_dir, exist_ok=True)
 
     def save_json_file(self, path, json_content):
-        with open(path, "w") as fh:
-            fh.write(json.dumps(json_content))
+        atomic_write_json(json_content, path)
 
     def get_checkpoint_content(self, checkpoint_name):
         path = self.get_checkpoint_full_path(checkpoint_name)
@@ -499,13 +505,16 @@ class ConfigLockDecorator(Decorator):
                  decorated_config_replacer=None,
                  decorated_config_rollbacker=None,
                  config_lock=ConfigLock(),
-                 scope=multi_asic.DEFAULT_NAMESPACE):
+                 scope=multi_asic.DEFAULT_NAMESPACE,
+                 shared=False):
         Decorator.__init__(self,
                            decorated_patch_applier,
                            decorated_config_replacer,
                            decorated_config_rollbacker,
                            scope=scope)
         self.config_lock = config_lock
+        # A dry run only reads CONFIG_DB, so it takes the lock shared
+        self.shared = shared
 
     def apply(self, patch, sort=True, trace_io: Optional[IO] = None,
               rewrite_emptying_tables=False):
@@ -520,10 +529,11 @@ class ConfigLockDecorator(Decorator):
         self.execute_write_action(Decorator.rollback, self, checkpoint_name)
 
     def checkpoint(self, checkpoint_name):
-        self.execute_write_action(Decorator.checkpoint, self, checkpoint_name)
+        # A checkpoint only reads the config, so it can share the lock with other readers
+        self.execute_write_action(Decorator.checkpoint, self, checkpoint_name, exclusive=False)
 
-    def execute_write_action(self, action, *args, **kwargs):
-        self.config_lock.acquire_lock()
+    def execute_write_action(self, action, *args, exclusive=True, **kwargs):
+        self.config_lock.acquire_lock(exclusive=exclusive and not self.shared, owner=action.__name__)
         try:
             action(*args, **kwargs)
         finally:
@@ -563,8 +573,7 @@ class GenericUpdateFactory:
         else:
             raise ValueError(f"config-format '{config_format}' is not supported")
 
-        if not dry_run:
-            patch_applier = ConfigLockDecorator(decorated_patch_applier=patch_applier, scope=self.scope)
+        patch_applier = ConfigLockDecorator(decorated_patch_applier=patch_applier, scope=self.scope, shared=dry_run)
 
         return patch_applier
 
@@ -604,8 +613,8 @@ class GenericUpdateFactory:
         else:
             raise ValueError(f"config-format '{config_format}' is not supported")
 
-        if not dry_run:
-            config_replacer = ConfigLockDecorator(decorated_config_replacer=config_replacer, scope=self.scope)
+        config_replacer = ConfigLockDecorator(decorated_config_replacer=config_replacer, scope=self.scope,
+                                              shared=self.is_read_only(dry_run))
 
         return config_replacer
 
@@ -633,10 +642,14 @@ class GenericUpdateFactory:
                                                            config_replacer=config_replacer,
                                                            scope=self.scope)
 
-        if not dry_run:
-            config_rollbacker = ConfigLockDecorator(decorated_config_rollbacker=config_rollbacker, scope=self.scope)
+        config_rollbacker = ConfigLockDecorator(decorated_config_rollbacker=config_rollbacker, scope=self.scope,
+                                                shared=self.is_read_only(dry_run))
 
         return config_rollbacker
+
+    def is_read_only(self, dry_run):
+        # Multi-ASIC replace and rollback build per-namespace workers that ignore dry_run, so they still write
+        return dry_run and not multi_asic.is_multi_asic()
 
     def init_verbose_logging(self, verbose):
         genericUpdaterLogging.set_verbose(verbose)

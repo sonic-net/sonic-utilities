@@ -47,7 +47,8 @@ from utilities_common.helper import get_port_pbh_binding, get_port_acl_binding, 
 from utilities_common.general import load_db_config, load_module_from_source
 from .validated_config_db_connector import ValidatedConfigDBConnector
 import utilities_common.multi_asic as multi_asic_util
-from utilities_common.flock import try_lock
+from utilities_common.atomic_file import atomic_write_json as _atomic_write_json
+from utilities_common.flock import try_lock, config_lock, config_lock_path, popen_lock_args, waited_for_lock
 from utilities_common import hft as hft_common
 from utilities_common import port_mirror
 from utilities_common.redis_transport import RedisPolicyGroup, redis_all_namespaces, redis_socket_is_protected
@@ -152,13 +153,18 @@ GRE_TYPE_RANGE = click.IntRange(min=0, max=65535)
 UDP_PORT_RANGE = click.IntRange(min=1, max=65535)
 ADHOC_VALIDATION = True
 
+CONFIG_LOCK = config_lock_path()
+CONFIG_RELOAD_NOT_READY = 1
+
+
+def _dry_run_without_namespaces(arguments):
+    # Multi-ASIC replace and rollback build per-namespace workers that ignore --dry-run, so they stay exclusive
+    return bool(arguments['dry_run']) and not multi_asic.is_multi_asic()
+
 if os.environ.get("UTILITIES_UNIT_TESTING", "0") in ("1", "2"):
-    temp_system_reload_lockfile = tempfile.NamedTemporaryFile()
-    SYSTEM_RELOAD_LOCK = temp_system_reload_lockfile.name
     temp_sampling_lockfile = tempfile.NamedTemporaryFile()
     SAMPLING_CONFIG_LOCK = temp_sampling_lockfile.name
 else:
-    SYSTEM_RELOAD_LOCK = "/etc/sonic/reload.lock"
     SAMPLING_CONFIG_LOCK = "/etc/sonic/sampling.lock"
 
 # Load sonic-cfggen from source since /usr/local/bin/sonic-cfggen does not have .py extension.
@@ -1399,6 +1405,22 @@ def _is_system_starting():
     out, _ = clicommon.run_command(['sudo', 'systemctl', 'is-system-running'], return_cmd=True)
     return out.strip() == "starting"
 
+
+def _check_reload_ready(force, no_service_restart, skip_option='-f'):
+    """Exit unless the system is up and swss has settled; reload is about to stop the services.
+
+    skip_option names the option that skips the check in the hint; load_minigraph has no -f.
+    """
+    if force or no_service_restart:
+        return
+    if _is_system_starting():
+        click.echo(f"System is not up. Retry later or use {skip_option} to avoid system checks")
+        sys.exit(CONFIG_RELOAD_NOT_READY)
+    if not _swss_ready():
+        click.echo(f"SwSS container is not ready. Retry later or use {skip_option} to avoid system checks")
+        sys.exit(CONFIG_RELOAD_NOT_READY)
+
+
 def interface_is_in_vlan(vlan_member_table, interface_name):
     """ Check if an interface is in a vlan """
     for _, intf in vlan_member_table:
@@ -1793,6 +1815,19 @@ def validate_gre_type(ctx, _, value):
         raise click.UsageError("{} is not a valid GRE type".format(value))
 
 
+def _dump_config_db(namespace=None):
+    """Return the sorted CONFIG_DB content of the host (namespace None) or of an ASIC namespace."""
+    command = [SONIC_CFGGEN_PATH]
+    if namespace is not None:
+        command += ['-n', namespace]
+    command += ['-d', '--redis-unix-socket', '--print-data']
+    click.echo(click.style("Running command: ", fg='cyan') + click.style(' '.join(command), fg='green'))
+    proc = subprocess.run(command, stdout=subprocess.PIPE, text=True)
+    if proc.returncode != 0:
+        sys.exit(proc.returncode)
+    return sort_dict(json.loads(proc.stdout))
+
+
 def multiasic_save_to_singlefile(db, filename):
     """A function to save all asic's config to single file
     """
@@ -1805,11 +1840,7 @@ def multiasic_save_to_singlefile(db, filename):
         asic_name = "localhost" if ns == DEFAULT_NAMESPACE else ns
         all_current_config[asic_name] = sort_dict(current_config)
     click.echo("Integrate each ASIC's config into a single JSON file {}.".format(filename))
-    with open(filename, 'w') as file:
-        json.dump(all_current_config, file, indent=4)
-        file.flush()
-        os.fsync(file.fileno())
-
+    _atomic_write_json(all_current_config, filename)
 
 
 
@@ -2041,6 +2072,7 @@ config.add_command(switchport.switchport)
                 expose_value=False, prompt='Existing files will be overwritten, continue?')
 @click.argument('filename', required=False)
 @clicommon.pass_db
+@config_lock(CONFIG_LOCK, exclusive=False)
 def save(db, filename):
     """Export current config DB to a file on disk.\n
        <filename> : Names of configuration file(s) to save, separated by comma with no spaces in between
@@ -2084,19 +2116,9 @@ def save(db, filename):
             else:
                 file = "/etc/sonic/config_db{}.json".format(inst)
 
-        if namespace is None:
-            command = "{} -d --redis-unix-socket --print-data > {}".format(SONIC_CFGGEN_PATH, file)
-        else:
-            command = "{} -n {} -d --redis-unix-socket --print-data > {}".format(SONIC_CFGGEN_PATH, namespace, file)
-
         log.log_info("'save' executing...")
-        clicommon.run_command(command, display_cmd=True, shell=True)
-
-        config_db = sort_dict(read_json_file(file))
-        with open(file, 'w') as config_db_file:
-            json.dump(config_db, config_db_file, indent=4)
-            config_db_file.flush()
-            os.fsync(config_db_file.fileno())
+        config_db = _dump_config_db(namespace)
+        _atomic_write_json(config_db, file)
 
 @config.command()
 @click.option('-y', '--yes', is_flag=True)
@@ -2110,9 +2132,15 @@ def load(filename, yes):
     else:
         message = 'Load config from the file(s) {} ?'.format(filename)
 
+    # Confirm first so that waiting for an answer does not hold the config lock
     if not yes:
         click.confirm(message, abort=True)
 
+    _load(filename)
+
+
+@config_lock(CONFIG_LOCK, exclusive=True, name='load')
+def _load(filename):
     num_asic = multi_asic.get_num_asics()
     cfg_files = []
 
@@ -2184,6 +2212,7 @@ def print_dry_run_message(dry_run):
 )
 
 @click.pass_context
+@config_lock(CONFIG_LOCK, exclusive=True, shared_if='dry_run')
 def apply_patch(
     ctx,
     patch_file_path,
@@ -2246,6 +2275,7 @@ def apply_patch(
     hidden=True,
 )
 @click.pass_context
+@config_lock(CONFIG_LOCK, exclusive=True, shared_if=_dry_run_without_namespaces)
 def replace(ctx, target_file_path, format, dry_run, ignore_non_yang_tables, ignore_path, verbose, path_trace):
     """Replace the whole config with the specified config. The config is replaced with minimum disruption e.g.
        if ACL config is different between current and target config only ACL config is updated, and other config/services
@@ -2292,6 +2322,7 @@ def replace(ctx, target_file_path, format, dry_run, ignore_non_yang_tables, igno
 @click.option('-i', '--ignore-path', multiple=True, help='ignore validation for config specified by given path which is a JsonPointer', hidden=True)
 @click.option('-v', '--verbose', is_flag=True, default=False, help='print additional details of what the operation is doing')
 @click.pass_context
+@config_lock(CONFIG_LOCK, exclusive=True, shared_if=_dry_run_without_namespaces)
 def rollback(ctx, checkpoint_name, dry_run, ignore_non_yang_tables, ignore_path, verbose):
     """Rollback the whole config to the specified checkpoint. The config is rolled back with minimum disruption e.g.
        if ACL config is different between current and checkpoint config only ACL config is updated, and other config/services
@@ -2312,6 +2343,7 @@ def rollback(ctx, checkpoint_name, dry_run, ignore_non_yang_tables, ignore_path,
 @click.argument('checkpoint-name', type=str, required=True)
 @click.option('-v', '--verbose', is_flag=True, default=False, help='print additional details of what the operation is doing')
 @click.pass_context
+@config_lock(CONFIG_LOCK, exclusive=False)
 def checkpoint(ctx, checkpoint_name, verbose):
     """Take a checkpoint of the whole current config with the specified checkpoint name.
 
@@ -2361,31 +2393,32 @@ def list_checkpoints(ctx, time, verbose):
 @click.option('-n', '--no_service_restart', default=False, is_flag=True, help='Do not restart docker services')
 @click.option('-f', '--force', default=False, is_flag=True, help='Force config reload without system checks')
 @click.option('-t', '--file_format', default='config_db',type=click.Choice(['config_yang', 'config_db']),show_default=True,help='specify the file format')
-@click.option('-b', '--bypass-lock', default=False, is_flag=True, help='Do reload without acquiring lock')
+@click.option('-b', '--bypass-lock', default=False, is_flag=True, help='Do reload without the config lock')
 @click.argument('filename', required=False)
 @clicommon.pass_db
-@try_lock(SYSTEM_RELOAD_LOCK, timeout=0)
 def reload(db, filename, yes, load_sysinfo, no_service_restart, force, file_format, bypass_lock):
     """Clear current configuration and import a previous saved config DB dump file.
        <filename> : Names of configuration file(s) to load, separated by comma with no spaces in between
     """
-    CONFIG_RELOAD_NOT_READY = 1
-    if not force and not no_service_restart:
-        if _is_system_starting():
-            click.echo("System is not up. Retry later or use -f to avoid system checks")
-            sys.exit(CONFIG_RELOAD_NOT_READY)
-
-        if not _swss_ready():
-            click.echo("SwSS container is not ready. Retry later or use -f to avoid system checks")
-            sys.exit(CONFIG_RELOAD_NOT_READY)
+    # Checked before the prompt to fail fast, and again under the lock in _reload
+    _check_reload_ready(force, no_service_restart)
 
     if filename is None:
         message = 'Clear current config and reload config in {} format from the default config file(s) ?'.format(file_format)
     else:
         message = 'Clear current config and reload config in {} from the file(s) {} ?'.format(file_format, filename)
 
+    # Confirm first so that waiting for an answer does not hold the config lock
     if not yes:
         click.confirm(message, abort=True)
+
+    _reload(filename, load_sysinfo, no_service_restart, force, file_format, bypass_lock)
+
+
+@config_lock(CONFIG_LOCK, exclusive=True, name='reload')
+def _reload(filename, load_sysinfo, no_service_restart, force, file_format, bypass_lock):
+    # A reload that waited for the lock must not stop the services the one before it just started
+    _check_reload_ready(force, no_service_restart)
 
     argv_str = ' '.join(['config', *sys.argv[1:]])
     log.log_notice(f"'reload' executing with command: {argv_str}")
@@ -2650,11 +2683,16 @@ def load_mgmt_config(filename):
 @click.option('-t', '--traffic_shift_away', default=False, is_flag=True, help='Keep device in maintenance with TSA')
 @click.option('-o', '--override_config', default=False, is_flag=True, help='Enable config override. Proceed with default path.')
 @click.option('-p', '--golden_config_path', help='Provide golden config path to override. Use with --override_config')
-@click.option('-b', '--bypass-lock', default=False, is_flag=True, help='Do load minigraph without acquiring lock')
+@click.option('-b', '--bypass-lock', default=False, is_flag=True, help='Do load minigraph without the config lock')
 @clicommon.pass_db
-@try_lock(SYSTEM_RELOAD_LOCK, timeout=0)
+@config_lock(CONFIG_LOCK, exclusive=True)
 def load_minigraph(db, no_service_restart, traffic_shift_away, override_config, golden_config_path, bypass_lock):
     """Reconfigure based on minigraph."""
+    # Only a command that had to wait checks again: the command before it can have just started the services that
+    # this one stops. Boot runs this command with -n, which skips the check also after a wait
+    if waited_for_lock(CONFIG_LOCK):
+        _check_reload_ready(False, no_service_restart, skip_option='-n')
+
     argv_str = ' '.join(['config', *sys.argv[1:]])
     log.log_notice(f"'load_minigraph' executing with command: {argv_str}")
 
@@ -2771,7 +2809,8 @@ def load_minigraph(db, no_service_restart, traffic_shift_away, override_config, 
     platform_mg_plugin = platform_path + '/plugins/platform_mg_post_check'
     if os.path.isfile(platform_mg_plugin):
         click.echo("Running Platform plugin ............!")
-        proc = subprocess.Popen([platform_mg_plugin], text=True, stdout=subprocess.PIPE)
+        # The plugin can run config commands; they share the lock this command holds
+        proc = subprocess.Popen([platform_mg_plugin], text=True, stdout=subprocess.PIPE, **popen_lock_args())
         proc.communicate()
         if proc.returncode != 0:
             click.echo("Platform plugin failed! retruncode {}".format(proc.returncode))
@@ -2897,6 +2936,7 @@ def generate_sysinfo(cur_config, config_input, ns=None):
     help='test out the command without affecting config state'
 )
 @clicommon.pass_db
+@config_lock(CONFIG_LOCK, exclusive=True, shared_if='dry_run', name='override-config-table')
 def override_config_table(db, input_config_db, dry_run):
     """Override current configDB with input config."""
 
@@ -3611,8 +3651,13 @@ def validate_mirror_sample_source_overlap(ctx, database, port, directions, pendi
                      'Remove the existing binding first.')
 
 
+@config_lock(CONFIG_LOCK, exclusive=True, name='mirror_session sample')
 def apply_mirror_sample_bindings(ctx, database, namespace, entries, update=False):
-    """Submit all requested bindings in this namespace as one validated patch."""
+    """Submit all requested bindings in this namespace as one validated patch.
+
+    The lock covers reading the current table, building the patch and applying it. The sample commands
+    already hold it across their own validation, so they are not invalidated before the write.
+    """
     try:
         if device_info.is_yang_config_validation_enabled(database):
             current = database.get_table(port_mirror.SAMPLE_TABLE)
@@ -3656,6 +3701,8 @@ def sample():
     """Configure per-port sampled mirror bindings."""
 
 
+# The sample commands take the config lock before sampling.lock. sampling.lock fails at once when it is taken, so a
+# command that held it while it waited for the config lock would make every other sampling command fail.
 @sample.command('add')
 @click.argument('session_name', metavar='<session_name>')
 @click.argument('port', metavar='<source_ports>')
@@ -3666,6 +3713,7 @@ def sample():
               help='Truncation size in bytes.')
 @click.option('--disabled', is_flag=True, help='Create a disabled binding (admin_state=down).')
 @click.pass_context
+@config_lock(CONFIG_LOCK, exclusive=True, name='mirror_session sample')
 @try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def sample_add(ctx, session_name, port, direction, sample_rate, truncate_size, disabled):
     """Add sampled mirror bindings for one or more source ports."""
@@ -3712,6 +3760,7 @@ def sample_add(ctx, session_name, port, direction, sample_rate, truncate_size, d
 @click.argument('port', metavar='<source_ports>')
 @click.argument('direction', type=click.Choice(['rx', 'tx', 'both']))
 @click.pass_context
+@config_lock(CONFIG_LOCK, exclusive=True, name='mirror_session sample')
 @try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def sample_remove(ctx, session_name, port, direction):
     """Remove sampled mirror bindings for one or more source ports."""
@@ -3766,6 +3815,7 @@ def set_mirror_sample_admin_state(ctx, session_name, port, direction, admin_stat
 @click.argument('port', metavar='<source_ports>')
 @click.argument('direction', type=click.Choice(['rx', 'tx', 'both']))
 @click.pass_context
+@config_lock(CONFIG_LOCK, exclusive=True, name='mirror_session sample')
 @try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def sample_enable(ctx, session_name, port, direction):
     """Enable existing sampled mirror bindings without changing their policy."""
@@ -3777,6 +3827,7 @@ def sample_enable(ctx, session_name, port, direction):
 @click.argument('port', metavar='<source_ports>')
 @click.argument('direction', type=click.Choice(['rx', 'tx', 'both']))
 @click.pass_context
+@config_lock(CONFIG_LOCK, exclusive=True, name='mirror_session sample')
 @try_lock(SAMPLING_CONFIG_LOCK, timeout=0)
 def sample_disable(ctx, session_name, port, direction):
     """Disable existing sampled mirror bindings without removing their configuration."""
@@ -4397,6 +4448,7 @@ def clear():
     '--dry_run', type=click.STRING,
     help="Dry run, writes config to the given file"
 )
+@config_lock(CONFIG_LOCK, exclusive=True, shared_if='dry_run', name='cbf reload')
 def reload(ctx, dry_run, json_data):
     """Reload CBF configuration"""
     if dry_run == "":
@@ -4497,6 +4549,8 @@ def _get_qos_hwsku_path():
     '--dry_run', type=click.STRING,
     help="Dry run, writes config to the given file"
 )
+# Always exclusive: even a dry run can update the buffer model, and --ports removes entries before it checks dry_run
+@config_lock(CONFIG_LOCK, exclusive=True, name='qos reload')
 def reload(ctx, no_dynamic_buffer, no_delay, dry_run, json_data, ports, verbose):
     status = True
     """Reload QoS configuration"""
@@ -6349,6 +6403,9 @@ def advertised_types(ctx, interface_name, interface_type_list, verbose):
 @click.option('-y', '--yes', is_flag=True, callback=_abort_if_false, expose_value=False, prompt='Do you want to Breakout the port, continue?')
 @click.option('-v', '--verbose', is_flag=True, help="Enable verbose output")
 @click.pass_context
+# The lock covers the extra-tables confirmation too: its answer depends on the state the breakout then rewrites.
+# CONFIG_DB writes are rare, so another writer seldom waits while a person answers, and no recheck is needed.
+@config_lock(CONFIG_LOCK, exclusive=True, name='interface breakout')
 def breakout(ctx, interface_name, mode, verbose, force_remove_dependencies, load_predefined_config):
     """ Set interface breakout mode """
     breakout_cfg_file = device_info.get_path_to_port_config_file()
