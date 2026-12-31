@@ -1775,6 +1775,31 @@ class TestLoadMinigraph(object):
             assert result.exit_code != 0
             assert "Platform plugin failed" in result.output
 
+    @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir',
+                mock.MagicMock(return_value=load_minigraph_platform_path))
+    def test_load_minigraph_platform_plugin_gets_the_lock_descriptor(
+            self, get_cmd_module, setup_single_broadcom_asic):
+        """A config command that the platform plugin runs must not wait for the lock that load_minigraph holds."""
+        (config, _) = get_cmd_module
+        plugin = load_minigraph_platform_path + '/plugins/platform_mg_post_check'
+        real_popen = subprocess.Popen
+        launches = []
+
+        def popen(command, *args, **kwargs):
+            if command == [plugin]:
+                launches.append((kwargs, os.environ.get(flock.CONFIG_LOCK_ENV)))
+            return real_popen(command, *args, **kwargs)
+
+        with mock.patch("config.main.subprocess.Popen", side_effect=popen), \
+                mock.patch("utilities_common.cli.run_command",
+                           mock.MagicMock(side_effect=mock_run_command_side_effect)):
+            result = CliRunner().invoke(config.config.commands["load_minigraph"], ["-y"])
+
+        assert result.exit_code == 0
+        assert len(launches) == 1
+        kwargs, marker = launches[0]
+        assert kwargs["pass_fds"] == (int(marker.rsplit(":", 1)[1]),)
+
     @mock.patch('sonic_py_common.device_info.get_path_to_platform_dir', mock.MagicMock(return_value="dummy_path"))
     def test_load_minigraph_with_port_config_bad_format(self, get_cmd_module, setup_single_broadcom_asic):
         with mock.patch(

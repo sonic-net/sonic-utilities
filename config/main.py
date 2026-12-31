@@ -48,7 +48,7 @@ from utilities_common.general import load_db_config, load_module_from_source
 from .validated_config_db_connector import ValidatedConfigDBConnector
 import utilities_common.multi_asic as multi_asic_util
 from utilities_common.atomic_file import atomic_write_json as _atomic_write_json
-from utilities_common.flock import try_lock, config_lock, config_lock_path, waited_for_lock
+from utilities_common.flock import try_lock, config_lock, config_lock_path, popen_lock_args, waited_for_lock
 from utilities_common import hft as hft_common
 from utilities_common import port_mirror
 from utilities_common.redis_transport import RedisPolicyGroup, redis_all_namespaces, redis_socket_is_protected
@@ -2806,7 +2806,8 @@ def load_minigraph(db, no_service_restart, traffic_shift_away, override_config, 
     platform_mg_plugin = platform_path + '/plugins/platform_mg_post_check'
     if os.path.isfile(platform_mg_plugin):
         click.echo("Running Platform plugin ............!")
-        proc = subprocess.Popen([platform_mg_plugin], text=True, stdout=subprocess.PIPE)
+        # The plugin can run config commands; they share the lock this command holds
+        proc = subprocess.Popen([platform_mg_plugin], text=True, stdout=subprocess.PIPE, **popen_lock_args())
         proc.communicate()
         if proc.returncode != 0:
             click.echo("Platform plugin failed! retruncode {}".format(proc.returncode))
