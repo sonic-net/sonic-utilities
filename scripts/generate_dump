@@ -3177,6 +3177,11 @@ main() {
     fi
 
     finalize
+
+    if ! $SAVE_STDERR
+    then
+        exit $RETURN_CODE
+    fi
 }
 
 ###############################################################################
@@ -3201,11 +3206,6 @@ finalize() {
 
     # Invoke the TechSupport Cleanup Hook
     setsid python3 /usr/local/bin/techsupport_cleanup.py ${TARFILE} &> /tmp/techsupport_cleanup.log &
-
-    if ! $SAVE_STDERR
-    then
-    	exit $RETURN_CODE
-    fi
 }
 
 
@@ -3352,7 +3352,7 @@ OPTIONS
 EOF
 }
 
-while getopts ":xnvhzas:t:r:df" opt; do
+while getopts ":xnvhzas:t:rdf" opt; do
     case $opt in
         x)
             # enable bash debugging
@@ -3406,7 +3406,11 @@ while getopts ":xnvhzas:t:r:df" opt; do
         f)
             ENABLE_FLOW_DUMP=true
             ;;
-        /?)
+        :)
+            echo "Option -$OPTARG requires an argument" >&2
+            exit $EXT_GENERAL
+            ;;
+        \?)
             echo "Invalid option: -$OPTARG" >&2
             exit $EXT_GENERAL
             ;;
