@@ -1672,7 +1672,9 @@ class BulkLowLevelMoveGenerator:
     def __output_bulk_add(self, diff, current_ptr, target_ptr, tokens, min_moves, restricted_only):
         group = JsonMoveGroup(self.__class__.__name__,)
         for key in target_ptr:
-            if current_ptr.get(key) is None and not self.__restricted_key(tokens, key, invert=restricted_only):
+            # CONFIG_DB can't store an empty leaf-list, see BulkLeafListMoveGenerator.
+            if (current_ptr.get(key) is None and target_ptr[key] != [] and
+                    not self.__restricted_key(tokens, key, invert=restricted_only)):
                 tokens.append(key)
                 group.append(JsonMove(diff, OperationType.ADD, tokens, tokens))
                 tokens.pop()
@@ -1697,7 +1699,8 @@ class BulkLowLevelMoveGenerator:
         group = JsonMoveGroup(self.__class__.__name__,)
         for key in current_ptr:
             target_val = target_ptr.get(key)
-            if (target_val is not None and target_val != current_ptr.get(key) and
+            # CONFIG_DB can't store an empty leaf-list, see BulkLeafListMoveGenerator.
+            if (target_val is not None and target_val != [] and target_val != current_ptr.get(key) and
                     not self.__restricted_key(tokens, key, invert=restricted_only)):
                 tokens.append(key)
                 group.append(JsonMove(diff, OperationType.REPLACE, tokens, tokens))

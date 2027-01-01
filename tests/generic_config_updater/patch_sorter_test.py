@@ -2687,6 +2687,18 @@ class TestBulkLowLevelMoveGenerator(unittest.TestCase):
                     {"op": "replace", "path": "/ROUTE_MAP/RM|10/set_ext_community_inline",
                      "value": ["color:00:402"]}])
 
+    def test_generate_replace__leaf_list_emptied__excluded_from_group(self):
+        """CONFIG_DB can't store an empty leaf-list, so only the scalars are grouped."""
+        self.verify_replace(
+            current={"ROUTE_MAP": {"RM|10": {"match_prefix_set": "SET_A",
+                                             "route_operation": "permit",
+                                             "set_ext_community_inline": ["color:00:401"]}}},
+            target={"ROUTE_MAP": {"RM|10": {"match_prefix_set": "SET_B",
+                                            "route_operation": "deny",
+                                            "set_ext_community_inline": []}}},
+            ex_ops=[{"op": "replace", "path": "/ROUTE_MAP/RM|10/match_prefix_set", "value": "SET_B"},
+                    {"op": "replace", "path": "/ROUTE_MAP/RM|10/route_operation", "value": "deny"}])
+
     def test_generate_replace__entry_has_list_of_dicts__no_moves(self):
         """Lists of non-scalars are still out of scope, so the entry is skipped."""
         self.verify_replace(
@@ -2722,6 +2734,18 @@ class TestBulkLowLevelMoveGenerator(unittest.TestCase):
             target={"ROUTE_MAP": {"RM|10": {"match_prefix_set": "SET_A",
                                             "route_operation": "permit",
                                             "set_ext_community_inline": ["color:00:401"]}}},
+            ex_ops=[{"op": "add", "path": "/ROUTE_MAP/RM|10/match_prefix_set", "value": "SET_A"},
+                    {"op": "add", "path": "/ROUTE_MAP/RM|10/route_operation", "value": "permit"}])
+
+    def test_generate_add__empty_leaf_list__excluded_from_group(self):
+        """An empty leaf-list is not added either."""
+        self.verify(
+            self.generator.generate_add,
+            current={"ROUTE_MAP": {"RM|10": {"set_metric": "10"}}},
+            target={"ROUTE_MAP": {"RM|10": {"set_metric": "10",
+                                            "match_prefix_set": "SET_A",
+                                            "route_operation": "permit",
+                                            "set_ext_community_inline": []}}},
             ex_ops=[{"op": "add", "path": "/ROUTE_MAP/RM|10/match_prefix_set", "value": "SET_A"},
                     {"op": "add", "path": "/ROUTE_MAP/RM|10/route_operation", "value": "permit"}])
 
