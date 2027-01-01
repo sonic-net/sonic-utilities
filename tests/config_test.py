@@ -2458,6 +2458,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
             False,
             (),
             trace_io=None,
+            one_port_at_a_time=False,
         )
         mock_generic_updater = mock.Mock()
         with mock.patch('generic_config_updater.main.GenericUpdater', return_value=mock_generic_updater):
@@ -2483,7 +2484,8 @@ class TestGenericUpdateCommands(unittest.TestCase):
         expected_output = "Patch applied successfully"
         expected_ignore_path_tuple = ('/ANY_TABLE', '/ANY_OTHER_TABLE/ANY_FIELD', '')
         expected_call_with_non_default_values = \
-            mock.call(mock.ANY, ConfigFormat.SONICYANG, True, True, True, expected_ignore_path_tuple, trace_io=None)
+            mock.call(mock.ANY, ConfigFormat.SONICYANG, True, True, True, expected_ignore_path_tuple, trace_io=None,
+                      one_port_at_a_time=True)
         mock_generic_updater = mock.Mock()
         with mock.patch('generic_config_updater.main.GenericUpdater', return_value=mock_generic_updater):
             with mock.patch('builtins.open', mock.mock_open(read_data=self.any_patch_as_text)):
@@ -2497,6 +2499,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
                                              "--ignore-path", "/ANY_TABLE",
                                              "--ignore-path", "/ANY_OTHER_TABLE/ANY_FIELD",
                                              "--ignore-path", "",
+                                             "--one-port-at-a-time",
                                              "--verbose"],
                                             catch_exceptions=False)
 
@@ -2532,19 +2535,28 @@ class TestGenericUpdateCommands(unittest.TestCase):
     def test_apply_patch__optional_parameters_passed_correctly(self):
         self.validate_apply_patch_optional_parameter(
             ["--format", ConfigFormat.SONICYANG.name],
-            mock.call(mock.ANY, ConfigFormat.SONICYANG, False, False, False, (), trace_io=None))
+            mock.call(mock.ANY, ConfigFormat.SONICYANG, False, False, False, (), trace_io=None,
+                      one_port_at_a_time=False))
         self.validate_apply_patch_optional_parameter(
             ["--verbose"],
-            mock.call(mock.ANY, ConfigFormat.CONFIGDB, True, False, False, (), trace_io=None))
+            mock.call(mock.ANY, ConfigFormat.CONFIGDB, True, False, False, (), trace_io=None,
+                      one_port_at_a_time=False))
         self.validate_apply_patch_optional_parameter(
             ["--dry-run"],
-            mock.call(mock.ANY, ConfigFormat.CONFIGDB, False, True, False, (), trace_io=None))
+            mock.call(mock.ANY, ConfigFormat.CONFIGDB, False, True, False, (), trace_io=None,
+                      one_port_at_a_time=False))
         self.validate_apply_patch_optional_parameter(
             ["--ignore-non-yang-tables"],
-            mock.call(mock.ANY, ConfigFormat.CONFIGDB, False, False, True, (), trace_io=None))
+            mock.call(mock.ANY, ConfigFormat.CONFIGDB, False, False, True, (), trace_io=None,
+                      one_port_at_a_time=False))
         self.validate_apply_patch_optional_parameter(
             ["--ignore-path", "/ANY_TABLE"],
-            mock.call(mock.ANY, ConfigFormat.CONFIGDB, False, False, False, ("/ANY_TABLE",), trace_io=None))
+            mock.call(mock.ANY, ConfigFormat.CONFIGDB, False, False, False, ("/ANY_TABLE",), trace_io=None,
+                      one_port_at_a_time=False))
+        self.validate_apply_patch_optional_parameter(
+            ["--one-port-at-a-time"],
+            mock.call(mock.ANY, ConfigFormat.CONFIGDB, False, False, False, (), trace_io=None,
+                      one_port_at_a_time=True))
 
     @patch('subprocess.Popen', mock.Mock(return_value=mock.Mock(
         communicate=mock.Mock(return_value=('{"some": "config"}', None)),
@@ -2797,7 +2809,8 @@ class TestGenericUpdateCommands(unittest.TestCase):
             False,
             False,
             (),
-            trace_io=None
+            trace_io=None,
+            one_port_at_a_time=False,
         )
         mock_generic_updater = mock.Mock()
         with mock.patch('config.main.GenericUpdater', return_value=mock_generic_updater):
@@ -2825,7 +2838,8 @@ class TestGenericUpdateCommands(unittest.TestCase):
                 True,
                 True,
                 expected_ignore_path_tuple,
-                trace_io=None
+                trace_io=None,
+                one_port_at_a_time=True,
             )
         mock_generic_updater = mock.Mock()
         with mock.patch('config.main.GenericUpdater', return_value=mock_generic_updater):
@@ -2840,6 +2854,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
                                              "--ignore-path", "/ANY_TABLE",
                                              "--ignore-path", "/ANY_OTHER_TABLE/ANY_FIELD",
                                              "--ignore-path", "",
+                                             "--one-port-at-a-time",
                                              "--verbose"],
                                             catch_exceptions=False)
 
@@ -2870,16 +2885,20 @@ class TestGenericUpdateCommands(unittest.TestCase):
     def test_replace__optional_parameters_passed_correctly(self):
         self.validate_replace_optional_parameter(
             ["--format", ConfigFormat.SONICYANG.name],
-            mock.call(self.any_target_config, ConfigFormat.SONICYANG, False, False, False, (), trace_io=None))
+            mock.call(self.any_target_config, ConfigFormat.SONICYANG, False, False, False, (), trace_io=None,
+                      one_port_at_a_time=False))
         self.validate_replace_optional_parameter(
             ["--verbose"],
-            mock.call(self.any_target_config, ConfigFormat.CONFIGDB, True, False, False, (), trace_io=None))
+            mock.call(self.any_target_config, ConfigFormat.CONFIGDB, True, False, False, (), trace_io=None,
+                      one_port_at_a_time=False))
         self.validate_replace_optional_parameter(
             ["--dry-run"],
-            mock.call(self.any_target_config, ConfigFormat.CONFIGDB, False, True, False, (), trace_io=None))
+            mock.call(self.any_target_config, ConfigFormat.CONFIGDB, False, True, False, (), trace_io=None,
+                      one_port_at_a_time=False))
         self.validate_replace_optional_parameter(
             ["--ignore-non-yang-tables"],
-            mock.call(self.any_target_config, ConfigFormat.CONFIGDB, False, False, True, (), trace_io=None))
+            mock.call(self.any_target_config, ConfigFormat.CONFIGDB, False, False, True, (), trace_io=None,
+                      one_port_at_a_time=False))
         self.validate_replace_optional_parameter(
             ["--ignore-path", "/ANY_TABLE"],
             mock.call(
@@ -2890,8 +2909,13 @@ class TestGenericUpdateCommands(unittest.TestCase):
                 False,
                 ("/ANY_TABLE",),
                 trace_io=None,
+                one_port_at_a_time=False,
             )
         )
+        self.validate_replace_optional_parameter(
+            ["--one-port-at-a-time"],
+            mock.call(self.any_target_config, ConfigFormat.CONFIGDB, False, False, False, (), trace_io=None,
+                      one_port_at_a_time=True))
 
     def test_replace__path_trace_option__trace_file_opened_and_passed(self):
         # Arrange
@@ -2986,7 +3010,8 @@ class TestGenericUpdateCommands(unittest.TestCase):
         # Arrange
         expected_exit_code = 0
         expected_output = "Config rolled back successfully"
-        expected_call_with_default_values = mock.call(self.any_checkpoint_name, False, False, False, ())
+        expected_call_with_default_values = mock.call(self.any_checkpoint_name, False, False, False, (),
+                                                      one_port_at_a_time=False)
         mock_generic_updater = mock.Mock()
         with mock.patch('config.main.GenericUpdater', return_value=mock_generic_updater):
             # Act
@@ -3005,7 +3030,8 @@ class TestGenericUpdateCommands(unittest.TestCase):
         expected_output = "Config rolled back successfully"
         expected_ignore_path_tuple = ('/ANY_TABLE', '/ANY_OTHER_TABLE/ANY_FIELD', '')
         expected_call_with_non_default_values = \
-            mock.call(self.any_checkpoint_name, True, True, True, expected_ignore_path_tuple)
+            mock.call(self.any_checkpoint_name, True, True, True, expected_ignore_path_tuple,
+                      one_port_at_a_time=True)
         mock_generic_updater = mock.Mock()
         with mock.patch('config.main.GenericUpdater', return_value=mock_generic_updater):
 
@@ -3017,6 +3043,7 @@ class TestGenericUpdateCommands(unittest.TestCase):
                                             "--ignore-path", "/ANY_TABLE",
                                             "--ignore-path", "/ANY_OTHER_TABLE/ANY_FIELD",
                                             "--ignore-path", "",
+                                            "--one-port-at-a-time",
                                             "--verbose"],
                                         catch_exceptions=False)
 
@@ -3046,16 +3073,19 @@ class TestGenericUpdateCommands(unittest.TestCase):
     def test_rollback__optional_parameters_passed_correctly(self):
         self.validate_rollback_optional_parameter(
             ["--verbose"],
-            mock.call(self.any_checkpoint_name, True, False, False, ()))
+            mock.call(self.any_checkpoint_name, True, False, False, (), one_port_at_a_time=False))
         self.validate_rollback_optional_parameter(
             ["--dry-run"],
-            mock.call(self.any_checkpoint_name, False, True, False, ()))
+            mock.call(self.any_checkpoint_name, False, True, False, (), one_port_at_a_time=False))
         self.validate_rollback_optional_parameter(
             ["--ignore-non-yang-tables"],
-            mock.call(self.any_checkpoint_name, False, False, True, ()))
+            mock.call(self.any_checkpoint_name, False, False, True, (), one_port_at_a_time=False))
         self.validate_rollback_optional_parameter(
             ["--ignore-path", "/ACL_TABLE"],
-            mock.call(self.any_checkpoint_name, False, False, False, ("/ACL_TABLE",)))
+            mock.call(self.any_checkpoint_name, False, False, False, ("/ACL_TABLE",), one_port_at_a_time=False))
+        self.validate_rollback_optional_parameter(
+            ["--one-port-at-a-time"],
+            mock.call(self.any_checkpoint_name, False, False, False, (), one_port_at_a_time=True))
 
     def validate_rollback_optional_parameter(self, param_args, expected_call):
         # Arrange

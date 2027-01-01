@@ -24,6 +24,7 @@ from collections import OrderedDict
 from generic_config_updater.generic_updater import GenericUpdater, ConfigFormat
 from generic_config_updater.gu_common import HOST_NAMESPACE, GenericConfigUpdaterError
 from generic_config_updater.main import (
+    ONE_PORT_AT_A_TIME_HELP,
     apply_patch_from_file as _gcu_apply_patch_from_file
 )
 from minigraph import parse_device_desc_xml, minigraph_encoder
@@ -2174,6 +2175,7 @@ def print_dry_run_message(dry_run):
 @click.option('-p', '--parallel', is_flag=True, default=False, help='applying the change to all ASICs parallelly')
 @click.option('-n', '--ignore-non-yang-tables', is_flag=True, default=False, help='ignore validation for tables without YANG models', hidden=True)
 @click.option('-i', '--ignore-path', multiple=True, help='ignore validation for config specified by given path which is a JsonPointer', hidden=True)
+@click.option('--one-port-at-a-time', is_flag=True, default=False, help=ONE_PORT_AT_A_TIME_HELP)
 @click.option('-v', '--verbose', is_flag=True, default=False, help='print additional details of what the operation is doing')
 @click.option(
     '-t',
@@ -2192,6 +2194,7 @@ def apply_patch(
     parallel,
     ignore_non_yang_tables,
     ignore_path,
+    one_port_at_a_time,
     verbose,
     path_trace,
 ):
@@ -2217,6 +2220,7 @@ def apply_patch(
             ignore_non_yang_tables=ignore_non_yang_tables,
             ignore_path=ignore_path,
             trace_io=trace_io,
+            one_port_at_a_time=one_port_at_a_time,
         )
 
         log.log_notice("Patch applied successfully.")
@@ -2237,6 +2241,7 @@ def apply_patch(
 @click.option('-d', '--dry-run', is_flag=True, default=False, help='test out the command without affecting config state')
 @click.option('-n', '--ignore-non-yang-tables', is_flag=True, default=False, help='ignore validation for tables without YANG models', hidden=True)
 @click.option('-i', '--ignore-path', multiple=True, help='ignore validation for config specified by given path which is a JsonPointer', hidden=True)
+@click.option('--one-port-at-a-time', is_flag=True, default=False, help=ONE_PORT_AT_A_TIME_HELP)
 @click.option('-v', '--verbose', is_flag=True, default=False, help='print additional details of what the operation is doing')
 @click.option(
     '-t',
@@ -2246,7 +2251,8 @@ def apply_patch(
     hidden=True,
 )
 @click.pass_context
-def replace(ctx, target_file_path, format, dry_run, ignore_non_yang_tables, ignore_path, verbose, path_trace):
+def replace(ctx, target_file_path, format, dry_run, ignore_non_yang_tables, ignore_path, one_port_at_a_time,
+            verbose, path_trace):
     """Replace the whole config with the specified config. The config is replaced with minimum disruption e.g.
        if ACL config is different between current and target config only ACL config is updated, and other config/services
        such as DHCP will not be affected.
@@ -2275,6 +2281,7 @@ def replace(ctx, target_file_path, format, dry_run, ignore_non_yang_tables, igno
             ignore_non_yang_tables,
             ignore_path,
             trace_io=trace_io,
+            one_port_at_a_time=one_port_at_a_time,
         )
 
         if trace_io is not None:
@@ -2290,9 +2297,10 @@ def replace(ctx, target_file_path, format, dry_run, ignore_non_yang_tables, igno
 @click.option('-d', '--dry-run', is_flag=True, default=False, help='test out the command without affecting config state')
 @click.option('-n', '--ignore-non-yang-tables', is_flag=True, default=False, help='ignore validation for tables without YANG models', hidden=True)
 @click.option('-i', '--ignore-path', multiple=True, help='ignore validation for config specified by given path which is a JsonPointer', hidden=True)
+@click.option('--one-port-at-a-time', is_flag=True, default=False, help=ONE_PORT_AT_A_TIME_HELP)
 @click.option('-v', '--verbose', is_flag=True, default=False, help='print additional details of what the operation is doing')
 @click.pass_context
-def rollback(ctx, checkpoint_name, dry_run, ignore_non_yang_tables, ignore_path, verbose):
+def rollback(ctx, checkpoint_name, dry_run, ignore_non_yang_tables, ignore_path, one_port_at_a_time, verbose):
     """Rollback the whole config to the specified checkpoint. The config is rolled back with minimum disruption e.g.
        if ACL config is different between current and checkpoint config only ACL config is updated, and other config/services
        such as DHCP will not be affected.
@@ -2301,7 +2309,8 @@ def rollback(ctx, checkpoint_name, dry_run, ignore_non_yang_tables, ignore_path,
     try:
         print_dry_run_message(dry_run)
 
-        GenericUpdater().rollback(checkpoint_name, verbose, dry_run, ignore_non_yang_tables, ignore_path)
+        GenericUpdater().rollback(checkpoint_name, verbose, dry_run, ignore_non_yang_tables, ignore_path,
+                                  one_port_at_a_time=one_port_at_a_time)
 
         click.secho("Config rolled back successfully.", fg="cyan", underline=True)
     except Exception as ex:

@@ -417,6 +417,22 @@ class TestApplyPatchFromFile(unittest.TestCase):
                     )
         mock_updater.apply_patch.assert_called_once()
 
+    def test_one_port_at_a_time_reaches_the_updater(self):
+        patch_ops = [{"op": "add", "path": "/TABLE/key", "value": "v"}]
+        for parallel in (False, True):
+            for one_port_at_a_time in (False, True):
+                mock_updater = mock.Mock()
+                with self.subTest(parallel=parallel, one_port_at_a_time=one_port_at_a_time), \
+                        mock.patch('builtins.open', self._make_patch_file(patch_ops)), \
+                        mock.patch('generic_config_updater.main.GenericUpdater', return_value=mock_updater):
+                    gcu_main.apply_patch_from_file(
+                        '/fake/patch.json', 'CONFIGDB',
+                        False, False, parallel, False, (), preprocess=False,
+                        one_port_at_a_time=one_port_at_a_time
+                    )
+                    self.assertEqual(one_port_at_a_time,
+                                     mock_updater.apply_patch.call_args.kwargs['one_port_at_a_time'])
+
     def test_scope_failure_raises(self):
         patch_ops = [{"op": "add", "path": "/TABLE/key", "value": "v"}]
         mock_updater = mock.Mock()
@@ -632,7 +648,7 @@ class TestApplyPatchSubcommand(unittest.TestCase):
     def _make_args(self, patch_file='/fake/p.json', fmt='CONFIGDB',
                    verbose=False, dry_run=False, parallel=False,
                    ignore_non_yang_tables=False, ignore_path=None,
-                   path_trace=None):
+                   path_trace=None, one_port_at_a_time=False):
         return Namespace(
             patch_file=patch_file,
             format=fmt,
@@ -642,13 +658,15 @@ class TestApplyPatchSubcommand(unittest.TestCase):
             ignore_non_yang_tables=ignore_non_yang_tables,
             ignore_path=ignore_path or [],
             path_trace=path_trace,
+            one_port_at_a_time=one_port_at_a_time,
         )
 
     def test_success(self):
         with mock.patch('generic_config_updater.main.apply_patch_from_file') as mock_apf:
             with mock.patch('generic_config_updater.main.print_success') as mock_ps:
-                gcu_main.apply_patch(self._make_args())
+                gcu_main.apply_patch(self._make_args(one_port_at_a_time=True))
         mock_apf.assert_called_once()
+        self.assertTrue(mock_apf.call_args.kwargs['one_port_at_a_time'])
         mock_ps.assert_called_once()
 
     def test_verbose_prints_details(self):
@@ -672,13 +690,14 @@ class TestReplaceConfigSubcommand(unittest.TestCase):
 
     def _make_args(self, config_file='/fake/cfg.json', fmt='CONFIGDB',
                    verbose=False, ignore_non_yang_tables=False,
-                   ignore_path=None):
+                   ignore_path=None, one_port_at_a_time=False):
         return Namespace(
             config_file=config_file,
             format=fmt,
             verbose=verbose,
             ignore_non_yang_tables=ignore_non_yang_tables,
             ignore_path=ignore_path or [],
+            one_port_at_a_time=one_port_at_a_time,
         )
 
     def test_success(self):
@@ -687,8 +706,9 @@ class TestReplaceConfigSubcommand(unittest.TestCase):
         with mock.patch('builtins.open', mock.mock_open(read_data=cfg)):
             with mock.patch('generic_config_updater.main.GenericUpdater', return_value=mock_updater):
                 with mock.patch('generic_config_updater.main.print_success') as mock_ps:
-                    gcu_main.replace_config(self._make_args())
+                    gcu_main.replace_config(self._make_args(one_port_at_a_time=True))
         mock_updater.replace.assert_called_once()
+        self.assertTrue(mock_updater.replace.call_args.kwargs['one_port_at_a_time'])
         mock_ps.assert_called_once()
 
     def test_verbose_prints_details(self):
@@ -771,20 +791,23 @@ class TestSaveConfigSubcommand(unittest.TestCase):
 class TestRollbackConfigSubcommand(unittest.TestCase):
 
     def _make_args(self, name='cp1', verbose=False,
-                   ignore_non_yang_tables=False, ignore_path=None):
+                   ignore_non_yang_tables=False, ignore_path=None,
+                   one_port_at_a_time=False):
         return Namespace(
             checkpoint_name=name,
             verbose=verbose,
             ignore_non_yang_tables=ignore_non_yang_tables,
             ignore_path=ignore_path or [],
+            one_port_at_a_time=one_port_at_a_time,
         )
 
     def test_success(self):
         mock_updater = mock.Mock()
         with mock.patch('generic_config_updater.main.GenericUpdater', return_value=mock_updater):
             with mock.patch('generic_config_updater.main.print_success') as mock_ps:
-                gcu_main.rollback_config(self._make_args())
+                gcu_main.rollback_config(self._make_args(one_port_at_a_time=True))
         mock_updater.rollback.assert_called_once()
+        self.assertTrue(mock_updater.rollback.call_args.kwargs['one_port_at_a_time'])
         mock_ps.assert_called_once()
 
     def test_verbose_prints_details(self):
@@ -875,6 +898,12 @@ class TestBuildParser(unittest.TestCase):
         self.assertEqual(args.command, 'replace')
         self.assertEqual(args.config_file, 'cfg.json')
         self.assertEqual(args.format, 'CONFIGDB')
+
+    def test_one_port_at_a_time_is_off_unless_given(self):
+        for command in (['apply-patch', 'my.json'], ['replace', 'cfg.json'], ['rollback', 'cp1']):
+            with self.subTest(command=command[0]):
+                self.assertFalse(self.parser.parse_args(command).one_port_at_a_time)
+                self.assertTrue(self.parser.parse_args(command + ['--one-port-at-a-time']).one_port_at_a_time)
 
     def test_save_command_default_filename(self):
         args = self.parser.parse_args(['save'])

@@ -97,12 +97,14 @@ class PatchApplier:
                  changeapplier=None,
                  config_wrapper=None,
                  patch_wrapper=None,
-                 scope=multi_asic.DEFAULT_NAMESPACE):
+                 scope=multi_asic.DEFAULT_NAMESPACE,
+                 one_port_at_a_time=False):
         self.scope = scope
         self.logger = genericUpdaterLogging.get_logger(title="Patch Applier", print_all_to_console=True)
         self.config_wrapper = config_wrapper if config_wrapper is not None else ConfigWrapper(scope=self.scope)
         self.patch_wrapper = patch_wrapper if patch_wrapper is not None else PatchWrapper(scope=self.scope)
-        self.patchsorter = patchsorter if patchsorter is not None else StrictPatchSorter(self.config_wrapper, self.patch_wrapper)
+        self.patchsorter = patchsorter if patchsorter is not None else \
+            StrictPatchSorter(self.config_wrapper, self.patch_wrapper, one_port_at_a_time=one_port_at_a_time)
         self.changeapplier = changeapplier if changeapplier is not None else ChangeApplier(scope=self.scope)
 
     def apply(self, patch, sort=True, trace_io: Optional[IO] = None,
@@ -186,10 +188,12 @@ class PatchApplier:
 
 
 class ConfigReplacer:
-    def __init__(self, patch_applier=None, config_wrapper=None, patch_wrapper=None, scope=multi_asic.DEFAULT_NAMESPACE):
+    def __init__(self, patch_applier=None, config_wrapper=None, patch_wrapper=None, scope=multi_asic.DEFAULT_NAMESPACE,
+                 one_port_at_a_time=False):
         self.scope = scope
         self.logger = genericUpdaterLogging.get_logger(title="Config Replacer", print_all_to_console=True)
-        self.patch_applier = patch_applier if patch_applier is not None else PatchApplier(scope=self.scope)
+        self.patch_applier = patch_applier if patch_applier is not None else \
+            PatchApplier(scope=self.scope, one_port_at_a_time=one_port_at_a_time)
         self.config_wrapper = config_wrapper if config_wrapper is not None else ConfigWrapper(scope=self.scope)
         self.patch_wrapper = patch_wrapper if patch_wrapper is not None else PatchWrapper(scope=self.scope)
 
@@ -325,9 +329,11 @@ class MultiASICConfigReplacer(ConfigReplacer):
                  patch_applier=None,
                  config_wrapper=None,
                  patch_wrapper=None,
-                 scope=multi_asic.DEFAULT_NAMESPACE):
+                 scope=multi_asic.DEFAULT_NAMESPACE,
+                 one_port_at_a_time=False):
         self.logger = genericUpdaterLogging.get_logger(title="MultiASICConfigReplacer",
                                                        print_all_to_console=True)
+        self.one_port_at_a_time = one_port_at_a_time
         self.scopelist = [HOST_NAMESPACE, *multi_asic.get_namespace_list()]
         super().__init__(patch_applier, config_wrapper, patch_wrapper, scope)
 
@@ -341,16 +347,19 @@ class MultiASICConfigReplacer(ConfigReplacer):
             scope_config = target_config.pop(scope)
             if scope.lower() == HOST_NAMESPACE:
                 scope = multi_asic.DEFAULT_NAMESPACE
-            ConfigReplacer(scope=scope).replace(scope_config, trace_io=trace_io)
+            ConfigReplacer(scope=scope, one_port_at_a_time=self.one_port_at_a_time).replace(
+                scope_config, trace_io=trace_io)
 
 
 class MultiASICConfigRollbacker(FileSystemConfigRollbacker):
     def __init__(self,
                  checkpoints_dir=CHECKPOINTS_DIR,
                  config_replacer=None,
-                 config_wrapper=None):
+                 config_wrapper=None,
+                 one_port_at_a_time=False):
         self.logger = genericUpdaterLogging.get_logger(title="MultiASICConfigRollbacker",
                                                        print_all_to_console=True)
+        self.one_port_at_a_time = one_port_at_a_time
         self.scopelist = [HOST_NAMESPACE, *multi_asic.get_namespace_list()]
         self.checkpoints_dir = checkpoints_dir
         self.util = Util(checkpoints_dir=checkpoints_dir)
@@ -371,7 +380,7 @@ class MultiASICConfigRollbacker(FileSystemConfigRollbacker):
             config = target_config.pop(scope)
             if scope.lower() == HOST_NAMESPACE:
                 scope = multi_asic.DEFAULT_NAMESPACE
-            ConfigReplacer(scope=scope).replace(config)
+            ConfigReplacer(scope=scope, one_port_at_a_time=self.one_port_at_a_time).replace(config)
 
         self.logger.log_notice("Config rollbacking completed.")
 
@@ -541,12 +550,14 @@ class GenericUpdateFactory:
         dry_run,
         ignore_non_yang_tables,
         ignore_paths,
+        one_port_at_a_time=False,
     ):
         self.init_verbose_logging(verbose)
         config_wrapper = self.get_config_wrapper(dry_run)
         change_applier = self.get_change_applier(dry_run, config_wrapper)
         patch_wrapper = PatchWrapper(config_wrapper, scope=self.scope)
-        patch_sorter = self.get_patch_sorter(ignore_non_yang_tables, ignore_paths, config_wrapper, patch_wrapper)
+        patch_sorter = self.get_patch_sorter(ignore_non_yang_tables, ignore_paths, config_wrapper, patch_wrapper,
+                                             one_port_at_a_time)
         patch_applier = PatchApplier(config_wrapper=config_wrapper,
                                      patchsorter=patch_sorter,
                                      patch_wrapper=patch_wrapper,
@@ -575,12 +586,14 @@ class GenericUpdateFactory:
         dry_run,
         ignore_non_yang_tables,
         ignore_paths,
+        one_port_at_a_time=False,
     ):
         self.init_verbose_logging(verbose)
         config_wrapper = self.get_config_wrapper(dry_run)
         change_applier = self.get_change_applier(dry_run, config_wrapper)
         patch_wrapper = PatchWrapper(config_wrapper, scope=self.scope)
-        patch_sorter = self.get_patch_sorter(ignore_non_yang_tables, ignore_paths, config_wrapper, patch_wrapper)
+        patch_sorter = self.get_patch_sorter(ignore_non_yang_tables, ignore_paths, config_wrapper, patch_wrapper,
+                                             one_port_at_a_time)
         patch_applier = PatchApplier(config_wrapper=config_wrapper,
                                      patchsorter=patch_sorter,
                                      patch_wrapper=patch_wrapper,
@@ -588,7 +601,8 @@ class GenericUpdateFactory:
                                      scope=self.scope)
         if multi_asic.is_multi_asic():
             config_replacer = MultiASICConfigReplacer(patch_applier=patch_applier,
-                                                      config_wrapper=config_wrapper)
+                                                      config_wrapper=config_wrapper,
+                                                      one_port_at_a_time=one_port_at_a_time)
         else:
             config_replacer = ConfigReplacer(patch_applier=patch_applier,
                                              config_wrapper=config_wrapper,
@@ -609,12 +623,14 @@ class GenericUpdateFactory:
 
         return config_replacer
 
-    def create_config_rollbacker(self, verbose, dry_run=False, ignore_non_yang_tables=False, ignore_paths=[]):
+    def create_config_rollbacker(self, verbose, dry_run=False, ignore_non_yang_tables=False, ignore_paths=[],
+                                 one_port_at_a_time=False):
         self.init_verbose_logging(verbose)
         config_wrapper = self.get_config_wrapper(dry_run)
         change_applier = self.get_change_applier(dry_run, config_wrapper)
         patch_wrapper = PatchWrapper(config_wrapper, scope=self.scope)
-        patch_sorter = self.get_patch_sorter(ignore_non_yang_tables, ignore_paths, config_wrapper, patch_wrapper)
+        patch_sorter = self.get_patch_sorter(ignore_non_yang_tables, ignore_paths, config_wrapper, patch_wrapper,
+                                             one_port_at_a_time)
         patch_applier = PatchApplier(config_wrapper=config_wrapper,
                                      patchsorter=patch_sorter,
                                      patch_wrapper=patch_wrapper,
@@ -622,9 +638,11 @@ class GenericUpdateFactory:
                                      scope=self.scope)
         if multi_asic.is_multi_asic():
             config_replacer = MultiASICConfigReplacer(config_wrapper=config_wrapper,
-                                                      patch_applier=patch_applier)
+                                                      patch_applier=patch_applier,
+                                                      one_port_at_a_time=one_port_at_a_time)
             config_rollbacker = MultiASICConfigRollbacker(config_wrapper=config_wrapper,
-                                                          config_replacer=config_replacer)
+                                                          config_replacer=config_replacer,
+                                                          one_port_at_a_time=one_port_at_a_time)
         else:
             config_replacer = ConfigReplacer(config_wrapper=config_wrapper,
                                              patch_applier=patch_applier,
@@ -653,9 +671,10 @@ class GenericUpdateFactory:
         else:
             return ChangeApplier(scope=self.scope)
 
-    def get_patch_sorter(self, ignore_non_yang_tables, ignore_paths, config_wrapper, patch_wrapper):
+    def get_patch_sorter(self, ignore_non_yang_tables, ignore_paths, config_wrapper, patch_wrapper,
+                         one_port_at_a_time=False):
         if not ignore_non_yang_tables and not ignore_paths:
-            return StrictPatchSorter(config_wrapper, patch_wrapper)
+            return StrictPatchSorter(config_wrapper, patch_wrapper, one_port_at_a_time=one_port_at_a_time)
 
         inner_config_splitters = []
         if ignore_non_yang_tables:
@@ -666,7 +685,8 @@ class GenericUpdateFactory:
 
         config_splitter = ConfigSplitter(config_wrapper, inner_config_splitters)
 
-        return NonStrictPatchSorter(config_wrapper, patch_wrapper, config_splitter)
+        return NonStrictPatchSorter(config_wrapper, patch_wrapper, config_splitter,
+                                    one_port_at_a_time=one_port_at_a_time)
 
 
 class GenericUpdater:
@@ -684,6 +704,7 @@ class GenericUpdater:
         ignore_paths,
         sort=True,
         trace_io: Optional[IO] = None,
+        one_port_at_a_time=False,
     ):
         patch_applier = self.generic_update_factory.create_patch_applier(
             config_format,
@@ -691,6 +712,7 @@ class GenericUpdater:
             dry_run,
             ignore_non_yang_tables,
             ignore_paths,
+            one_port_at_a_time,
         )
         patch_applier.apply(patch, sort, trace_io=trace_io,
                             rewrite_emptying_tables=True)
@@ -704,6 +726,7 @@ class GenericUpdater:
         ignore_non_yang_tables,
         ignore_paths,
         trace_io: Optional[IO] = None,
+        one_port_at_a_time=False,
     ):
         config_replacer = self.generic_update_factory.create_config_replacer(
             config_format,
@@ -711,11 +734,14 @@ class GenericUpdater:
             dry_run,
             ignore_non_yang_tables,
             ignore_paths,
+            one_port_at_a_time,
         )
         config_replacer.replace(target_config, trace_io=trace_io)
 
-    def rollback(self, checkpoint_name, verbose, dry_run, ignore_non_yang_tables, ignore_paths):
-        config_rollbacker = self.generic_update_factory.create_config_rollbacker(verbose, dry_run, ignore_non_yang_tables, ignore_paths)
+    def rollback(self, checkpoint_name, verbose, dry_run, ignore_non_yang_tables, ignore_paths,
+                 one_port_at_a_time=False):
+        config_rollbacker = self.generic_update_factory.create_config_rollbacker(
+            verbose, dry_run, ignore_non_yang_tables, ignore_paths, one_port_at_a_time)
         config_rollbacker.rollback(checkpoint_name)
 
     def checkpoint(self, checkpoint_name, verbose):

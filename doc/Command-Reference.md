@@ -139,6 +139,7 @@
   * [Reloading Configuration](#reloading-configuration)
   * [Loading Management Configuration](#loading-management-configuration)
   * [Saving Configuration to a File for Persistence](#saving-configuration-to-a-file-for-persistence)
+  * [Patching, Replacing and Rolling Back Configuration](#patching-replacing-and-rolling-back-configuration)
  * [Loopback Interfaces](#loopback-interfaces)
   * [Loopback show commands](#loopback-show-commands)
   * [Loopback config commands](#loopback-config-commands)
@@ -9578,6 +9579,36 @@ Saved file can be transferred to remote machines for debugging. If users wants t
 - Example (Save configuration to a specified file):
   ```
   admin@sonic:~$ sudo config save -y /etc/sonic/config2.json
+  ```
+
+### Patching, Replacing and Rolling Back Configuration
+
+**config apply-patch**, **config replace**, **config rollback**
+
+These commands update the running configuration without a reload, in ordered changes that each leave a valid configuration.
+`config apply-patch` applies a JSON Patch (RFC 6902) file, `config replace` moves to the full configuration in a file, and `config rollback` returns to a checkpoint.
+
+A port has to be admin down while its QoS or buffer bindings (such as `QUEUE`, `PORT_QOS_MAP` and `BUFFER_PG`) change.
+By default, all ports that are up and get new binding entries go admin down in one change and are set admin up together afterwards.
+Ports where only existing entries change go down one at a time.
+
+When user specifies the optional argument "--one-port-at-a-time", each port that gets new entries goes down, gets its bindings and is set admin up again before the next one goes down.
+This takes many more changes, so the command runs longer.
+The command does not wait for a link to come back up before it takes the next port down, so redundant links can still be down at the same time. If that matters, apply one patch per port and check the link in between.
+With `config apply-patch --parallel`, one port per ASIC can be down at a time.
+Ports that the new configuration itself sets admin down, and ports whose lanes change, are not covered.
+
+- Usage:
+  ```
+  config apply-patch [-f|--format (CONFIGDB|SONICYANG)] [-d|--dry-run] [-p|--parallel] [--one-port-at-a-time] [-v|--verbose] <patch-file-path>
+  config replace [-f|--format (CONFIGDB|SONICYANG)] [-d|--dry-run] [--one-port-at-a-time] [-v|--verbose] <target-file-path>
+  config rollback [-d|--dry-run] [--one-port-at-a-time] [-v|--verbose] <checkpoint-name>
+  ```
+
+- Example:
+  ```
+  admin@sonic:~$ sudo config apply-patch --one-port-at-a-time /tmp/queue.json
+  Patch applied successfully.
   ```
 
 Go Back To [Beginning of the document](#) or [Beginning of this section](#loading-reloading-and-saving-configuration)

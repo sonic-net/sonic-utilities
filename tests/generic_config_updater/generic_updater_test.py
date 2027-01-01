@@ -706,7 +706,8 @@ class TestMultiASICConfigRollbacker(unittest.TestCase):
                 rollbacker.rollback('checkpoint')
 
         self.assertEqual(replacer.call_args_list, [
-            call(scope=gu.multi_asic.DEFAULT_NAMESPACE), call(scope='asic0')
+            call(scope=gu.multi_asic.DEFAULT_NAMESPACE, one_port_at_a_time=False),
+            call(scope='asic0', one_port_at_a_time=False)
         ])
         self.assertEqual(replacer.return_value.replace.call_args_list, [
             call(host_config), call(asic_config)
@@ -746,6 +747,7 @@ class TestGenericUpdateFactory(unittest.TestCase):
             },
             {"ignore_non_yang_tables": {True: None, False: None}},
             {"ignore_paths": {(): None, ("", "/ACL_TABLE"): None}},
+            {"one_port_at_a_time": {True: None, False: None}},
         ]
 
         # Act and assert
@@ -777,6 +779,7 @@ class TestGenericUpdateFactory(unittest.TestCase):
             },
             {"ignore_non_yang_tables": {True: None, False: None}},
             {"ignore_paths": {(): None, ("", "/ACL_TABLE"): None}},
+            {"one_port_at_a_time": {True: None, False: None}},
         ]
 
         # Act and assert
@@ -789,6 +792,7 @@ class TestGenericUpdateFactory(unittest.TestCase):
             {"dry_run": {True: None, False: gu.ConfigLockDecorator}},
             {"ignore_non_yang_tables": {True: None, False: None}},
             {"ignore_paths": {(): None, ("", "/ACL_TABLE"): None}},
+            {"one_port_at_a_time": {True: None, False: None}},
         ]
 
         # Act and assert
@@ -815,7 +819,8 @@ class TestGenericUpdateFactory(unittest.TestCase):
                                                      params["verbose"],
                                                      params["dry_run"],
                                                      params["ignore_non_yang_tables"],
-                                                     params["ignore_paths"])
+                                                     params["ignore_paths"],
+                                                     params["one_port_at_a_time"])
         for decorator_type in expected_decorators:
             self.assertIsInstance(patch_applier, decorator_type)
 
@@ -841,6 +846,7 @@ class TestGenericUpdateFactory(unittest.TestCase):
             self.assertCountEqual(expected_config_splitters, actual_config_splitters)
         else:
             self.assertIsInstance(patch_applier.patchsorter, ps.StrictPatchSorter)
+        self.validate_one_port_at_a_time(params, patch_applier)
 
     def validate_create_config_replacer(self, params, expected_decorators):
         factory = gu.GenericUpdateFactory()
@@ -848,7 +854,8 @@ class TestGenericUpdateFactory(unittest.TestCase):
                                                          params["verbose"],
                                                          params["dry_run"],
                                                          params["ignore_non_yang_tables"],
-                                                         params["ignore_paths"])
+                                                         params["ignore_paths"],
+                                                         params["one_port_at_a_time"])
         for decorator_type in expected_decorators:
             self.assertIsInstance(config_replacer, decorator_type)
 
@@ -877,10 +884,15 @@ class TestGenericUpdateFactory(unittest.TestCase):
             self.assertCountEqual(expected_config_splitters, actual_config_splitters)
         else:
             self.assertIsInstance(config_replacer.patch_applier.patchsorter, ps.StrictPatchSorter)
+        self.validate_one_port_at_a_time(params, config_replacer.patch_applier)
 
     def validate_create_config_rollbacker(self, params, expected_decorators):
         factory = gu.GenericUpdateFactory()
-        config_rollbacker = factory.create_config_rollbacker(params["verbose"], params["dry_run"], params["ignore_non_yang_tables"], params["ignore_paths"])
+        config_rollbacker = factory.create_config_rollbacker(params["verbose"],
+                                                             params["dry_run"],
+                                                             params["ignore_non_yang_tables"],
+                                                             params["ignore_paths"],
+                                                             params["one_port_at_a_time"])
         for decorator_type in expected_decorators:
             self.assertIsInstance(config_rollbacker, decorator_type)
 
@@ -917,6 +929,39 @@ class TestGenericUpdateFactory(unittest.TestCase):
             self.assertCountEqual(expected_config_splitters, actual_config_splitters)
         else:
             self.assertIsInstance(config_replacer.patch_applier.patchsorter, ps.StrictPatchSorter)
+        self.validate_one_port_at_a_time(params, config_replacer.patch_applier)
+
+    def validate_one_port_at_a_time(self, params, patch_applier):
+        sort_algorithm_factory = patch_applier.patchsorter.inner_patch_sorter.sort_algorithm_factory
+        self.assertEqual(params["one_port_at_a_time"], sort_algorithm_factory.one_port_at_a_time)
+
+    def test_multi_asic__one_port_at_a_time_reaches_the_sorter_of_every_namespace(self):
+        def run(action, one_port_at_a_time):
+            sorters = []
+
+            def replace(replacer, target_config, trace_io=None):
+                sorters.append(replacer.patch_applier.patchsorter.inner_patch_sorter.sort_algorithm_factory)
+
+            target_config = {gu.HOST_NAMESPACE: {}, "asic0": {}}
+            with patch.object(gu.multi_asic, "is_multi_asic", return_value=True), \
+                    patch.object(gu.multi_asic, "get_namespace_list", return_value=["asic0"]), \
+                    patch.object(gu.ConfigReplacer, "replace", replace), \
+                    patch.object(gu.Util, "check_checkpoint_exists", return_value=True), \
+                    patch.object(gu.Util, "get_checkpoint_content", return_value=target_config):
+                factory = gu.GenericUpdateFactory()
+                if action == "replace":
+                    factory.create_config_replacer(
+                        gu.ConfigFormat.CONFIGDB, False, True, False, (), one_port_at_a_time).replace(target_config)
+                else:
+                    factory.create_config_rollbacker(
+                        False, True, False, (), one_port_at_a_time).rollback("any_checkpoint")
+            return [sorter.one_port_at_a_time for sorter in sorters]
+
+        for action in ("replace", "rollback"):
+            for one_port_at_a_time in (False, True):
+                with self.subTest(action=action, one_port_at_a_time=one_port_at_a_time):
+                    self.assertEqual([one_port_at_a_time] * 2, run(action, one_port_at_a_time))
+
 
 class TestGenericUpdater(unittest.TestCase):
     def setUp(self):
@@ -934,6 +979,7 @@ class TestGenericUpdater(unittest.TestCase):
         self.any_dry_run = True
         self.any_ignore_non_yang_tables = True
         self.any_ignore_paths = ["", "/ACL_TABLE"]
+        self.any_one_port_at_a_time = True
 
     def test_apply_patch__creates_applier_and_apply(self):
         # Arrange
@@ -947,7 +993,8 @@ class TestGenericUpdater(unittest.TestCase):
                   str(self.any_verbose),
                   str(self.any_dry_run),
                   str(self.any_ignore_non_yang_tables),
-                  str(self.any_ignore_paths)): patch_applier})
+                  str(self.any_ignore_paths),
+                  str(self.any_one_port_at_a_time)): patch_applier})
 
         generic_updater = gu.GenericUpdater(factory)
 
@@ -957,7 +1004,8 @@ class TestGenericUpdater(unittest.TestCase):
                                     self.any_verbose,
                                     self.any_dry_run,
                                     self.any_ignore_non_yang_tables,
-                                    self.any_ignore_paths)
+                                    self.any_ignore_paths,
+                                    one_port_at_a_time=self.any_one_port_at_a_time)
 
         # Assert
         patch_applier.apply.assert_has_calls(
@@ -977,7 +1025,8 @@ class TestGenericUpdater(unittest.TestCase):
                   str(self.any_verbose),
                   str(self.any_dry_run),
                   str(self.any_ignore_non_yang_tables),
-                  str(self.any_ignore_paths)): config_replacer})
+                  str(self.any_ignore_paths),
+                  str(self.any_one_port_at_a_time)): config_replacer})
 
         generic_updater = gu.GenericUpdater(factory)
 
@@ -987,7 +1036,8 @@ class TestGenericUpdater(unittest.TestCase):
                                 self.any_verbose,
                                 self.any_dry_run,
                                 self.any_ignore_non_yang_tables,
-                                self.any_ignore_paths)
+                                self.any_ignore_paths,
+                                one_port_at_a_time=self.any_one_port_at_a_time)
 
         # Assert
         config_replacer.replace.assert_has_calls([call(Files.SONIC_YANG_AS_JSON, trace_io=None)])
@@ -1002,7 +1052,8 @@ class TestGenericUpdater(unittest.TestCase):
             create_side_effect_dict({(str(self.any_verbose),
                                       str(self.any_dry_run),
                                       str(self.any_ignore_non_yang_tables),
-                                      str(self.any_ignore_paths)): config_rollbacker})
+                                      str(self.any_ignore_paths),
+                                      str(self.any_one_port_at_a_time)): config_rollbacker})
 
         generic_updater = gu.GenericUpdater(factory)
 
@@ -1011,7 +1062,8 @@ class TestGenericUpdater(unittest.TestCase):
                                  self.any_verbose,
                                  self.any_dry_run,
                                  self.any_ignore_non_yang_tables,
-                                 self.any_ignore_paths)
+                                 self.any_ignore_paths,
+                                 one_port_at_a_time=self.any_one_port_at_a_time)
 
         # Assert
         config_rollbacker.rollback.assert_has_calls([call(self.any_checkpoint_name)])
