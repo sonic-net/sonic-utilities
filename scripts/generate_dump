@@ -583,20 +583,23 @@ save_bgp_neighbor() {
 
     vrf_list=""
     vrf_output=$(${timeout_cmd} bash -c "vtysh $ns -c 'show vrf'")
-    if [ ! -z $vrf_output]; then
-        vrf_list= echo $vrf_output | awk -F" " '{print $2}'
+    if [ ! -z "$vrf_output" ]; then
+        vrf_list=$(echo "$vrf_output" | awk -F" " '{print $2}')
     fi
 
     if [ ! -z "$vrf_list" ]; then
-        vrf_cmd="vtysh "
+        vrf_cmd=""
         for vrf in $vrf_list; do
-            neighbor_list=`${timeout_cmd} bash -c "vtysh $ns -c 'show ip bgp vrf $vrf neighbors' | grep 'BGP neighbor is' | awk -F '[, ]' '{print \$4}'"`
+            neighbor_list=$(${timeout_cmd} bash -c "vtysh $ns -c 'show ip bgp vrf $vrf neighbors' | grep 'BGP neighbor is' | awk -F '[, ]' '{print \$4}'")
             for word in $neighbor_list; do
                 vrf_cmd="${vrf_cmd} $ns -Ec 'show ip bgp vrf $vrf neighbors $word advertised-routes' "
                 vrf_cmd="${vrf_cmd} $ns -Ec 'show ip bgp vrf $vrf neighbors $word routes' "
             done
         done
-        save_cmd "$vrf_cmd" "ip.bgp.neigh.vrf.adv.rcv.routes"
+        # Skip when no VRF has a BGP neighbor: vtysh with no -c reads commands from stdin
+        if [ ! -z "$vrf_cmd" ]; then
+            save_cmd "vtysh $vrf_cmd" "ip.bgp.neigh.vrf.adv.rcv.routes"
+        fi
     fi
 }
 
@@ -761,7 +764,7 @@ save_bgp_info() {
     save_vtysh "show ip bgp vrf all summary json" "bgp.vrf.all.summary.json"
     save_vtysh "show ip bgp vrf all neighbors json" "bgp.vrf.all.neigh.json"
     save_vtysh "show ip bgp vrf all nexthop" "bgp.vrf.all.nexthop"
-    save_vtysh "show ip bgp vrf all update-group" "bgp.vrf.all.nexthop"
+    save_vtysh "show ip bgp vrf all update-group" "bgp.vrf.all.update_group"
     save_vtysh "show bgp vrfs json" "bgp.vrf.json"
     save_vtysh "show bgp vrf all ipv4 unicast summary json" "bgp.vrf.all.ipv4uc.summary.json"
     save_vtysh "show bgp vrf all ipv6 unicast summary json" "bgp.vrf.all.ipv6uc.summary.json"
