@@ -2,6 +2,7 @@ import click
 import config.main as config
 import show.main as show
 import clear.main as clear
+import importlib
 import operator
 import os
 import pytest
@@ -201,3 +202,78 @@ class TestAsicSdkHealthEvent(object):
         result = runner.invoke(clear.cli.commands["asic-sdk-health-event"], [], obj=db)
         assert result.exit_code == 0
         assert not db.db.keys(db.db.STATE_DB, "ASIC_SDK_HEALTH_EVENT_TABLE*")
+
+
+class TestAsicSdkHealthEventMultiAsic(object):
+    @classmethod
+    def setup_class(cls):
+        os.environ["UTILITIES_UNIT_TESTING_TOPOLOGY"] = "multi_asic"
+        from .mock_tables import mock_multi_asic
+        importlib.reload(mock_multi_asic)
+        dbconnector.dedicated_dbs.clear()
+        dbconnector.load_namespace_config()
+
+    @classmethod
+    def teardown_class(cls):
+        os.environ["UTILITIES_UNIT_TESTING_TOPOLOGY"] = ""
+        from .mock_tables import mock_single_asic
+        importlib.reload(mock_single_asic)
+        dbconnector.load_database_config()
+
+    def setup_db(self):
+        db = Db()
+        events = {
+            'asic0': ('2026-12-01 10:00:00', 'fatal', 'firmware', 'asic0 event'),
+            'asic1': ('2026-12-02 11:00:00', 'warning', 'software', 'asic1 event')
+        }
+        suppressions = {
+            'asic0': ('fatal', {'categories': ['software'], 'max_events': '10'}),
+            'asic1': ('warning', {'categories': ['firmware']})
+        }
+        for ns in ['asic0', 'asic1']:
+            state_db = db.db_clients[ns]
+            state_db.set(state_db.STATE_DB, "SWITCH_CAPABILITY|switch", "ASIC_SDK_HEALTH_EVENT", "true")
+            date, severity, category, description = events[ns]
+            key = "ASIC_SDK_HEALTH_EVENT_TABLE|" + date
+            state_db.set(state_db.STATE_DB, key, "severity", severity)
+            state_db.set(state_db.STATE_DB, key, "category", category)
+            state_db.set(state_db.STATE_DB, key, "description", description)
+            db.cfgdb_clients[ns].set_entry('SUPPRESS_ASIC_SDK_HEALTH_EVENT', *suppressions[ns])
+        return db
+
+    def test_show_asic_sdk_health_event_received_multi_asic(self):
+        expected_output = (
+            "asic0:\n"
+            "Date                 Severity    Category    Description\n"
+            "-------------------  ----------  ----------  -------------\n"
+            "2026-12-01 10:00:00  fatal       firmware    asic0 event\n"
+            "asic1:\n"
+            "Date                 Severity    Category    Description\n"
+            "-------------------  ----------  ----------  -------------\n"
+            "2026-12-02 11:00:00  warning     software    asic1 event\n"
+        )
+        runner = CliRunner()
+        db = self.setup_db()
+
+        result = runner.invoke(show.cli.commands["asic-sdk-health-event"].commands["received"], [], obj=db)
+        assert result.exit_code == 0
+        assert result.output == expected_output
+
+    def test_show_asic_sdk_health_event_suppress_configuration_multi_asic(self):
+        expected_output = (
+            "asic0:\n"
+            "Severity    Suppressed category-list      Max events\n"
+            "----------  --------------------------  ------------\n"
+            "fatal       software                              10\n"
+            "asic1:\n"
+            "Severity    Suppressed category-list    Max events\n"
+            "----------  --------------------------  ------------\n"
+            "warning     firmware                    unlimited\n"
+        )
+        runner = CliRunner()
+        db = self.setup_db()
+
+        result = runner.invoke(
+            show.cli.commands["asic-sdk-health-event"].commands["suppress-configuration"], [], obj=db)
+        assert result.exit_code == 0
+        assert result.output == expected_output

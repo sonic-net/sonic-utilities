@@ -2971,7 +2971,6 @@ def suppress_configuration(db, namespace):
         masic = False
 
     header = ['Severity', 'Suppressed category-list', "Max events"]
-    body = []
 
     supported = False
 
@@ -2991,6 +2990,7 @@ def suppress_configuration(db, namespace):
         config_db = db.cfgdb_clients[ns]
         suppressSeverities = config_db.get_table('SUPPRESS_ASIC_SDK_HEALTH_EVENT')
 
+        body = []
         for severity in natsorted(suppressSeverities):
             body.append([severity,
                          ','.join(suppressSeverities[severity].get('categories', ['none'])),
@@ -3017,7 +3017,6 @@ def received(db, namespace):
         masic = False
 
     header = ['Date', 'Severity', 'Category', 'Description']
-    body = []
 
     supported = False
 
@@ -3036,6 +3035,7 @@ def received(db, namespace):
 
         event_keys = state_db.keys(db.db.STATE_DB, "ASIC_SDK_HEALTH_EVENT_TABLE|*")
 
+        body = []
         for key in natsorted(event_keys):
             event = state_db.get_all(state_db.STATE_DB, key)
             body.append([key.split('|')[1], event.get('severity'), event.get('category'), event.get('description')])
