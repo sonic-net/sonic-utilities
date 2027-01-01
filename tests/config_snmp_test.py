@@ -422,6 +422,18 @@ class TestSNMPConfigCommands(object):
             assert result.exit_code == 1
             assert 'Location already exists' in result.output
 
+    @patch("config.validated_config_db_connector.device_info.is_yang_config_validation_enabled",
+           mock.Mock(return_value=True))
+    @patch("config.validated_config_db_connector.ValidatedConfigDBConnector.validated_set_entry",
+           mock.Mock(side_effect=ValueError("invalid location")))
+    def test_config_snmp_location_add_yang_validation_failure(self):
+        db = Db()
+        runner = CliRunner()
+        result = runner.invoke(config.config.commands["snmp"].commands["location"].commands["add"],
+                               ["public"], obj=db)
+        assert result.exit_code != 0
+        assert "Failed to set SNMP location. Error: invalid location" in result.output
+
     # Del snmp location tests
     def test_config_snmp_location_del_with_existing_location(self):
         db = Db()

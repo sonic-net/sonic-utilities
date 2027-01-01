@@ -5437,7 +5437,7 @@ def add_location(db, location):
             try:
                 config_db.set_entry('SNMP', 'LOCATION', {'Location': location})
                 click.echo("SNMP Location {} has been added to configuration".format(location))
-            except ValueError:
+            except ValueError as e:
                 ctx = click.get_current_context()
                 ctx.fail("Failed to set SNMP location. Error: {}".format(e))
             try:
@@ -10866,16 +10866,21 @@ def add_mac(db, mac_address):
     log.log_info(f"'static-anycast-gateway mac_address add {mac_address}' executing...")
 
     try:
-        gateway_mac = netaddr.EUI(mac_address)
+        gateway_mac = netaddr.EUI(mac_address, version=48)
     except Exception:
         click.get_current_context().fail(f'static-anycast-gateway MAC address {mac_address} format is not valid.')
+
+    system_mac = db.cfgdb.get_entry('DEVICE_METADATA', 'localhost').get('mac')
+    if system_mac and netaddr.valid_mac(system_mac) and netaddr.EUI(system_mac) == gateway_mac:
+        click.get_current_context().fail(
+            f'static-anycast-gateway MAC address {mac_address} is the system MAC address, not allowed.')
 
     if (gateway_mac.words[0] & 0b01):
         click.get_current_context().fail(
             f'static-anycast-gateway MAC address {mac_address} is multicast, only allow unicast.')
 
     if not db.cfgdb.get_entry('SAG', 'GLOBAL'):
-        db.cfgdb.set_entry('SAG', 'GLOBAL', {'gateway_mac': mac_address})
+        db.cfgdb.set_entry('SAG', 'GLOBAL', {'gateway_mac': gateway_mac.format(netaddr.mac_unix_expanded)})
     else:
         click.get_current_context().fail(
             f'static-anycast-gateway MAC address {mac_address} already exists. Remove it first'

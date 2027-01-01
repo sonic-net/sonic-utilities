@@ -1,4 +1,5 @@
 import os
+import pytest
 from click.testing import CliRunner
 
 import config.main as config
@@ -64,6 +65,40 @@ class TestSag(object):
             f"Output:{result.output}"
         )
         assert {"gateway_mac": "01:11:22:33:44:55"} != db.cfgdb.get_entry("SAG", "GLOBAL")
+
+    @pytest.mark.parametrize("mac_input", ["00-ab-cd-00-30-91", "00ab.cd00.3091", "00abcd003091", "0:ab:cd:0:30:91"])
+    def test_config_add_sag_mac_address_stored_in_colon_format(self, mac_input):
+        runner = CliRunner()
+        db = Db()
+        db.cfgdb.set_entry("SAG", "GLOBAL", None)
+
+        result = runner.invoke(config.config.commands["static-anycast-gateway"].commands["mac_address"].commands["add"],
+                               [mac_input], obj=db)
+        assert result.exit_code == 0, f"sag add mac {mac_input} failed: {result.output}"
+        assert {"gateway_mac": "00:ab:cd:00:30:91"} == db.cfgdb.get_entry("SAG", "GLOBAL")
+
+    def test_config_add_sag_eui64_address(self):
+        runner = CliRunner()
+        db = Db()
+        db.cfgdb.set_entry("SAG", "GLOBAL", None)
+
+        result = runner.invoke(config.config.commands["static-anycast-gateway"].commands["mac_address"].commands["add"],
+                               ["00:11:22:33:44:55:66:77"], obj=db)
+        assert result.exit_code != 0, f"Expected failure for an EUI-64 SAG MAC: {result.output}"
+        assert "format is not valid" in result.output
+        assert not db.cfgdb.get_entry("SAG", "GLOBAL")
+
+    def test_config_add_sag_mac_address_same_as_system_mac(self):
+        runner = CliRunner()
+        db = Db()
+        db.cfgdb.set_entry("SAG", "GLOBAL", None)
+        db.cfgdb.mod_entry("DEVICE_METADATA", "localhost", {"mac": "52:54:00:12:34:56"})
+
+        result = runner.invoke(config.config.commands["static-anycast-gateway"].commands["mac_address"].commands["add"],
+                               ["52-54-00-12-34-56"], obj=db)
+        assert result.exit_code != 0, f"Expected failure for the system MAC as SAG MAC: {result.output}"
+        assert "is the system MAC address" in result.output
+        assert not db.cfgdb.get_entry("SAG", "GLOBAL")
 
     def test_config_del_add_sag_mac_address(self):
         runner = CliRunner()

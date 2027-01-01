@@ -13115,6 +13115,10 @@ This command enables use to add a static-anycast-gateway MAC address
   admin@sonic:~$ sudo config static-anycast-gateway mac_address add 00:11:22:33:44:55
   ```
 
+The command stores the MAC address in CONFIG_DB in the form `xx:xx:xx:xx:xx:xx` (lower case), also when it is given in
+another format such as `00-11-22-33-44-55` or `0011.2233.4455`. It rejects the system MAC address
+(`DEVICE_METADATA|localhost` `mac`).
+
 **config static-anycast-gateway mac_address del**
 
 This command enables user to delete the static-anycast-gateway MAC address.
