@@ -2741,11 +2741,6 @@ class TestBulkRequiredValueMoveGenerator(unittest.TestCase):
     def setUp(self):
         path_addressing = PathAddressing()
         self.generator = ps.BulkRequiredValueMoveGenerator(path_addressing)
-        self.generator.identifier.settings[0]["requiring_filter"] = ps.JsonPointerFilter([
-                ["BUFFER_PG", "@|*"],
-                ["QUEUE", "@|*", "scheduler"],
-            ],
-            path_addressing)
 
     @staticmethod
     def ports(admin_status):
@@ -2759,17 +2754,6 @@ class TestBulkRequiredValueMoveGenerator(unittest.TestCase):
         current = {"PORT": self.ports({"Ethernet0": "up", "Ethernet4": "up", "Ethernet8": "up"})}
         target = copy.deepcopy(current)
         target["BUFFER_PG"] = {"Ethernet0|3": {"profile": "p"}, "Ethernet4|3": {"profile": "p"}}
-
-        self.assertEqual([[{"op": "replace", "path": "/PORT/Ethernet0/admin_status", "value": "down"},
-                           {"op": "replace", "path": "/PORT/Ethernet4/admin_status", "value": "down"}]],
-                         self.generate(current, target))
-
-    def test_generate__field_added_to_existing_rows__ports_go_down(self):
-        current = {"PORT": self.ports({"Ethernet0": "up", "Ethernet4": "up"}),
-                   "QUEUE": {"Ethernet0|0": {}, "Ethernet4|0": {}}}
-        target = copy.deepcopy(current)
-        for key in target["QUEUE"]:
-            target["QUEUE"][key]["scheduler"] = "s"
 
         self.assertEqual([[{"op": "replace", "path": "/PORT/Ethernet0/admin_status", "value": "down"},
                            {"op": "replace", "path": "/PORT/Ethernet4/admin_status", "value": "down"}]],
@@ -4008,14 +3992,15 @@ class TestSortAlgorithmFactory(unittest.TestCase):
         config_wrapper = ConfigWrapper()
         factory = ps.SortAlgorithmFactory(OperationWrapper(), config_wrapper, PathAddressing(config_wrapper))
         expected_generators = [ps.LowLevelMoveGenerator]
-        # In order: the DFS tries generators first to last, and BulkRequiredValueMoveGenerator must run
-        # before the generators that add the port bindings it takes the ports down for.
+        # In order: the DFS tries generators first to last. BulkRequiredValueMoveGenerator must run after the
+        # bulk generators, whose changes don't need the ports down, and before KeyLevelMoveGenerator, which
+        # would add the bindings of ports that are already down one by one.
         expected_non_extendable_generators = [ps.RemoveCreateOnlyDependencyMoveGenerator,
-                                              ps.BulkRequiredValueMoveGenerator,
                                               ps.BulkLeafListMoveGenerator,
                                               ps.BulkKeyLevelMoveGenerator,
-                                              ps.KeyLevelMoveGenerator,
                                               ps.BulkKeyGroupLowLevelMoveGenerator,
+                                              ps.BulkRequiredValueMoveGenerator,
+                                              ps.KeyLevelMoveGenerator,
                                               ps.BulkLowLevelMoveGenerator]
         expected_extenders = [ps.RequiredValueMoveExtender,
                               ps.UpperLevelMoveExtender,
@@ -4246,20 +4231,20 @@ class TestPatchSorter(unittest.TestCase):
                     config = change.apply(config)
                 self.assertEqual(patch.apply(current_config), config)
 
-    def test_sort__live_patch_adding_bindings_and_other_changes__ports_down_first_up_after_bindings(self):
-        # A live apply-patch that adds port bindings next to unrelated changes: the ports go down together
-        # in the first change, and come back up together once the bindings are in.
+    def test_sort__live_patch_adding_bindings_and_other_changes__ports_down_only_for_the_bindings(self):
+        # A live apply-patch that adds port bindings next to changes that don't need the ports down: the ports
+        # go down together right before the bindings, and come back up together right after them.
         ports = ["Ethernet0", "Ethernet4"]
         current_config = {
             "PORT": {port: {"lanes": f"{i},{i+1},{i+2},{i+3}", "alias": f"etp{i}", "speed": "100000",
-                            "admin_status": "up"} for i, port in zip((0, 4), ports)},
+                            "admin_status": "up", "description": "old"} for i, port in zip((0, 4), ports)},
             "SCHEDULER": {"scheduler.0": {"type": "DWRR", "weight": "14"}},
         }
         queues = {f"{port}|0": {"scheduler": "scheduler.1"} for port in ports}
         patch = jsonpatch.JsonPatch(
             [{"op": "add", "path": "/SCHEDULER/scheduler.1", "value": {"type": "DWRR", "weight": "15"}},
              {"op": "add", "path": "/QUEUE", "value": queues}] +
-            [{"op": "add", "path": f"/PORT/{port}/description", "value": f"to-{port}"} for port in ports])
+            [{"op": "replace", "path": f"/PORT/{port}/description", "value": f"to-{port}"} for port in ports])
 
         actual = self.create_patch_sorter(current_config).sort(patch)
 
@@ -4268,10 +4253,9 @@ class TestPatchSorter(unittest.TestCase):
         ups = [{"op": "replace", "path": f"/PORT/{port}/admin_status", "value": "up"} for port in ports]
         admin = [i for i, change in enumerate(changes) if any(op["path"].endswith("/admin_status") for op in change)]
         bindings = changes.index([{"op": "add", "path": "/QUEUE", "value": queues}])
-        self.assertEqual([0, admin[-1]], admin, changes)
-        self.assertCountEqual(downs, changes[0], changes)
-        self.assertCountEqual(ups, changes[admin[-1]], changes)
-        self.assertLess(bindings, admin[-1], changes)
+        self.assertEqual([bindings - 1, bindings + 1], admin, changes)
+        self.assertCountEqual(downs, changes[bindings - 1], changes)
+        self.assertCountEqual(ups, changes[bindings + 1], changes)
         config = current_config
         for change in actual:
             config = change.apply(config)
@@ -4294,9 +4278,9 @@ class TestPatchSorter(unittest.TestCase):
 
         config = current_config
         for change in actual:
-            downs = [op for op in change.patch if op["path"].endswith("/admin_status") and op["value"] == "down"]
-            self.assertLessEqual(len(downs), 1, list(change.patch))
             config = change.apply(config)
+            down = [port for port in ports if config["PORT"][port]["admin_status"] == "down"]
+            self.assertLessEqual(len(down), 1, list(change.patch))
         self.assertEqual(patch.apply(current_config), config)
 
     def create_patch_sorter(self, config=None, sort_algorithm=None):

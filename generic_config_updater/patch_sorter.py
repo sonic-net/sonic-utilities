@@ -1554,7 +1554,7 @@ class BulkKeyLevelMoveGenerator:
 
 class BulkRequiredValueMoveGenerator:
     """
-    Sets every required value the patch needs, in one move group, before the changes that need it.
+    Sets every required value the patch needs, in one move group, right before the changes that need it.
 
     Check RequiredValueIdentifier class description first. A change to a requiring path (e.g. a QUEUE or
     PORT_QOS_MAP binding of a port) is refused by RequiredValueMoveValidator until its required path holds the
@@ -2504,11 +2504,14 @@ class SortAlgorithmFactory:
         move_generators = [LowLevelMoveGenerator(self.path_addressing)]
         # TODO: Enable TableLevelMoveGenerator once it is confirmed whole table can be updated at the same time
         move_non_extendable_generators = [RemoveCreateOnlyDependencyMoveGenerator(self.path_addressing),
-                                          BulkRequiredValueMoveGenerator(self.path_addressing),
                                           BulkLeafListMoveGenerator(self.path_addressing),
                                           BulkKeyLevelMoveGenerator(self.path_addressing),
-                                          KeyLevelMoveGenerator(self.path_addressing),
                                           BulkKeyGroupLowLevelMoveGenerator(self.path_addressing),
+                                          # After the bulk generators, so ports go down only once the bulk changes that
+                                          # don't need it are in. Before KeyLevelMoveGenerator, which would add the
+                                          # bindings of ports that are already down one by one.
+                                          BulkRequiredValueMoveGenerator(self.path_addressing),
+                                          KeyLevelMoveGenerator(self.path_addressing),
                                           BulkLowLevelMoveGenerator(self.path_addressing)]
         move_extenders = [RequiredValueMoveExtender(self.path_addressing, self.operation_wrapper),
                           UpperLevelMoveExtender(),
