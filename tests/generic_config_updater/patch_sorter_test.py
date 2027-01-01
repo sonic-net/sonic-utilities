@@ -4294,31 +4294,41 @@ class TestPatchSorter(unittest.TestCase):
             self.assertLessEqual(len(down), 1, list(change.patch))
         self.assertEqual(patch.apply(current_config), config)
 
-    def test_sort__bindings_added_and_replaced_on_admin_up_ports__no_port_held_down(self):
-        # QUEUE|1 is added and QUEUE|0 replaced on the same admin-up ports: no port may stay down through
+    def test_sort__bindings_added_and_changed_on_admin_up_ports__no_port_held_down(self):
+        # QUEUE|1 is added and QUEUE|0 changed on the same admin-up ports: no port may stay down through
         # steps that only change another port's bindings.
         ports = [f"Ethernet{i}" for i in range(0, 32, 4)]
-        current_config = {
-            "PORT": {port: {"lanes": f"{i},{i+1},{i+2},{i+3}", "alias": f"etp{i}", "speed": "100000",
-                            "admin_status": "up"} for i, port in zip(range(0, 32, 4), ports)},
-            "SCHEDULER": {"scheduler.0": {"type": "DWRR", "weight": "14"},
-                          "scheduler.1": {"type": "DWRR", "weight": "15"}},
-            "QUEUE": {f"{port}|0": {"scheduler": "scheduler.0"} for port in ports},
-        }
-        patch = jsonpatch.JsonPatch(
-            [{"op": "replace", "path": f"/QUEUE/{port}|0/scheduler", "value": "scheduler.1"} for port in ports] +
-            [{"op": "add", "path": f"/QUEUE/{port}|1", "value": {"scheduler": "scheduler.1"}} for port in ports])
+        old_scheduler = {"scheduler": "scheduler.0"}
+        with_wred = {"scheduler": "scheduler.0", "wred_profile": "AZURE_LOSSLESS"}
+        for name, current_entry, target_entry in (
+            ("field replaced", old_scheduler, {"scheduler": "scheduler.1"}),
+            ("field added", old_scheduler, with_wred),
+            ("field removed", with_wred, old_scheduler),
+        ):
+            with self.subTest(name=name):
+                current_config = {
+                    "PORT": {port: {"lanes": f"{i},{i+1},{i+2},{i+3}", "alias": f"etp{i}", "speed": "100000",
+                                    "admin_status": "up"} for i, port in zip(range(0, 32, 4), ports)},
+                    "SCHEDULER": {"scheduler.0": {"type": "DWRR", "weight": "14"},
+                                  "scheduler.1": {"type": "DWRR", "weight": "15"}},
+                    "WRED_PROFILE": {"AZURE_LOSSLESS": {"ecn": "ecn_all", "wred_green_enable": "true"}},
+                    "QUEUE": {f"{port}|0": dict(current_entry) for port in ports},
+                }
+                patch = jsonpatch.JsonPatch(
+                    [{"op": "replace", "path": f"/QUEUE/{port}|0", "value": dict(target_entry)} for port in ports] +
+                    [{"op": "add", "path": f"/QUEUE/{port}|1", "value": {"scheduler": "scheduler.1"}}
+                     for port in ports])
 
-        actual = self.create_patch_sorter(current_config).sort(patch)
+                actual = self.create_patch_sorter(current_config).sort(patch)
 
-        config = current_config
-        down_for = dict.fromkeys(ports, 0)
-        for change in actual:
-            config = change.apply(config)
-            for port in ports:
-                down_for[port] += config["PORT"][port]["admin_status"] == "down"
-        self.assertLessEqual(max(down_for.values()), 3, down_for)
-        self.assertEqual(patch.apply(current_config), config)
+                config = current_config
+                down_for = dict.fromkeys(ports, 0)
+                for change in actual:
+                    config = change.apply(config)
+                    for port in ports:
+                        down_for[port] += config["PORT"][port]["admin_status"] == "down"
+                self.assertLessEqual(max(down_for.values()), 3, down_for)
+                self.assertEqual(patch.apply(current_config), config)
 
     def test_sort__bindings_added_on_admin_up_ports__one_port_at_a_time_only_when_asked(self):
         ports = [f"Ethernet{i}" for i in range(0, 12, 4)]
