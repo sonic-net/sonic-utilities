@@ -11929,6 +11929,11 @@ This command displays switch trimming global configuration.
 
 - Options:
   - _-j,--json_: display in JSON format
+  - _-n,--namespace_: namespace name on multi-ASIC systems. Omit it to display all namespaces.
+
+- Note:
+  - On multi-ASIC systems without _-n,--namespace_, output is grouped by namespace.
+  - With _--json_ and no namespace on multi-ASIC systems, output is printed as one JSON block per namespace rather than a single JSON document.
 
 - Example:
   ```bash
@@ -11972,6 +11977,7 @@ This command is used to manage switch trimming global configuration.
   - _-d,--dscp_: dscp value assigned to a packet after trimming
   - _-t,--tc_: tc value assigned to a packet after trimming
   - _-q,--queue_: queue index to use for transmission of a packet after trimming
+  - _-n,--namespace_: namespace name on multi-ASIC systems. Omit it to configure all namespaces.
 
 - Examples:
   ```bash
@@ -11979,10 +11985,12 @@ This command is used to manage switch trimming global configuration.
   admin@sonic:~$ config switch-trimming global --size '128' --dscp '48' --queue 'dynamic'
   admin@sonic:~$ config switch-trimming global --size '128' --dscp 'from-tc' --tc '6' --queue '6'
   admin@sonic:~$ config switch-trimming global --size '128' --dscp 'from-tc' --tc '6' --queue 'dynamic'
+  admin@sonic:~$ config switch-trimming global -n 'asic0' --size '128'
   ```
 
 - Note:
   - At least one option must be provided
+  - On multi-ASIC systems, the option values are checked against the capabilities of every target namespace; nothing is written if any target namespace does not support them
   - When `--dscp` value is set to `from-tc`, the `--tc` value is used for mapping to DSCP
   - When `--queue` value is set to `dynamic`, the `--dscp` value is used for mapping to the queue
 

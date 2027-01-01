@@ -6,7 +6,9 @@ import click
 import tabulate
 import json
 import utilities_common.cli as clicommon
+import utilities_common.multi_asic as multi_asic_util
 
+from sonic_py_common import multi_asic
 from utilities_common.switch_trimming import (
     CFG_SWITCH_TRIMMING,
     CFG_TRIM_KEY,
@@ -59,83 +61,90 @@ def SWITCH_TRIMMING():
     is_flag=True,
     default=False
 )
+@multi_asic_util.multi_asic_click_option_namespace
 @clicommon.pass_db
 @click.pass_context
-def SWITCH_TRIMMING_GLOBAL(ctx, db, json_format):
+def SWITCH_TRIMMING_GLOBAL(ctx, db, json_format, namespace):
     """ Show switch trimming global configuration """
 
-    header = [
-        "Configuration",
-        "Value"
-    ]
-    body = []
+    for idx, ns in enumerate(multi_asic.get_namespace_list(namespace)):
+        if multi_asic.is_multi_asic() and not namespace:
+            if idx > 0:
+                click.echo()
+            click.echo("Namespace {}:".format(ns))
 
-    table = db.cfgdb.get_table(CFG_SWITCH_TRIMMING)
-    entry = table.get(CFG_TRIM_KEY, {})
+        header = [
+            "Configuration",
+            "Value"
+        ]
+        body = []
 
-    if not entry:
-        click.echo("No configuration is present in CONFIG DB")
-        ctx.exit(0)
+        table = db.cfgdb_clients[ns].get_table(CFG_SWITCH_TRIMMING)
+        entry = table.get(CFG_TRIM_KEY, {})
 
-    if json_format:
-        json_dict = {
-            "size": entry.get("size", "N/A"),
-            "dscp_value": entry.get("dscp_value", "N/A"),
-            "tc_value": entry.get("tc_value", "N/A"),
-            "queue_index": entry.get("queue_index", "N/A")
-        }
-        click.echo(json.dumps(json_dict, indent=4))
-        ctx.exit(0)
+        if not entry:
+            click.echo("No configuration is present in CONFIG DB")
+            continue
 
-    row = [
-        "Packet trimming size",
-        format_attr_value(
-            entry,
-            {
-                'name': 'size',
-                'is-leaf-list': False
+        if json_format:
+            json_dict = {
+                "size": entry.get("size", "N/A"),
+                "dscp_value": entry.get("dscp_value", "N/A"),
+                "tc_value": entry.get("tc_value", "N/A"),
+                "queue_index": entry.get("queue_index", "N/A")
             }
-        )
-    ]
-    body.append(row)
+            click.echo(json.dumps(json_dict, indent=4))
+            continue
 
-    row = [
-        "Packet trimming DSCP value",
-        format_attr_value(
-            entry,
-            {
-                'name': 'dscp_value',
-                'is-leaf-list': False
-            }
-        )
-    ]
-    body.append(row)
+        row = [
+            "Packet trimming size",
+            format_attr_value(
+                entry,
+                {
+                    'name': 'size',
+                    'is-leaf-list': False
+                }
+            )
+        ]
+        body.append(row)
 
-    row = [
-        "Packet trimming TC value",
-        format_attr_value(
-            entry,
-            {
-                'name': 'tc_value',
-                'is-leaf-list': False
-            }
-        )
-    ]
-    body.append(row)
+        row = [
+            "Packet trimming DSCP value",
+            format_attr_value(
+                entry,
+                {
+                    'name': 'dscp_value',
+                    'is-leaf-list': False
+                }
+            )
+        ]
+        body.append(row)
 
-    row = [
-        "Packet trimming queue index",
-        format_attr_value(
-            entry,
-            {
-                'name': 'queue_index',
-                'is-leaf-list': False
-            }
-        )
-    ]
-    body.append(row)
+        row = [
+            "Packet trimming TC value",
+            format_attr_value(
+                entry,
+                {
+                    'name': 'tc_value',
+                    'is-leaf-list': False
+                }
+            )
+        ]
+        body.append(row)
 
-    click.echo(tabulate.tabulate(body, header, "grid"))
+        row = [
+            "Packet trimming queue index",
+            format_attr_value(
+                entry,
+                {
+                    'name': 'queue_index',
+                    'is-leaf-list': False
+                }
+            )
+        ]
+        body.append(row)
+
+        click.echo(tabulate.tabulate(body, header, "grid"))
 
 
 def register(cli):

@@ -277,3 +277,183 @@ class TestTrimming:
 
         assert result.output == output[format]
         assert result.exit_code == SUCCESS
+
+
+@pytest.mark.usefixtures("setup_multi_asic_env")
+class TestTrimmingMultiAsic:
+    @classmethod
+    def setup_class(cls):
+        logger.info("Setup class: {}".format(cls.__name__))
+        # A dedicated DB file replaces the DB of every namespace
+        dbconnector.dedicated_dbs.clear()
+
+    @classmethod
+    def teardown_class(cls):
+        logger.info("Teardown class: {}".format(cls.__name__))
+
+    @staticmethod
+    def set_capabilities(db, ns, capable="true", dscp_mode="DSCP_VALUE,FROM_TC"):
+        state_db = db.db_clients[ns]
+        key = "SWITCH_CAPABILITY|switch"
+
+        state_db.set(state_db.STATE_DB, key, "SWITCH_TRIMMING_CAPABLE", capable)
+        state_db.set(state_db.STATE_DB, key, "SWITCH|PACKET_TRIMMING_DSCP_RESOLUTION_MODE", dscp_mode)
+        state_db.set(state_db.STATE_DB, key, "SWITCH|PACKET_TRIMMING_QUEUE_RESOLUTION_MODE", "STATIC,DYNAMIC")
+
+    # ---------- CONFIG CONFIG SWITCH-TRIMMING GLOBAL ---------- #
+
+    @pytest.mark.parametrize(
+        "ns_args,target_ns_list", [
+            pytest.param(
+                [], ["asic0", "asic1"],
+                id="all-namespaces"
+            ),
+            pytest.param(
+                ["-n", "asic1"], ["asic1"],
+                id="asic1"
+            )
+        ]
+    )
+    def test_config_trimming(self, ns_args, target_ns_list):
+        db = Db()
+        runner = CliRunner()
+
+        for ns in ["asic0", "asic1"]:
+            self.set_capabilities(db, ns)
+
+        result = runner.invoke(
+            config.config.commands["switch-trimming"].commands["global"],
+            ns_args + ["--size", "256", "--dscp", "48", "--queue", "6"], obj=db
+        )
+
+        logger.debug("\n" + result.output)
+        logger.debug(result.exit_code)
+
+        assert result.exit_code == SUCCESS
+
+        for ns in ["", "asic0", "asic1"]:
+            entry = db.cfgdb_clients[ns].get_entry("SWITCH_TRIMMING", "GLOBAL")
+            if ns in target_ns_list:
+                assert entry == {"size": "256", "dscp_value": "48", "queue_index": "6"}
+            else:
+                assert entry == {}
+
+    @pytest.mark.parametrize(
+        "asic1_cap,option,pattern", [
+            pytest.param(
+                {"capable": "false"},
+                ["--size", "256"],
+                "Failed to configure switch trimming: operation is not supported",
+                id="not-supported"
+            ),
+            pytest.param(
+                {"dscp_mode": "FROM_TC"},
+                ["--dscp", "48"],
+                ": symmetric dscp resolution mode is not supported",
+                id="dscp-symmetric"
+            )
+        ]
+    )
+    def test_config_trimming_neg(self, asic1_cap, option, pattern):
+        db = Db()
+        runner = CliRunner()
+
+        self.set_capabilities(db, "asic0")
+        self.set_capabilities(db, "asic1", **asic1_cap)
+
+        result = runner.invoke(
+            config.config.commands["switch-trimming"].commands["global"],
+            option, obj=db
+        )
+
+        logger.debug("\n" + result.output)
+        logger.debug(result.exit_code)
+
+        assert pattern in result.output
+        assert result.exit_code == ERROR2
+
+        for ns in ["asic0", "asic1"]:
+            assert db.cfgdb_clients[ns].get_entry("SWITCH_TRIMMING", "GLOBAL") == {}
+
+        # asic0 alone supports the configuration: -n is handled before the other options
+        result = runner.invoke(
+            config.config.commands["switch-trimming"].commands["global"],
+            option + ["-n", "asic0"], obj=db
+        )
+
+        logger.debug("\n" + result.output)
+        logger.debug(result.exit_code)
+
+        assert result.exit_code == SUCCESS
+        assert db.cfgdb_clients["asic0"].get_entry("SWITCH_TRIMMING", "GLOBAL")
+        assert db.cfgdb_clients["asic1"].get_entry("SWITCH_TRIMMING", "GLOBAL") == {}
+
+    @pytest.mark.parametrize(
+        "ns_args,asic1_dscp_mode,pattern", [
+            pytest.param(
+                [], "FROM_TC",
+                "-d, --dscp from-tc",
+                id="dscp-asymmetric-only"
+            ),
+            pytest.param(
+                ["-n", "asic1"], "DSCP_VALUE",
+                "-d, --dscp INTEGER",
+                id="asic1-dscp-symmetric-only"
+            )
+        ]
+    )
+    def test_show_trimming_meta(self, ns_args, asic1_dscp_mode, pattern):
+        db = Db()
+        runner = CliRunner()
+
+        self.set_capabilities(db, "asic0", dscp_mode="FROM_TC")
+        self.set_capabilities(db, "asic1", dscp_mode=asic1_dscp_mode)
+
+        result = runner.invoke(
+            config.config.commands["switch-trimming"].commands["global"],
+            ns_args + ["--help"], obj=db
+        )
+
+        logger.debug("\n" + result.output)
+        logger.debug(result.exit_code)
+
+        assert pattern in result.output
+        assert result.exit_code == SUCCESS
+
+    # ---------- SHOW SWITCH-TRIMMING GLOBAL ---------- #
+
+    @pytest.mark.parametrize(
+        "args,output", [
+            pytest.param(
+                [],
+                assert_show_output.show_trim_multi_asic,
+                id="all-namespaces"
+            ),
+            pytest.param(
+                ["-n", "asic0", "--json"],
+                assert_show_output.show_trim_partial_json,
+                id="asic0-json"
+            ),
+            pytest.param(
+                ["-n", "asic1"],
+                assert_show_output.show_trim_empty,
+                id="asic1-empty"
+            )
+        ]
+    )
+    def test_show_trimming(self, args, output):
+        db = Db()
+        runner = CliRunner()
+
+        db.cfgdb_clients["asic0"].set_entry("SWITCH_TRIMMING", "GLOBAL", {"size": "200", "dscp_value": "20"})
+
+        result = runner.invoke(
+            show.cli.commands["switch-trimming"].commands["global"],
+            args, obj=db
+        )
+
+        logger.debug("\n" + result.output)
+        logger.debug(result.exit_code)
+
+        assert result.output == output
+        assert result.exit_code == SUCCESS
