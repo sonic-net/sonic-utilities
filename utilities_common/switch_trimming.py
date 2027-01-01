@@ -1,5 +1,6 @@
 from utilities_common import db
 
+from sonic_py_common import multi_asic
 from swsscommon.swsscommon import CFG_SWITCH_TRIMMING_TABLE_NAME as CFG_SWITCH_TRIMMING  # noqa: F401
 from swsscommon.swsscommon import STATE_SWITCH_CAPABILITY_TABLE_NAME as STATE_SWITCH_CAPABILITY  # noqa: F401
 
@@ -39,9 +40,10 @@ SYSLOG_IDENTIFIER = "switch_trimming"
 # Helpers -------------------------------------------------------------------------------------------------------------
 #
 
-def get_db(ctx):
-    """ Get DB object """
-    return ctx.find_object(db.Db).db
+def get_db_list(ctx):
+    """ Get DB objects of the target namespaces: the one given with -n, else all """
+    db_clients = ctx.find_object(db.Db).db_clients
+    return [db_clients[ns] for ns in multi_asic.get_namespace_list(ctx.params.get("namespace"))]
 
 
 def to_str(obj_dict):
