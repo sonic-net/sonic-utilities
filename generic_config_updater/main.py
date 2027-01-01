@@ -44,6 +44,11 @@ logger = logging.getLogger(__name__)
 
 # Constants
 DEFAULT_CONFIG_DB_FILE = '/etc/sonic/config_db.json'
+ONE_PORT_AT_A_TIME_HELP = (
+    'When ports that are up have to go admin down for new QoS or buffer '
+    'bindings, take them down one at a time instead of all together. The next '
+    'port goes down without waiting for the previous link to come back up.'
+)
 
 
 # ---------------------------------------------------------------------------
@@ -251,7 +256,7 @@ def validate_patch(patch_ops, all_running_config):
 def apply_patch_for_scope(scope_changes, results, config_format,
                           verbose, dry_run,
                           ignore_non_yang_tables, ignore_path,
-                          trace_io=None):
+                          trace_io=None, one_port_at_a_time=False):
     """Apply a patch for a single ASIC scope and record the outcome in
     *results* (a shared dict)."""
     scope, changes = scope_changes
@@ -274,6 +279,7 @@ def apply_patch_for_scope(scope_changes, results, config_format,
             ignore_non_yang_tables,
             ignore_path,
             trace_io=trace_io,
+            one_port_at_a_time=one_port_at_a_time,
         )
         results[scope_for_log] = {"success": True, "message": "Success"}
         logger.info("apply-patch succeeded for %s", scope_for_log)
@@ -293,7 +299,8 @@ def _apply_patch_wrapper(args):
 
 def apply_patch_from_file(patch_file_path, config_format_name, verbose,
                           dry_run, parallel, ignore_non_yang_tables,
-                          ignore_path, preprocess=True, trace_io=None):
+                          ignore_path, preprocess=True, trace_io=None,
+                          one_port_at_a_time=False):
     """Read a JSON-Patch file and apply it — the single implementation
     used by all entry points. Requires exclusive access to sampling configuration.
 
@@ -317,6 +324,9 @@ def apply_patch_from_file(patch_file_path, config_format_name, verbose,
     trace_io : IO, optional
         Writable file-like object for writing the patch-sorter decision path
         trace as JSON.  ``None`` (default) disables tracing.
+    one_port_at_a_time : bool
+        If *True*, take the ports that are up and get new bindings admin down
+        one at a time in each scope, instead of all in one change.
 
     Raises
     ------
@@ -372,7 +382,8 @@ def apply_patch_from_file(patch_file_path, config_format_name, verbose,
         with concurrent.futures.ThreadPoolExecutor() as executor:
             arguments = [
                 (sc, results, config_format, verbose, dry_run,
-                 ignore_non_yang_tables, ignore_path, trace_io)
+                 ignore_non_yang_tables, ignore_path, trace_io,
+                 one_port_at_a_time)
                 for sc in changes_by_scope.items()
             ]
             futures = [
@@ -385,7 +396,7 @@ def apply_patch_from_file(patch_file_path, config_format_name, verbose,
             apply_patch_for_scope(
                 scope_changes, results, config_format,
                 verbose, dry_run, ignore_non_yang_tables, ignore_path,
-                trace_io,
+                trace_io, one_port_at_a_time,
             )
 
     # 5. Aggregate results
@@ -528,6 +539,7 @@ def apply_patch(args):
             ignore_path=args.ignore_path,
             preprocess=True,
             trace_io=trace_file,
+            one_port_at_a_time=args.one_port_at_a_time,
         )
 
         print_success("Patch applied successfully.")
@@ -554,6 +566,7 @@ def replace_config(args):
         updater.replace(
             target_config, config_format, args.verbose, False,
             args.ignore_non_yang_tables, args.ignore_path,
+            one_port_at_a_time=args.one_port_at_a_time,
         )
 
         print_success("Configuration replaced successfully.")
@@ -600,6 +613,7 @@ def rollback_config(args):
         updater.rollback(
             args.checkpoint_name, args.verbose, False,
             args.ignore_non_yang_tables, args.ignore_path,
+            one_port_at_a_time=args.one_port_at_a_time,
         )
 
         print_success(
@@ -707,6 +721,10 @@ Examples:
              '(JsonPointer)',
     )
     p.add_argument(
+        '--one-port-at-a-time', action='store_true',
+        help=ONE_PORT_AT_A_TIME_HELP,
+    )
+    p.add_argument(
         '-t', '--path-trace',
         metavar='FILE',
         default=None,
@@ -735,6 +753,10 @@ Examples:
         '-i', '--ignore-path', action='append', default=[],
         help='Ignore validation for config specified by given path '
              '(JsonPointer)',
+    )
+    p.add_argument(
+        '--one-port-at-a-time', action='store_true',
+        help=ONE_PORT_AT_A_TIME_HELP,
     )
 
     # ---- save ----
@@ -770,6 +792,10 @@ Examples:
         '-i', '--ignore-path', action='append', default=[],
         help='Ignore validation for config specified by given path '
              '(JsonPointer)',
+    )
+    p.add_argument(
+        '--one-port-at-a-time', action='store_true',
+        help=ONE_PORT_AT_A_TIME_HELP,
     )
 
     return parser

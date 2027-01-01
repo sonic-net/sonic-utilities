@@ -1571,7 +1571,8 @@ class BulkRequiredValueMoveGenerator:
     Only bindings being added are covered, on ports the patch creates and on ports that exist alike: every
     affected port goes down in this one group, so a patch adding bindings to admin-up ports of a live box takes
     them all down together. Replacing or removing bindings that exist is left to the extender, which still
-    takes those ports down one per step.
+    takes those ports down one per step. So are added bindings when the sorter is asked for one port at a time,
+    see SortAlgorithmFactory.
     """
     def __init__(self, path_addressing):
         self.path_addressing = path_addressing
@@ -2495,10 +2496,11 @@ class Algorithm(Enum):
 
 
 class SortAlgorithmFactory:
-    def __init__(self, operation_wrapper, config_wrapper, path_addressing):
+    def __init__(self, operation_wrapper, config_wrapper, path_addressing, one_port_at_a_time=False):
         self.operation_wrapper = operation_wrapper
         self.config_wrapper = config_wrapper
         self.path_addressing = path_addressing
+        self.one_port_at_a_time = one_port_at_a_time
 
     def create(self, algorithm=Algorithm.DFS, path_trace: bool = False):
         move_generators = [LowLevelMoveGenerator(self.path_addressing)]
@@ -2513,6 +2515,10 @@ class SortAlgorithmFactory:
                                           BulkRequiredValueMoveGenerator(self.path_addressing),
                                           KeyLevelMoveGenerator(self.path_addressing),
                                           BulkLowLevelMoveGenerator(self.path_addressing)]
+        if self.one_port_at_a_time:
+            # Without the group, RequiredValueMoveExtender takes each port down in its own change.
+            move_non_extendable_generators = [generator for generator in move_non_extendable_generators
+                                              if not isinstance(generator, BulkRequiredValueMoveGenerator)]
         move_extenders = [RequiredValueMoveExtender(self.path_addressing, self.operation_wrapper),
                           UpperLevelMoveExtender(),
                           DeleteInsteadOfReplaceMoveExtender(),
@@ -2540,11 +2546,12 @@ class SortAlgorithmFactory:
 
 
 class StrictPatchSorter:
-    def __init__(self, config_wrapper, patch_wrapper, inner_patch_sorter=None):
+    def __init__(self, config_wrapper, patch_wrapper, inner_patch_sorter=None, one_port_at_a_time=False):
         self.logger = genericUpdaterLogging.get_logger(title="Patch Sorter - Strict", print_all_to_console=True)
         self.config_wrapper = config_wrapper
         self.patch_wrapper = patch_wrapper
-        self.inner_patch_sorter = inner_patch_sorter if inner_patch_sorter else PatchSorter(config_wrapper, patch_wrapper)
+        self.inner_patch_sorter = inner_patch_sorter if inner_patch_sorter else \
+            PatchSorter(config_wrapper, patch_wrapper, one_port_at_a_time=one_port_at_a_time)
 
     def sort(self, patch, algorithm=Algorithm.DFS, trace_io: Optional[IO] = None):
         current_config = self.config_wrapper.get_config_db_as_json()
@@ -2734,13 +2741,15 @@ class ChangeWrapper:
         return adjusted_changes
 
 class NonStrictPatchSorter:
-    def __init__(self, config_wrapper, patch_wrapper, config_splitter, change_wrapper=None, patch_sorter=None):
+    def __init__(self, config_wrapper, patch_wrapper, config_splitter, change_wrapper=None, patch_sorter=None,
+                 one_port_at_a_time=False):
         self.logger = genericUpdaterLogging.get_logger(title="Patch Sorter - Non-Strict", print_all_to_console=True)
         self.config_wrapper = config_wrapper
         self.patch_wrapper = patch_wrapper
         self.config_splitter = config_splitter
         self.change_wrapper = change_wrapper if change_wrapper else ChangeWrapper(patch_wrapper, config_splitter)
-        self.inner_patch_sorter = patch_sorter if patch_sorter else PatchSorter(config_wrapper, patch_wrapper)
+        self.inner_patch_sorter = patch_sorter if patch_sorter else \
+            PatchSorter(config_wrapper, patch_wrapper, one_port_at_a_time=one_port_at_a_time)
 
     def sort(self, patch, algorithm=Algorithm.DFS, trace_io: Optional[IO] = None):
         current_config = self.config_wrapper.get_config_db_as_json()
@@ -2795,13 +2804,13 @@ class NonStrictPatchSorter:
         return changes
 
 class PatchSorter:
-    def __init__(self, config_wrapper, patch_wrapper, sort_algorithm_factory=None):
+    def __init__(self, config_wrapper, patch_wrapper, sort_algorithm_factory=None, one_port_at_a_time=False):
         self.config_wrapper = config_wrapper
         self.patch_wrapper = patch_wrapper
         self.operation_wrapper = OperationWrapper()
         self.path_addressing = PathAddressing(self.config_wrapper)
         self.sort_algorithm_factory = sort_algorithm_factory if sort_algorithm_factory else \
-            SortAlgorithmFactory(self.operation_wrapper, config_wrapper, self.path_addressing)
+            SortAlgorithmFactory(self.operation_wrapper, config_wrapper, self.path_addressing, one_port_at_a_time)
         self.logger = genericUpdaterLogging.get_logger(title="Patch Sorter", print_all_to_console=True)
 
     def sort(self, patch, algorithm=Algorithm.DFS, preloaded_current_config=None, trace_io: Optional[IO] = None):

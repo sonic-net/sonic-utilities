@@ -3987,6 +3987,17 @@ class TestSortAlgorithmFactory(unittest.TestCase):
     def test_memoization_sorter(self):
         self.verify(ps.Algorithm.MEMOIZATION, ps.MemoizationSorter)
 
+    def test_one_port_at_a_time__only_the_group_that_takes_ports_down_is_left_out(self):
+        def non_extendable_generators(**kwargs):
+            config_wrapper = ConfigWrapper()
+            factory = ps.SortAlgorithmFactory(
+                OperationWrapper(), config_wrapper, PathAddressing(config_wrapper), **kwargs)
+            return [type(item) for item in factory.create().move_wrapper.move_non_extendable_generators]
+
+        expected = non_extendable_generators()
+        expected.remove(ps.BulkRequiredValueMoveGenerator)
+        self.assertEqual(expected, non_extendable_generators(one_port_at_a_time=True))
+
     def verify(self, algo, algo_class):
         # Arrange
         config_wrapper = ConfigWrapper()
@@ -4283,7 +4294,39 @@ class TestPatchSorter(unittest.TestCase):
             self.assertLessEqual(len(down), 1, list(change.patch))
         self.assertEqual(patch.apply(current_config), config)
 
-    def create_patch_sorter(self, config=None, sort_algorithm=None):
+    def test_sort__bindings_added_on_admin_up_ports__one_port_at_a_time_only_when_asked(self):
+        ports = [f"Ethernet{i}" for i in range(0, 12, 4)]
+        current_config = {
+            "PORT": {port: {"lanes": f"{i},{i+1},{i+2},{i+3}", "alias": f"etp{i}", "speed": "100000",
+                            "admin_status": "up", "description": "old"} for i, port in zip(range(0, 12, 4), ports)},
+            "SCHEDULER": {"scheduler.0": {"type": "DWRR", "weight": "14"}},
+        }
+        new_queue_table = [{"op": "add", "path": "/QUEUE",
+                            "value": {f"{port}|{q}": {"scheduler": "scheduler.0"} for port in ports for q in (0, 1)}}]
+        live_patch = new_queue_table + [
+            {"op": "add", "path": "/SCHEDULER/scheduler.1", "value": {"type": "DWRR", "weight": "15"}},
+            {"op": "add", "path": "/DSCP_TO_TC_MAP", "value": {"AZURE": {"0": "1"}}},
+            {"op": "add", "path": "/PORT_QOS_MAP", "value": {port: {"dscp_to_tc_map": "AZURE"} for port in ports}},
+        ] + [{"op": "replace", "path": f"/PORT/{port}/description", "value": "new"} for port in ports]
+
+        for name, operations in {"new table": new_queue_table, "live patch": live_patch}.items():
+            for one_port_at_a_time, expected_most_down in ((False, len(ports)), (True, 1)):
+                with self.subTest(name=name, one_port_at_a_time=one_port_at_a_time):
+                    patch = jsonpatch.JsonPatch(operations)
+                    sorter = self.create_patch_sorter(current_config, one_port_at_a_time=one_port_at_a_time)
+
+                    actual = sorter.sort(patch)
+
+                    config = current_config
+                    most_down = 0
+                    for change in actual:
+                        config = change.apply(config)
+                        down = [port for port in ports if config["PORT"][port]["admin_status"] == "down"]
+                        most_down = max(most_down, len(down))
+                    self.assertEqual(expected_most_down, most_down, [list(change.patch) for change in actual])
+                    self.assertEqual(patch.apply(current_config), config)
+
+    def create_patch_sorter(self, config=None, sort_algorithm=None, one_port_at_a_time=False):
         if config is None:
             config=Files.CROPPED_CONFIG_DB_AS_JSON
         config_wrapper = self.config_wrapper
@@ -4291,7 +4334,8 @@ class TestPatchSorter(unittest.TestCase):
         patch_wrapper = PatchWrapper(config_wrapper)
         operation_wrapper = OperationWrapper()
         path_addressing= ps.PathAddressing(config_wrapper)
-        sort_algorithm_factory = ps.SortAlgorithmFactory(operation_wrapper, config_wrapper, path_addressing)
+        sort_algorithm_factory = ps.SortAlgorithmFactory(operation_wrapper, config_wrapper, path_addressing,
+                                                         one_port_at_a_time)
         if sort_algorithm:
             sort_algorithm_factory.create = MagicMock(return_value=sort_algorithm)
 
