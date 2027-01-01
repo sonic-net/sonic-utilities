@@ -1570,9 +1570,15 @@ class BulkRequiredValueMoveGenerator:
 
     Only bindings being added are covered, on ports the patch creates and on ports that exist alike: every
     affected port goes down in this one group, so a patch adding bindings to admin-up ports of a live box takes
-    them all down together. Replacing or removing bindings that exist is left to the extender, which still
-    takes those ports down one per step. So are added bindings when the sorter is asked for one port at a time,
-    see SortAlgorithmFactory.
+    them all down together. Ports whose existing bindings are only replaced or removed are left to the extender,
+    which takes them down one per step.
+
+    Once no added binding needs a port down, the field changes to existing bindings whose required values are
+    met are offered as one group. Without it, a patch that adds and replaces bindings of the same ports would
+    replace them one port per step while the other ports wait admin down.
+
+    Added bindings are left to the extender too when the sorter is asked for one port at a time, see
+    SortAlgorithmFactory.
     """
     def __init__(self, path_addressing):
         self.path_addressing = path_addressing
@@ -1593,13 +1599,34 @@ class BulkRequiredValueMoveGenerator:
                 if self.identifier.is_required_value_unmet(current_config, required_path, required_value):
                     required[required_path] = required_value
 
-        if not required:
-            return
-
         group = JsonMoveGroup(self.__class__.__name__)
         for required_path, required_value in required.items():
             group.append(JsonMove.from_operation({"op": "replace", "path": required_path, "value": required_value}))
-        yield group
+        if not required:
+            self._append_field_changes(group, data, current_config, target_config)
+        if len(group):
+            yield group
+
+    def _append_field_changes(self, group, data, current_config, target_config):
+        for path in data:
+            current_entry = self.path_addressing.get_from_path(current_config, path)
+            target_entry = self.path_addressing.get_from_path(target_config, path)
+            if current_entry is None or target_entry is None or current_entry == target_entry:
+                continue
+            if any(self.identifier.is_required_value_unmet(current_config, required_path, required_value)
+                   for required_path, required_value in data[path]):
+                continue
+            tokens = self.path_addressing.get_path_tokens(path)
+            for field in sorted(current_entry.keys() | target_entry.keys()):
+                if current_entry.get(field) == target_entry.get(field):
+                    continue
+                operation = {"path": self.path_addressing.create_path(tokens + [field])}
+                if field not in target_entry:
+                    operation["op"] = "remove"
+                else:
+                    operation["op"] = "replace" if field in current_entry else "add"
+                    operation["value"] = target_entry[field]
+                group.append(JsonMove.from_operation(operation))
 
 
 class BulkKeyGroupLowLevelMoveGenerator:
