@@ -452,3 +452,56 @@ reboot_dpu dpu0 DPU
 '''
     result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
     assert result.returncode != 0
+
+def _run_midplane_dhcp_gate(tmp_path, state, restore_exit_code):
+    command_log = tmp_path / "command.log"
+    script = f"""
+EXIT_SUCCESS=0
+EXIT_ERROR=1
+source "{SCRIPT}"
+debug() {{ :; }}
+sonic-db-cli() {{
+    printf 'sonic-db-cli %s\n' "$*" >> "{command_log}"
+    printf '%s\n' "$MIDPLANE_TEST_STATE"
+}}
+config() {{
+    printf 'config %s\n' "$*" >> "{command_log}"
+    return 0
+}}
+disable_midplane_dhcp_for_reboot
+restore_midplane_dhcp_on_failure "$MIDPLANE_TEST_RC"
+"""
+    env = os.environ.copy()
+    env["MIDPLANE_TEST_STATE"] = state
+    env["MIDPLANE_TEST_RC"] = str(restore_exit_code)
+    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=60)
+    calls = command_log.read_text().splitlines() if command_log.exists() else []
+    return result, calls
+
+
+def test_midplane_dhcp_disabled_before_reboot(tmp_path):
+    result, calls = _run_midplane_dhcp_gate(tmp_path, "enabled", 0)
+    assert result.returncode == 0
+    assert calls == [
+        "sonic-db-cli CONFIG_DB HGET DHCP_SERVER_IPV4|bridge-midplane state",
+        "config dhcp_server ipv4 disable bridge-midplane",
+    ]
+
+
+def test_midplane_dhcp_restored_on_failed_reboot(tmp_path):
+    result, calls = _run_midplane_dhcp_gate(tmp_path, "enabled", 1)
+    assert result.returncode == 1
+    assert calls == [
+        "sonic-db-cli CONFIG_DB HGET DHCP_SERVER_IPV4|bridge-midplane state",
+        "config dhcp_server ipv4 disable bridge-midplane",
+        "config dhcp_server ipv4 enable bridge-midplane",
+    ]
+
+
+def test_midplane_dhcp_untouched_when_already_disabled(tmp_path):
+    result, calls = _run_midplane_dhcp_gate(tmp_path, "disabled", 1)
+    assert result.returncode == 1
+    assert calls == [
+        "sonic-db-cli CONFIG_DB HGET DHCP_SERVER_IPV4|bridge-midplane state",
+    ]
+
