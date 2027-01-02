@@ -1643,7 +1643,7 @@ def cli_sroute_to_config(ctx, command_str, strict_nh = True):
         if 'prefix' in prefix_str and 'vrf' in prefix_str:
             # prefix_str: ['prefix', 'vrf', Vrf-name, ip]
             vrf_name = prefix_str[2]
-            if not is_vrf_exists(config_db, vrf_name):
+            if vrf_name != "default" and not is_vrf_exists(config_db, vrf_name):
                 ctx.fail("VRF %s does not exist!"%(vrf_name))
             ip_prefix = prefix_str[3]
         elif 'prefix' in prefix_str:
@@ -1658,7 +1658,7 @@ def cli_sroute_to_config(ctx, command_str, strict_nh = True):
         if 'vrf' in nexthop_str:
             # extract nexthop vrf
             for vrf in nexthop_str[2].split(','):
-                if not is_vrf_exists(config_db, vrf):
+                if vrf != "default" and not is_vrf_exists(config_db, vrf):
                     ctx.fail("Nexthop VRF %s does not exist!" % (vrf))
             config_entry["nexthop-vrf"] = nexthop_str[2]
             idx = 3

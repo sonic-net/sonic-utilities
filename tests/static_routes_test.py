@@ -141,6 +141,30 @@ class TestStaticRoutes(object):
         print(result.exit_code, result.output)
         assert not ('Vrf-BLUE', '2.2.3.4/32') in db.cfgdb.get_table('STATIC_ROUTE')
 
+    def test_default_vrf_static_route(self):
+        db = Db()
+        runner = CliRunner()
+        obj = {'config_db': db.cfgdb}
+
+        # config route add prefix vrf default 2.2.3.4/32 nexthop vrf Vrf1 30.0.0.6
+        result = runner.invoke(config.config.commands["vrf"].commands["add"], ["Vrf1"], obj=obj)
+        print(result.exit_code, result.output)
+        result = runner.invoke(config.config.commands["route"].commands["add"],
+                               ["prefix", "vrf", "default", "2.2.3.4/32", "nexthop", "vrf", "Vrf1", "30.0.0.6"],
+                               obj=obj)
+        print(result.exit_code, result.output)
+        assert ('default', '2.2.3.4/32') in db.cfgdb.get_table('STATIC_ROUTE')
+        assert db.cfgdb.get_entry('STATIC_ROUTE', 'default|2.2.3.4/32') == \
+            {'nexthop': '30.0.0.6', 'blackhole': 'false',
+             'distance': '0', 'ifname': '', 'nexthop-vrf': 'Vrf1'}
+
+        # config route del prefix vrf default 2.2.3.4/32 nexthop vrf Vrf1 30.0.0.6
+        result = runner.invoke(config.config.commands["route"].commands["del"],
+                               ["prefix", "vrf", "default", "2.2.3.4/32", "nexthop", "vrf", "Vrf1", "30.0.0.6"],
+                               obj=obj)
+        print(result.exit_code, result.output)
+        assert not ('default', '2.2.3.4/32') in db.cfgdb.get_table('STATIC_ROUTE')
+
     def test_dest_vrf_static_route(self):
         db = Db()
         runner = CliRunner()
@@ -185,6 +209,31 @@ class TestStaticRoutes(object):
                                 "nexthop", "vrf", "Vrf-RED", "30.0.0.6"], obj=obj)
         print(result.exit_code, result.output)
         assert not ('3.2.3.4/32') in db.cfgdb.get_table('STATIC_ROUTE')
+
+    def test_dest_default_vrf_static_route(self):
+        db = Db()
+        runner = CliRunner()
+        obj = {'config_db': db.cfgdb}
+
+        # config route add prefix vrf Vrf1 3.2.3.4/32 nexthop vrf default 30.0.0.6
+        result = runner.invoke(config.config.commands["vrf"].commands["add"], ["Vrf1"], obj=obj)
+        print(result.exit_code, result.output)
+        result = runner.invoke(config.config.commands["route"].commands["add"],
+                               ["prefix", "vrf", "Vrf1", "3.2.3.4/32", "nexthop", "vrf", "default", "30.0.0.6"],
+                               obj=obj)
+        print(result.exit_code, result.output)
+        print(db.cfgdb.get_table('STATIC_ROUTE'))
+        assert ('Vrf1', '3.2.3.4/32') in db.cfgdb.get_table('STATIC_ROUTE')
+        assert db.cfgdb.get_entry('STATIC_ROUTE', 'Vrf1|3.2.3.4/32') == \
+            {'nexthop': '30.0.0.6', 'nexthop-vrf': 'default',
+             'blackhole': 'false', 'distance': '0', 'ifname': ''}
+
+        # config route del prefix vrf Vrf1 3.2.3.4/32 nexthop vrf default 30.0.0.6
+        result = runner.invoke(config.config.commands["route"].commands["del"],
+                               ["prefix", "vrf", "Vrf1", "3.2.3.4/32", "nexthop", "vrf", "default", "30.0.0.6"],
+                               obj=obj)
+        print(result.exit_code, result.output)
+        assert not ('Vrf1', '3.2.3.4/32') in db.cfgdb.get_table('STATIC_ROUTE')
 
     def test_nonexistent_dest_vrf_static_route(self):
         db = Db()

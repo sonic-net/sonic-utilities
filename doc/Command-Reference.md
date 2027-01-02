@@ -14079,6 +14079,15 @@ It also supports ECMP, and adding a new nexthop to the existing prefix will comp
   admin@sonic:~$ sudo config route add prefix 2.2.3.4/32 nexthop vrf Vrf-BLUE 30.0.0.10
   ```
 
+Use `default` as the VRF name to refer to the default VRF, for either the prefix or the nexthop. Any other VRF must already exist.
+
+- Example:
+
+  ```
+  admin@sonic:~$ sudo config route add prefix vrf Vrf1 3.2.3.4/32 nexthop vrf default 30.0.0.6
+  admin@sonic:~$ sudo config route add prefix vrf default 2.2.3.4/32 nexthop vrf Vrf1 30.0.0.6
+  ```
+
   On multi-ASIC platforms, specify the namespace (e.g. `-n asic0`):
 
   ```
