@@ -475,6 +475,36 @@ function verify_dpu_module_name() {
     fi
 }
 
+# Function to disable the midplane DHCP server before an NPU reboot.
+# Sets MIDPLANE_DHCP_CHANGE_ATTEMPTED=yes when the state was changed, so that
+# a reboot that is rejected or aborted before it starts can restore it.
+function disable_midplane_dhcp_for_reboot()
+{
+    MIDPLANE_DHCP_CHANGE_ATTEMPTED=no
+    local midplane_dhcp_state
+    midplane_dhcp_state=$(sonic-db-cli CONFIG_DB HGET "DHCP_SERVER_IPV4|bridge-midplane" "state" 2>/dev/null)
+    if [[ "$midplane_dhcp_state" == "enabled" ]]; then
+        debug "SmartSwitch NPU: disable dhcp_server on bridge-midplane before reboot"
+        if config dhcp_server ipv4 disable bridge-midplane 2>/dev/null; then
+            MIDPLANE_DHCP_CHANGE_ATTEMPTED=yes
+        else
+            debug "Failed to disable dhcp_server on bridge-midplane"
+        fi
+    fi
+}
+
+# Function to restore the midplane DHCP server when a reboot is aborted.
+function restore_midplane_dhcp_on_failure()
+{
+    local exit_code=$1
+
+    if [[ $exit_code -ne ${EXIT_SUCCESS} && "${MIDPLANE_DHCP_CHANGE_ATTEMPTED}" == "yes" ]]; then
+        config dhcp_server ipv4 enable bridge-midplane 2>/dev/null || \
+            log_message "ERROR: Failed to restore dhcp_server on bridge-midplane"
+    fi
+    return "$exit_code"
+}
+
 # Function to handle scenarios on smart switch
 function handle_smart_switch() {
     local REBOOT_DPU=$1
